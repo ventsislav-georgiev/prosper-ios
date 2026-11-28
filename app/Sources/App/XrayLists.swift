@@ -66,11 +66,18 @@ enum XrayLists {
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
+        let each = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
+        await read(name: name, over: t, tabs: tabs, each: each)
+    }
+
+    private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
+                             each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         await withTaskGroup(of: [(XrayTab, [XrayItem])].self) { g in
             if tabs.contains(.prompts) {
                 g.addTask {   // #2096: the corpus object feeds Prompts and Refs
-                    let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode)
-                    return [(.prompts, c?.chapters ?? []), (.refs, c?.refs ?? [])]
+                    // #2118: a failed read delivers nothing, so the cached lists stay
+                    guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else { return [] }
+                    return [(.prompts, c.chapters), (.refs, c.refs)]
                 }
             }
             for tab in XrayTab.allCases where tabs.contains(tab) {
@@ -78,11 +85,11 @@ enum XrayLists {
                 g.addTask {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
-                        if r.exit != 0 { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)") }
-                        return [(tab, r.exit == 0 ? decode(tab, r.stdout) : [])]
+                        guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); return [] }
+                        return [(tab, decode(tab, r.stdout))]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
-                        return [(tab, [])]
+                        return []
                     }
                 }
             }
@@ -124,24 +131,66 @@ enum XrayLists {
 
     /// #2097: while the drawer is open: the corpus and Questions read once, Tasks, Memory and
     /// Schedules kept live over `--xray <n> --json --follow …` (README "Tasks and Memory in the
-    /// stream"). A follow that ends before its first block (refused, an older dch's exit 2) falls
-    /// back to the one-shot reads. Cancelling this task ends the follow (0x34).
+    /// stream"). #2118: their one-shot reads run alongside, so they show before the snapshot ends
+    /// and stand in when the follow is refused; once the follow delivered a tab, a late one-shot
+    /// result for it is dropped. Cancelling this task ends the follow (0x34).
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        async let once: Void = load(name: name, ops: ops, over: t, tabs: [.prompts, .questions], each: each)
+        let each = await cached(name, t, Set(XrayTab.allCases), each)
+        let byFollow = Followed()
+        async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions])) { tab, items in
+            if !byFollow.tabs.contains(tab) { each(tab, items) }
+        }
         var f = XrayFollow()
         do {
             for try await chunk in t.ctlStream(argv: ["--xray", name, "--json", "--follow", "--tasks", "--memory", "--schedules"]) {
-                for tab in f.feed(chunk) { await each(tab, f.items(tab)) }
+                for tab in f.feed(chunk) {
+                    let items = f.items(tab)
+                    await MainActor.run { byFollow.tabs.insert(tab); each(tab, items) }
+                }
             }
         } catch {
             log.error("xray follow failed: \(error, privacy: .public)")
         }
-        if !f.started, !Task.isCancelled {
-            await load(name: name, ops: ops, over: t, tabs: Set(followed), each: each)
-        }
         await once
+    }
+
+    /// #2118: the tabs the follow has delivered (main actor, like `each`).
+    @MainActor private final class Followed { var tabs = Set<XrayTab>(); nonisolated init() {} }
+
+    // MARK: - Cache (#2118)
+
+    /// #2118: the last lists of each recent (transport, session), so a reopened drawer shows them
+    /// at once. The transport is held weakly so a new one at a freed address doesn't match.
+    private struct Cached {
+        weak var transport: SessionTransport?
+        var lists: [XrayTab: [XrayItem]]
+    }
+    private struct CacheKey: Hashable { let transport: ObjectIdentifier; let name: String }
+    @MainActor private static var cache: [CacheKey: Cached] = [:]
+    @MainActor private static var recent: [CacheKey] = []   // least recently used first
+    static let cacheSessions = 20
+
+    /// Replays `tabs`' cached lists through `each`, then returns an `each` that keeps the cache.
+    /// A cancelled read (the drawer closed) neither shows nor caches its empty result.
+    @MainActor private static func cached(_ name: String, _ t: SessionTransport, _ tabs: Set<XrayTab>,
+                                          _ each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void)
+        -> @MainActor (XrayTab, [XrayItem]) -> Void {
+        let key = CacheKey(transport: ObjectIdentifier(t), name: name)
+        if let c = cache[key], c.transport === t {
+            for (tab, items) in c.lists where tabs.contains(tab) { each(tab, items) }
+        } else {
+            cache[key] = Cached(transport: t, lists: [:])
+        }
+        recent.removeAll { $0 == key }
+        recent.append(key)
+        while recent.count > cacheSessions { cache[recent.removeFirst()] = nil }
+        return { tab, items in
+            guard !Task.isCancelled else { return }
+            cache[key]?.lists[tab] = items
+            each(tab, items)
+        }
     }
 
     // MARK: - Answering (#2097)

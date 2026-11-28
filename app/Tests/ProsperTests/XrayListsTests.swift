@@ -87,10 +87,16 @@ final class XrayListsTests: XCTestCase {
         /// #2097: the follow's stdout chunks, then exit 0; nil refuses it.
         var follow: [Data]?
         var follows: [[String]] = []
+        /// #2118: the follow is kept open, its chunks yielded by the test through `stream`.
+        var holdFollow = false
+        var stream: AsyncThrowingStream<Data, Error>.Continuation?
+        /// #2118: the flags whose ctl reply waits until they are removed.
+        var held: Set<String> = []
         func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> {
             follows.append(argv)
             let follow = follow
             return AsyncThrowingStream { c in
+                if holdFollow { stream = c; return }
                 guard let follow else { return c.finish(throwing: TransportError.refused(code: "busy", message: "no")) }
                 follow.forEach { c.yield($0) }
                 c.finish()
@@ -103,6 +109,7 @@ final class XrayListsTests: XCTestCase {
         func rename(name: String, alias: String?) async throws {}
         func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {
             await MainActor.run { asked.append(argv) }
+            while await MainActor.run(body: { held.contains(argv[2]) }) { try await Task.sleep(nanoseconds: 10_000_000) }
             guard let r = replies[argv[2]] else { throw TransportError.server("no") }
             return r
         }
@@ -254,8 +261,61 @@ final class XrayListsTests: XCTestCase {
         g.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])]
         got = [:]
         await XrayLists.live(name: "api", ops: [.ctl, .xray], over: g) { got[$0] = $1 }
-        XCTAssertEqual(Set(g.asked), [["--xray", "api", "--json"], ["--xray", "api", "--questions", "--json"]], "following: no list polls")
+        XCTAssertEqual(Set(g.asked), Set(f.asked), "#2118: the one-shot reads run alongside, once")
         XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"])
+    }
+
+    /// Waits up to 3 s on the main actor for `ok`.
+    @MainActor
+    private func until(_ ok: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(3)
+        while !ok(), Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    @MainActor
+    func testOneShotFirstThenTheFollowOwnsTheTab() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        f.held = ["--memory"]
+        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        f.replies["--memory"] = (Data(#"{"memory":{"title":"Polled notes"}}"#.utf8), 0)
+        var got: [XrayTab: [XrayItem]] = [:]
+        var tasks: [[String]] = []
+        let live = Task { await XrayLists.live(name: "first", ops: [.ctl, .xray], over: f) { tab, items in
+            got[tab] = items
+            if tab == .tasks { tasks.append(items.map(\.title)) }
+        } }
+        try await until { got[.tasks] != nil && f.stream != nil }
+        XCTAssertEqual(tasks, [["Polled"]], "the one-shot shows Tasks before the follow's block")
+        f.stream?.yield(chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#,
+                               #"{"schema":1,"block":"memory","source":"claude"}"#, #"{"memory":{"id":"m","title":"Live notes"}}"#, #"{"done":true}"#]))
+        try await until { got[.memory] != nil }
+        XCTAssertEqual(tasks, [["Polled"], ["Live"]], "the follow's block replaces it")
+        f.held = []
+        try await until { f.asked.count == 5 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        f.stream?.finish()
+        await live.value
+        XCTAssertEqual(got[.memory]?.map(\.title), ["Live notes"], "a later one-shot result doesn't overwrite the follow's")
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"])
+    }
+
+    @MainActor
+    func testReopenShowsTheCachedListsAtOnce() async throws {
+        let f = Fake()
+        f.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])]
+        f.replies["--questions"] = (Data(#"{"question":{"id":"OQ-1","title":"Ship?"}}"#.utf8), 0)
+        await XrayLists.live(name: "cached", ops: [.ctl, .xray], over: f) { _, _ in }
+        f.holdFollow = true
+        f.held = ["--json", "--tasks", "--questions", "--memory", "--schedules"]
+        var got: [XrayTab: [XrayItem]] = [:]
+        let live = Task { await XrayLists.live(name: "cached", ops: [.ctl, .xray], over: f) { got[$0] = $1 } }
+        try await until { got[.tasks] != nil }
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"], "replayed before any read returned")
+        XCTAssertEqual(got[.questions]?.map(\.title), ["Ship?"])
+        live.cancel()
+        await live.value
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"], "a closed drawer's cancelled reads don't clear it")
     }
 
     func testCtlStreamYieldsUntilTheExit() async throws {
