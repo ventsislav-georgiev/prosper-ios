@@ -188,6 +188,31 @@ final class XrayListsTests: XCTestCase {
         XCTAssertNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "questions keep their flow")
     }
 
+    // dch 1.211.0: "description" follows "note"; "cut" follows it when the 16 KB cap hit.
+    private func descRow(_ tail: String) -> String {
+        #"{"task":{"id":"12","title":"Fix the login test","status":"active","label":"in_progress","note":"first line",\#(tail)"created":null,"updated":null,"blocked_by":[]}}"#
+    }
+
+    func testTaskDescriptionBody() throws {
+        let desc = #""description":"first line\nsecond \u001b[1mbold\u001b[0m\n\nthird","#
+        let multi = XrayLists.decode(.tasks, lines([descRow(desc)])).first?.info
+        XCTAssertEqual(multi?.body, "first line\nsecond bold\n\nthird")
+        XCTAssertEqual(multi?.fields, [F(label: "Status", value: "in_progress")], "no Note beside a body")
+        let cut = XrayLists.decode(.tasks, lines([descRow(desc + #""cut":true,"#)])).first?.info
+        XCTAssertEqual(cut?.body, "first line\nsecond bold\n\nthird\n…")
+        let notCut = XrayLists.decode(.tasks, lines([descRow(desc + #""cut":"true","#)])).first?.info
+        XCTAssertEqual(notCut?.body, multi?.body, "only a real true marks a cut")
+        for tail in [#""description":null,"#, ""] {
+            let i = XrayLists.decode(.tasks, lines([descRow(tail)])).first?.info
+            XCTAssertNil(i?.body)
+            XCTAssertEqual(i?.fields, [F(label: "Status", value: "in_progress"), F(label: "Note", value: "first line")])
+        }
+        var f = XrayFollow()
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks"}"#, #"{"done":true}"#]))
+        XCTAssertEqual(f.feed(chunk([descRow(desc + #""cut":true,"#)])), [.tasks])
+        XCTAssertEqual(f.items(.tasks).first?.info, cut, "the follow delta gives the same info")
+    }
+
     func testFollowRowDetails() {
         var f = XrayFollow()
         _ = f.feed(chunk([#"{"schema":1,"block":"tasks"}"#, #"{"task":{"id":"12","title":"old"}}"#, #"{"done":true}"#,

@@ -151,7 +151,13 @@ enum XrayLists {
         switch tab {
         case .tasks:
             let blocked = (o["blocked_by"] as? [Any])?.compactMap { $0 as? String }.map(SessionMeta.plain).filter { !$0.isEmpty }
-            pairs = [("Status", s("label") ?? s("status")), ("Note", s("note")),
+            // dch 1.211.0: the whole description (up to 16 KB; "cut" when longer). The note is its
+            // first line, so it shows only without a body. An older dch sends no description.
+            if let d = o["description"] as? String, !d.isEmpty {
+                let b = XrayCorpus.block(d, cap: 16_384)
+                body = SessionMeta.isTrue(o["cut"]) ? b + "\n…" : b
+            }
+            pairs = [("Status", s("label") ?? s("status")), ("Note", body == nil ? s("note") : nil),
                      ("Blocked by", blocked.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }),
                      ("Created", date("created")), ("Updated", date("updated"))]
         case .memory:
