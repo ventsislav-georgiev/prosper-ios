@@ -33,7 +33,7 @@ enum XrayCorpus {
 
     private static func object(_ d: Data) -> [String: Any]? { (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
     private static func str(_ o: [String: Any], _ k: String) -> String? {
-        (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 }
+        (o[k] as? String).map { SessionMeta.plain(stripEscapes($0)) }.flatMap { $0.isEmpty ? nil : $0 }
     }
     private static func time(_ o: [String: Any]) -> String? {
         (o["at"] as? Double).map { Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) }
@@ -123,12 +123,17 @@ enum XrayCorpus {
         return q.utf8.count >= 2 ? q : nil
     }
 
+    /// #2109: drops whole ANSI escape sequences (CSI, OSC, two-byte), not just the ESC byte.
+    static func stripEscapes(_ s: String) -> String {
+        s.replacingOccurrences(
+            of: "(?:\u{1B}\\[|\u{9B})[\u{20}-\u{3F}]*[\u{40}-\u{7E}]|\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)|\u{1B}[\u{40}-\u{5F}]",
+            with: "", options: .regularExpression)
+    }
+
     /// Multi-line host text: line breaks kept, other control and bidi characters dropped, capped.
     static func block(_ raw: String, cap: Int = maxEntryText) -> String {
         // #2109: whole ANSI escape sequences go first, so the cap counts visible text.
-        let s = raw.replacingOccurrences(
-            of: "(?:\u{1B}\\[|\u{9B})[\u{20}-\u{3F}]*[\u{40}-\u{7E}]|\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)|\u{1B}[\u{40}-\u{5F}]",
-            with: "", options: .regularExpression)
+        let s = stripEscapes(raw)
         let bidi = Set("\u{200E}\u{200F}\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}".unicodeScalars)
         var out = String.UnicodeScalarView()
         for u in s.prefix(cap).unicodeScalars where !bidi.contains(u) {

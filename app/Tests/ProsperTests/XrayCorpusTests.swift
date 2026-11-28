@@ -67,6 +67,7 @@ final class XrayCorpusTests: XCTestCase {
             ##"{"schema":1,"mention":{"session":"newest","session_id":"m1","chapter":"s28","at":null,"line":"# #831 New title","turn":4,"sentence":"# #831 New title","span":[2,6],"who":"user"}}"##,
             #"{"schema":1,"mention":{"session":"x","chapter":null,"at":null,"line":"only the line","turn":null,"sentence":null}}"#,
             #"{"schema":1,"mention":{"session":"x","sentence":7}}"#,
+            ##"{"schema":1,"mention":{"session":"q","line":"l","sentence":"QA mention \u001b[32mgreen\u001b[0m and \u001b]8;;https://example.com/x\u001b\\link text\u001b]8;;\u001b\\"}}"##,
             "{broken",
             #"{"schema":1,"done":{"partial":false}}"#,
         ])
@@ -75,6 +76,7 @@ final class XrayCorpusTests: XCTestCase {
         XCTAssertEqual(r.mentions, [
             XrayItem(title: "# #831 New title", detail: "user · p4", key: "s28"),
             XrayItem(title: "only the line", detail: ""),
+            XrayItem(title: "QA mention green and link text", detail: ""),
         ])
     }
 
@@ -83,12 +85,14 @@ final class XrayCorpusTests: XCTestCase {
         {"schema":1,"session":"api","session_id":"x","corpus":"claude","text":"retry","hits":[
           {"chapter":"f1:90","offset":120,"at":null,"who":"assistant","tool":null,"snippet":"we retry with backoff","answer":true},
           {"chapter":null,"offset":50,"at":null,"who":"tool","tool":"Bash","snippet":"retry=3","answer":false},
-          {"chapter":"f1:0","who":"user","snippet":null,"answer":false}],
+          {"chapter":"f1:0","who":"user","snippet":null,"answer":false},
+          {"chapter":null,"who":"user","snippet":"hit \u001b[32mgreen\u001b[0m \u001b]8;;https://example.com/x\u001b\\link text\u001b]8;;\u001b\\","answer":false}],
          "more":false,"partial":false,"why":null,"bytes":10}
         """#.utf8)
         XCTAssertEqual(try XCTUnwrap(XrayCorpus.search(d)), [
             XrayItem(title: "we retry with backoff", detail: "likely answer", key: "f1:90"),
             XrayItem(title: "retry=3", detail: "Bash"),
+            XrayItem(title: "hit green link text", detail: "user"),
         ])
         XCTAssertNil(XrayCorpus.search(Data("[]".utf8)))
     }
