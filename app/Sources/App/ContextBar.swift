@@ -124,7 +124,7 @@ struct XrayDrawer: View {
                     List {
                         if tabs.count > 1 {
                             Picker("X-ray", selection: Binding(get: { tab }, set: { picked = $0 })) {
-                                ForEach(tabs, id: \.self) { Text($0.title).tag($0) }
+                                ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
                             }
                             .pickerStyle(.segmented)
                             .listRowBackground(Color.clear)

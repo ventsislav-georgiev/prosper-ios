@@ -1376,6 +1376,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         super.viewDidLayoutSubviews()
         fitDictationStrip()
         fitBar()   // the bar's height after a turn
+        clipPartialRow()
         guard kbOverlap > 0, let f = kbFrame else { return }
         let overlap = keyboardOverlap(f)
         guard overlap > 0, overlap != kbOverlap else { return }
@@ -1393,6 +1394,24 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         animateKeyboard(n, offset: 0)
     }
 
+    /// #2100: the top of the view shows whole rows only. At the live bottom SwiftTerm pins the
+    /// offset so the strip under the last row (bounds mod cell height) sits at the top, and the
+    /// keyboard lift cuts a row anywhere: either left half a scrollback row under the context
+    /// bar. The mask starts at the first row boundary. Only the view's own content is masked:
+    /// the status chip, keyboard and accessory live elsewhere.
+    func clipPartialRow() {
+        let cell = tv.caretFrame.height
+        guard cell > 0, tv.bounds.height >= cell else { view.layer.mask = nil; return }
+        let strip = tv.bounds.height.truncatingRemainder(dividingBy: cell)
+        var m = (tv.frame.minY + strip).truncatingRemainder(dividingBy: cell)
+        if m < 0 { m += cell }
+        if m < 0.5 || cell - m < 0.5 { m = 0 }   // aligned (or a pixel off): nothing to hide
+        let mask = (view.layer.mask as? CALayer) ?? CALayer()
+        mask.backgroundColor = UIColor.black.cgColor
+        mask.frame = CGRect(x: 0, y: m, width: view.bounds.width, height: view.bounds.height - m)
+        view.layer.mask = mask
+    }
+
     /// Re-run the lift as content streams in (output fills the screen, the caret
     /// drops to the bottom) while the keyboard is already up — so the bottom row
     /// keeps tracking just above the keyboard. Instant (no animation) to follow
@@ -1401,7 +1420,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         guard kbOverlap > 0 else { return }
         let offset = caretLiftOffset(overlap: kbOverlap)
         let t = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
-        if tv.transform != t { tv.transform = t }
+        if tv.transform != t { tv.transform = t; clipPartialRow() }
     }
 
     /// How far to lift the terminal so the lowest non-empty row clears the bar+keyboard.
@@ -1432,6 +1451,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         let dur = (n?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
         UIView.animate(withDuration: dur) {
             self.tv.transform = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
+            self.clipPartialRow()
             self.view.layoutIfNeeded()
         }
     }

@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 @testable import Prosper
+import SwiftTerm
 
 /// #2081: the session screen's context bar (subagents, shells, open PRs, "X-ray") and its drawer.
 final class ContextBarTests: XCTestCase {
@@ -112,6 +113,14 @@ final class ContextBarTests: XCTestCase {
     /// Hosted for real: the bar sits between the nav bar and the terminal, and the right-edge
     /// swipe presents the drawer. The bar's button runs the same `TermHandle.openDrawer`; a
     /// unit test can't tap SwiftUI, nor read its accessibility tree without VoiceOver on.
+    /// #2102: the segment is short, the section header and VoiceOver keep the full name.
+    func testSegmentTitlesAreShort() {
+        XCTAssertEqual(XrayTab.prs.segmentTitle, "PRs")
+        XCTAssertEqual(XrayTab.prs.title, "Pull requests")
+        for t in XrayTab.allCases where t != .prs { XCTAssertEqual(t.segmentTitle, t.title) }
+        XCTAssertTrue(XrayTab.allCases.allSatisfy { $0.segmentTitle.count <= 9 })
+    }
+
     func testBarAndEdgeSwipeOpenTheDrawer() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
@@ -136,6 +145,13 @@ final class ContextBarTests: XCTestCase {
         let top = vc.view.convert(vc.view.bounds, to: window).minY
         XCTAssertGreaterThanOrEqual(top - nav.navigationBar.frame.maxY, 30, "the terminal is under the context bar")
 
+        // #2100: the grid's top is a whole row; the partial strip SwiftTerm leaves there is masked.
+        let tvv = try XCTUnwrap(vc.view.subviews.first { $0 is SwiftTerm.TerminalView } as? SwiftTerm.TerminalView)
+        let cell = tvv.caretFrame.height
+        let strip = tvv.bounds.height.truncatingRemainder(dividingBy: cell)
+        let mask = try XCTUnwrap(vc.view.layer.mask, "the view masks the partial row")
+        XCTAssertEqual(mask.frame.minY, strip, accuracy: 0.5)
+        XCTAssertEqual(mask.frame.maxY, vc.view.bounds.maxY, "the mask leaves the rest whole")
         until { spy.lists > 0 }
         XCTAssertEqual(spy.lists, 1, "the screen lists its row once on appearing")
         let edge = try XCTUnwrap(vc.view.gestureRecognizers?.lazy.compactMap { $0 as? UIScreenEdgePanGestureRecognizer }.first)

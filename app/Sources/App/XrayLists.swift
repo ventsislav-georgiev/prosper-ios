@@ -22,6 +22,9 @@ enum XrayTab: Int, CaseIterable, Hashable {
         }
     }
 
+    /// The picker's short label: five 71 pt segments cut "Pull requests" (#2102).
+    var segmentTitle: String { self == .prs ? "PRs" : title }
+
     /// The read's flag and its rows' wrapper key; nil for the PRs.
     var kind: (flag: String, key: String)? {
         switch self {
