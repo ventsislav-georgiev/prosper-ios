@@ -1418,71 +1418,16 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// bar. The mask starts at the first row boundary. Only the view's own content is masked:
     /// the status chip, keyboard and accessory live elsewhere.
     func clipPartialRow() {
-        guard let m = rowEdge(tvMinY: tv.frame.minY) else { view.layer.mask = nil; return }
-        let mask = (view.layer.mask as? CALayer) ?? CALayer()
-        CATransaction.begin(); CATransaction.setDisableActions(true)   // #2108: `followContent` animates it
-        mask.backgroundColor = UIColor.black.cgColor
-        mask.anchorPoint = CGPoint(x: 0.5, y: 1)   // the bottom stays put; only the height moves
-        mask.frame = CGRect(x: 0, y: m, width: view.bounds.width, height: view.bounds.height - m)
-        CATransaction.commit()
-        view.layer.mask = mask
-    }
-
-    /// The mask's top for a terminal whose frame starts at `tvMinY`: the first row boundary at or
-    /// below the view's top. Nil without a cell height.
-    private func rowEdge(tvMinY: CGFloat) -> CGFloat? {
         let cell = tv.caretFrame.height
-        guard cell > 0, tv.bounds.height >= cell else { return nil }
+        guard cell > 0, tv.bounds.height >= cell else { view.layer.mask = nil; return }
         let strip = tv.bounds.height.truncatingRemainder(dividingBy: cell)
-        var m = (tvMinY + strip).truncatingRemainder(dividingBy: cell)
+        var m = (tv.frame.minY + strip).truncatingRemainder(dividingBy: cell)
         if m < 0 { m += cell }
         if m < 0.5 || cell - m < 0.5 { m = 0 }   // aligned (or a pixel off): nothing to hide
-        return m
-    }
-
-    /// #2108: the lift moves the content on UIKit's curve, and the mask's top must follow it every
-    /// frame or a partial row shows under the context bar while the keyboard moves. The edge is a
-    /// sawtooth (it jumps a row each time a boundary passes the top), which no basic animation
-    /// draws, so it is sampled from the content's own animation (`tv.layer`'s transform: same
-    /// begin time, duration and timing function) into a keyframe animation the render server
-    /// plays on the same clock. The model value is already the final edge (`clipPartialRow`).
-    private func followContent(from y0: CGFloat, to y1: CGFloat) {
-        guard abs(y1 - y0) >= 0.5, let mask = view.layer.mask,
-              let a = tv.layer.animation(forKey: "transform") as? CABasicAnimation, a.duration > 0 else { return }
-        let cell = tv.caretFrame.height
-        let tf = a.timingFunction ?? CAMediaTimingFunction(name: .linear)
-        var c1: [Float] = [0, 0], c2: [Float] = [0, 0]
-        tf.getControlPoint(at: 1, values: &c1); tf.getControlPoint(at: 2, values: &c2)
-        func bez(_ s: CGFloat, _ p1: Float, _ p2: Float) -> CGFloat {
-            let u = 1 - s
-            return 3 * u * u * s * CGFloat(p1) + 3 * u * s * s * CGFloat(p2) + s * s * s
-        }
-        func eased(_ t: CGFloat) -> CGFloat {   // the curve's y where its x is t (x is monotonic)
-            var lo: CGFloat = 0, hi: CGFloat = 1
-            for _ in 0..<24 { let s = (lo + hi) / 2; if bez(s, c1[0], c2[0]) < t { lo = s } else { hi = s } }
-            return bez((lo + hi) / 2, c1[1], c2[1])
-        }
-        let h = view.bounds.height
-        var times: [NSNumber] = [], heights: [CGFloat] = []
-        func key(_ t: CGFloat, _ edge: CGFloat) { times.append(NSNumber(value: Double(t))); heights.append(h - edge) }
-        // shortcut: 240 samples move under 3 pt each for a 300 pt lift, so one boundary at most
-        // passes between two; a lift over ~3000 pt would need more.
-        let n = 240
-        var prev: (t: CGFloat, y: CGFloat)?
-        for i in 0...n {
-            let t = CGFloat(i) / CGFloat(n), y = y0 + (y1 - y0) * eased(t)
-            if let p = prev, let e0 = rowEdge(tvMinY: p.y), let e1 = rowEdge(tvMinY: y),
-               y < p.y ? e1 > e0 : e1 < e0 {   // a boundary passed the top: jump a row at that instant
-                let tc = p.t + (t - p.t) * (y < p.y ? e0 : cell - e0) / abs(y - p.y)
-                key(tc, y < p.y ? 0 : cell); key(tc, y < p.y ? cell : 0)
-            }
-            if let e = rowEdge(tvMinY: y) { key(t, e) }
-            prev = (t, y)
-        }
-        let k = CAKeyframeAnimation(keyPath: "bounds.size.height")
-        k.values = heights; k.keyTimes = times
-        k.beginTime = a.beginTime; k.duration = a.duration
-        mask.add(k, forKey: "followContent")
+        let mask = (view.layer.mask as? CALayer) ?? CALayer()
+        mask.backgroundColor = UIColor.black.cgColor
+        mask.frame = CGRect(x: 0, y: m, width: view.bounds.width, height: view.bounds.height - m)
+        view.layer.mask = mask
     }
 
     /// Re-run the lift as content streams in (output fills the screen, the caret
@@ -1522,13 +1467,11 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// there is no SIGWINCH and no remote repaint — the freed-rows blank gap is gone.
     private func animateKeyboard(_ n: Notification?, offset: CGFloat) {
         let dur = (n?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-        let from = tv.frame.minY
         UIView.animate(withDuration: dur) {
             self.tv.transform = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
             self.clipPartialRow()
             self.view.layoutIfNeeded()
         }
-        followContent(from: from, to: tv.frame.minY)
     }
 
     @objc private func onForeground() {
