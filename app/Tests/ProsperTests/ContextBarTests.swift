@@ -1,0 +1,98 @@
+import XCTest
+import SwiftUI
+import UIKit.UIGestureRecognizerSubclass
+@testable import Prosper
+
+/// #2081: the session screen's context bar (subagents, shells, open PRs, "X-ray") and its drawer.
+final class ContextBarTests: XCTestCase {
+
+    private func prs(_ n: Int) -> SessionMeta {
+        SessionMeta(open: (0..<n).map { .init(url: nil, repo: "o/r", num: $0 + 1, title: "") })
+    }
+
+    func testCountsWordsAndZerosHidden() {
+        var s = DchSession(name: "a")
+        XCTAssertEqual(s.contextCounts, [])
+        XCTAssertEqual(s.contextAccessibility, "X-ray", "all zero: the button alone")
+
+        s.agents = 2; s.shells = 1; s.meta = prs(3)
+        XCTAssertEqual(s.contextCounts.map(\.n), [2, 1, 3])
+        XCTAssertEqual(s.contextAccessibility, "2 subagents running, 1 running shell, 3 open pull requests, X-ray")
+
+        s.agents = 1; s.shells = 2; s.meta = prs(1)
+        XCTAssertEqual(s.contextAccessibility, "1 subagent running, 2 running shells, 1 open pull request, X-ray")
+
+        s.agents = 0; s.shells = 0; s.meta = SessionMeta(merged: 4)
+        XCTAssertEqual(s.contextCounts, [], "zero subagents, zero shells and merged-only PRs show nothing")
+
+        s.shells = nil; s.agents = 5
+        XCTAssertEqual(s.contextAccessibility, "5 subagents running, X-ray")
+    }
+
+    func testDecodeListShells() throws {
+        let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","shells":2},{"name":"b"},{"name":"c","shells":-1},{"name":"d","shells":"3"},{"name":"e","shells":true},{"name":"f","shells":1.5},{"name":"g","shells":0}]"#.utf8))
+        XCTAssertEqual(rows.map(\.shells), [2, nil, nil, nil, nil, nil, 0])
+    }
+
+    /// The bar draws the list's current row, found by name; a row the list lost keeps the one opened.
+    func testLiveRowUpdatesTheCounts() {
+        let opened = DchSession(name: "a")
+        var now = DchSession(name: "a"); now.agents = 3; now.meta = prs(2)
+        XCTAssertEqual(opened.live(in: [DchSession(name: "b"), now]).contextAccessibility,
+                       "3 subagents running, 2 open pull requests, X-ray")
+        XCTAssertEqual(opened.live(in: [DchSession(name: "b")]), opened)
+        XCTAssertEqual(ContextBar(session: opened.live(in: [now]), open: {}).session.agents, 3)
+    }
+
+    /// The screen's own refresh (the list's poll ends on the push) takes the row from a fresh list.
+    func testLiveRowFromAFreshList() async {
+        let spy = SpyTransport()
+        var row = DchSession(name: "t"); row.agents = 3
+        spy.list = [DchSession(name: "x"), row]
+        let got = await TerminalScreen.liveRow(DchSession(name: "t"), over: spy)
+        XCTAssertEqual(got?.agents, 3)
+        XCTAssertEqual(got?.contextAccessibility, "3 subagents running, X-ray")
+        XCTAssertEqual(spy.lists, 1)
+    }
+
+    /// Hosted for real: the bar sits between the nav bar and the terminal, and the right-edge
+    /// swipe presents the drawer. The bar's button runs the same `TermHandle.openDrawer`; a
+    /// unit test can't tap SwiftUI, nor read its accessibility tree without VoiceOver on.
+    func testBarAndEdgeSwipeOpenTheDrawer() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        var live = DchSession(name: "t"); live.agents = 2
+        let spy = SpyTransport()
+        let host = UIHostingController(rootView: NavigationStack {
+            TerminalScreen(transport: spy, session: DchSession(name: "t"), live: live)
+        })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+        func until(_ ok: () -> Bool) { for _ in 0..<40 where !ok() { spin(0.1) } }
+        spin(0.5)
+        func find(_ vc: UIViewController) -> TerminalHostVC? {
+            vc as? TerminalHostVC ?? vc.children.lazy.compactMap(find).first
+        }
+        let vc = try XCTUnwrap(find(host))
+        // The terminal sits under the bar: its top is ~32 pt below the nav bar's bottom.
+        let nav = try XCTUnwrap(host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first)
+        let top = vc.view.convert(vc.view.bounds, to: window).minY
+        XCTAssertGreaterThanOrEqual(top - nav.navigationBar.frame.maxY, 30, "the terminal is under the context bar")
+
+        until { spy.lists > 0 }
+        XCTAssertEqual(spy.lists, 1, "the screen lists its row once on appearing")
+        let edge = try XCTUnwrap(vc.view.gestureRecognizers?.lazy.compactMap { $0 as? UIScreenEdgePanGestureRecognizer }.first)
+        XCTAssertEqual(edge.edges, .right)
+        // A began swipe: the recognizer sends its action to the host VC.
+        edge.state = .began
+        until { host.presentedViewController != nil }
+        XCTAssertNotNil(host.presentedViewController, "the swipe opened no drawer")
+        until { spy.lists > 1 }
+        XCTAssertEqual(spy.lists, 2, "opening the drawer lists at once")
+        host.dismiss(animated: false)
+        until { host.presentedViewController == nil }
+    }
+}

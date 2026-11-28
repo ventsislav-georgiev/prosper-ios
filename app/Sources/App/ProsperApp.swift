@@ -535,7 +535,7 @@ struct SessionListView: View {
                                                     set: { if !$0 { open = nil } })) {
             if let open {
                 // Tracked so that session's own "needs you" alert doesn't banner over it.
-                TerminalScreen(transport: transport, session: open,
+                TerminalScreen(transport: transport, session: open, live: open.live(in: sessions),   // #2081
                                pastesImages: SessionVerb.pasteImage.allowed(server: liveMachine?.server, ops: ops))
                     .onAppear {
                         LiveStatus.shared.attached = LiveTarget(macId: liveMachine?.serverDeviceId, session: open.name)

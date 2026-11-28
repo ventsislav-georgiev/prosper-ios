@@ -245,7 +245,9 @@ final class RotationResizeTests: XCTestCase {
 
 final class SpyTransport: SessionTransport {
     let stream = SpyStream()
-    func listSessions() async throws -> [DchSession] { [] }
+    var list: [DchSession] = []   // #2081: what listSessions returns
+    var lists = 0
+    func listSessions() async throws -> [DchSession] { lists += 1; return list }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream {
         stream.resizes.append((cols, rows))
         return stream

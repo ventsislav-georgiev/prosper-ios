@@ -14,6 +14,8 @@ struct DchSession: Identifiable, Hashable {
     /// 0 when there are none, or the Mac's dch is too old to say.
     var agents: Int = 0
     var meta: SessionMeta? = nil     // PRs and tasks; nil draws the row as before
+    /// #2081: running shells, once the Mac's list sends a `shells` count; nil until then, so none show.
+    var shells: Int? = nil
     /// #1502: the session's own title, sent only when it differs from the alias; nil from an older Mac. Searched by the Sidekicks split, never shown.
     var harness: String? = nil
     /// The Mac's cap on it, in UTF-8 bytes (DchListRow.maxHarnessBytes); a longer one is outside data and dropped.

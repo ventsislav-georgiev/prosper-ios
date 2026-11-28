@@ -11,15 +11,19 @@ import UniformTypeIdentifiers
 struct TerminalScreen: View {
     let transport: SessionTransport
     let session: DchSession
+    /// #2081: the session's current row (counts for the context bar), seeded from the list's and
+    /// kept fresh here: the list's own poll ends while a session is pushed.
+    @State private var live: DchSession
     @StateObject private var conn: SessionConnection
     @StateObject private var handle = TermHandle()
     @State private var editingShortcuts = false
     @State private var confirmKill = false
     @Environment(\.dismiss) private var dismiss
 
-    init(transport: SessionTransport, session: DchSession, pastesImages: Bool = true) {
+    init(transport: SessionTransport, session: DchSession, live: DchSession? = nil, pastesImages: Bool = true) {
         self.transport = transport
         self.session = session
+        _live = State(initialValue: live ?? session)
         _conn = StateObject(wrappedValue: SessionConnection(transport: transport, session: session, pastesImages: pastesImages))
     }
 
@@ -32,6 +36,8 @@ struct TerminalScreen: View {
                 .ignoresSafeArea(.keyboard)
             statusChip
         }
+        // #2081: the context bar is header, so the terminal starts under it.
+        .safeAreaInset(edge: .top, spacing: 0) { ContextBar(session: live) { handle.openDrawer() } }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -53,6 +59,9 @@ struct TerminalScreen: View {
                 .disabled(!TerminalHostVC.acceptsInput(conn.state))
             }
         }
+        .sheet(isPresented: $handle.drawerShown, onDismiss: { handle.drawerClosed() }) {
+            XrayDrawer(session: live)
+        }
         .sheet(isPresented: $editingShortcuts, onDismiss: { handle.vc?.reloadShortcuts() }) {
             ShortcutEditor()
         }
@@ -72,8 +81,22 @@ struct TerminalScreen: View {
             if state == .ended { dismiss() }
             if state == .connected { ClipboardSync.kick() }   // #621
         }
+        // #2081: a list at once (again when the drawer opens or closes), then one per the poll's
+        // slowest wait. A failed list waits for the next turn; the task ends with the screen.
+        .task(id: handle.drawerShown) {
+            while !Task.isCancelled {
+                if let row = await Self.liveRow(session, over: transport), !Task.isCancelled { live = row }
+                try? await Task.sleep(nanoseconds: UInt64(SessionPoll.slowest(UpdateMode.effective) * 1_000_000_000))
+            }
+        }
         .onAppear { conn.deliver(ShareInbox.take(for: session.name)) }   // Share › Prosper (#610)
         .onDisappear { conn.close() }
+    }
+
+    /// #2081: the session's row in a fresh list; nil when the list fails.
+    static func liveRow(_ session: DchSession, over transport: SessionTransport) async -> DchSession? {
+        guard let list = try? await transport.listSessions() else { return nil }
+        return session.live(in: list)
     }
 
     @ViewBuilder private var statusChip: some View {
@@ -114,6 +137,21 @@ struct TerminalScreen: View {
 final class TermHandle: ObservableObject {
     weak var vc: TerminalHostVC?
     @Published var keyboardShown = false
+    /// #2081: the X-ray drawer; the keyboard goes down while it shows and comes back after.
+    @Published var drawerShown = false
+    private var keyboardBeforeDrawer = false
+
+    func openDrawer() {
+        guard !drawerShown else { return }
+        keyboardBeforeDrawer = keyboardShown
+        if keyboardShown { vc?.toggleKeyboard() }
+        drawerShown = true
+    }
+
+    func drawerClosed() {
+        if keyboardBeforeDrawer, !keyboardShown { vc?.toggleKeyboard() }
+        keyboardBeforeDrawer = false
+    }
 }
 
 /// Hosts SwiftTerm's `TerminalView` in a view controller — needed for
@@ -371,6 +409,11 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         addTapGesture()
         addLongPressGesture()
         addScrollThumb()
+        // #2081: a swipe in from the right edge opens the drawer. No delegate: the terminal's
+        // recognizers already run alongside any other, and the back swipe is the left edge.
+        let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(onEdgeSwipe(_:)))
+        edge.edges = .right
+        view.addGestureRecognizer(edge)
 
         conn.onScreen = { [weak self] screen in
             MainActor.assumeIsolated { self?.applyScreen(screen) }
@@ -479,6 +522,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// The terminal's current input view: the compact keyboard on iPhone, nil where the
     /// system keyboard is used (iPad, Mac, hardware keyboard).
     var keyboardInputView: UIView? { tv.inputView }
+
+    @objc func onEdgeSwipe(_ g: UIScreenEdgePanGestureRecognizer) {
+        if g.state == .began { handle.openDrawer() }
+    }
 
     @objc private func hardwareKeyboardChanged() { tv.refreshInputView() }
 
