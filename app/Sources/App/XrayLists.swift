@@ -7,8 +7,19 @@ struct XrayItem: Hashable {
     let detail: String
     /// #2096: what a tap reads: a chapter's anchor (Prompts, Search) or a ref's `--ref` argument (Refs).
     var key: String? = nil
-    /// #2096: an https link a Refs row can open.
+    /// #2096: an https link a Refs row can open. #2119: a Task row's too.
     var url: URL? = nil
+    /// #2119: what a Tasks, Memory or Schedules row's detail view shows.
+    var info: XrayInfo? = nil
+}
+
+/// #2119: one row's details: labelled fields (no empty ones), a full text, and the chapter it
+/// was made in, to open in the transcript.
+struct XrayInfo: Hashable {
+    struct Field: Hashable { let label: String; let value: String }
+    var fields: [Field] = []
+    var body: String? = nil
+    var chapter: String? = nil
 }
 
 /// #2083: the drawer's tabs, in their order. Pull requests come from the list's meta; the rest
@@ -122,8 +133,43 @@ enum XrayLists {
         }
         guard let title else { return nil }
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
-                        key: tab == .questions ? o["id"] as? String : nil)
+                        key: tab == .questions ? o["id"] as? String : nil,
+                        url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
+                        info: info(tab, o, title: title))
     }
+
+    /// #2119: the detail view's fields, in the order shown; nil for Questions and the corpus tabs.
+    static func info(_ tab: XrayTab, _ o: [String: Any], title: String) -> XrayInfo? {
+        func s(_ k: String) -> String? { (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 } }
+        func date(_ k: String) -> String? {
+            s(k).map { v in Self.iso.date(from: v).map { $0.formatted(date: .abbreviated, time: .shortened) } ?? v }
+        }
+        let pairs: [(String, String?)]
+        var body: String?
+        switch tab {
+        case .tasks:
+            let blocked = (o["blocked_by"] as? [Any])?.compactMap { $0 as? String }.map(SessionMeta.plain).filter { !$0.isEmpty }
+            pairs = [("Status", s("label") ?? s("status")), ("Note", s("note")),
+                     ("Blocked by", blocked.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }),
+                     ("Created", date("created")), ("Updated", date("updated"))]
+        case .memory:
+            pairs = [("Kind", s("kind")), ("Scope", s("scope")), ("Note", s("note")), ("Path", s("path")), ("Updated", date("updated"))]
+            body = (o["body"] as? String).map { XrayCorpus.block($0) }
+        case .schedules:
+            pairs = [("Status", s("status")), ("Schedule", s("human") ?? s("cron")), ("Next run", date("next")),
+                     ("Last run", date("last_fired")), ("Expires", date("expires")),
+                     ("Fires", (o["fires"] as? Int).map { SessionMeta.count($0) }), ("Created", date("created"))]
+            // The title holds the first 200 characters: a longer prompt shows whole.
+            body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title ? nil : $0 }
+        case .prs, .prompts, .questions, .refs, .search:
+            return nil
+        }
+        return XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } },
+                        body: body.flatMap { $0.isEmpty ? nil : $0 },
+                        chapter: (o["chapter"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    private static let iso = ISO8601DateFormatter()
 
     // MARK: - Live (#2097)
 

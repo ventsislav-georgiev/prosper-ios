@@ -229,3 +229,42 @@ struct XrayRefView: View {
         }
     }
 }
+
+/// #2119: a Tasks, Memory or Schedules row's details: its title, fields and full text, with
+/// its chapter in the transcript and its link.
+struct XrayDetailView: View {
+    let name: String
+    let item: XrayItem
+    let transport: SessionTransport?
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        List {
+            Section { Text(verbatim: item.title).textSelection(.enabled) }
+            if let fields = item.info?.fields, !fields.isEmpty {
+                Section {
+                    ForEach(fields, id: \.self) { f in
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(verbatim: f.label).foregroundStyle(.secondary)
+                            Spacer(minLength: 16)
+                            Text(verbatim: f.value).multilineTextAlignment(.trailing).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            if let body = item.info?.body {
+                Section { Text(verbatim: body).font(.callout).textSelection(.enabled) }
+            }
+            if let transport, let chapter = item.info?.chapter {
+                NavigationLink("Open in transcript") {
+                    XrayChapterView(name: name, anchor: chapter, title: item.title, transport: transport)
+                }
+            }
+            if let url = item.url {
+                Button("Open link") { openURL(url) }
+            }
+        }
+        .navigationTitle(Text(verbatim: String(item.title.prefix(40))))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

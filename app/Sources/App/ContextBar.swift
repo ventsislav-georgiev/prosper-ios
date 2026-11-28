@@ -216,6 +216,10 @@ struct XrayDrawer: View {
             ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
                 if tab == .questions {
                     question(item)
+                } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
+                    NavigationLink {
+                        XrayDetailView(name: session.name, item: item, transport: transport)
+                    } label: { XrayRow(item: item) }
                 } else {
                     link(tab == .refs ? .refs : .prompts, item)
                 }

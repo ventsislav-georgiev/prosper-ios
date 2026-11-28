@@ -129,13 +129,63 @@ final class XrayListsTests: XCTestCase {
         await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
         XCTAssertEqual(Set(f.asked), [["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
                                       ["--xray", "api", "--memory", "--json"], ["--xray", "api", "--schedules", "--json"]])
-        XCTAssertEqual(got[.tasks], [XrayItem(title: "Fix it", detail: "active")])
+        XCTAssertEqual(bare(got[.tasks]), [XrayItem(title: "Fix it", detail: "active")])
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: got), [.tasks], "failed and empty reads show no tab")
     }
 
     // MARK: - Decoding (shapes from dch's README, "X-ray queries")
 
     private func lines(_ l: [String]) -> Data { Data(l.joined(separator: "\n").utf8) }
+
+    /// The rows without their #2119 details, for the list assertions.
+    private func bare(_ items: [XrayItem]?) -> [XrayItem]? {
+        items?.map { XrayItem(title: $0.title, detail: $0.detail, key: $0.key, url: $0.url) }
+    }
+
+    private func when(_ iso: String) -> String {
+        ISO8601DateFormatter().date(from: iso)!.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private typealias F = XrayInfo.Field
+
+    // #2119: rows as dch's README shows them.
+    private let taskRow = #"{"task":{"id":"12","title":"Fix the login test","status":"active","label":"in_progress","active":"Fixing","note":"see CI\u202e\u0007","created":"2026-11-14T07:01:02Z","updated":"not a date","chapter":"f1a2:4096","created_chapter":"f1a2:0","blocked_by":["9","10"],"url":"https://example.com/t/12","group":null}}"#
+    private let memoryRow = #"{"memory":{"id":"fast","title":"Fast delivery","note":"","kind":"feedback","scope":null,"updated":"2026-11-20T10:00:00Z","path":"/m/fast.md","session":null,"chapter":"f1a2:0","body":"Line one\n\u001b[1mbold\u001b[0m\tline"}}"#
+    private let scheduleRow = #"{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192"}}"#
+
+    private func checkDetails(_ task: XrayItem?, _ memory: XrayItem?, _ schedule: XrayItem?, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(task?.info, XrayInfo(fields: [F(label: "Status", value: "in_progress"), F(label: "Note", value: "see CI"),
+                                                     F(label: "Blocked by", value: "9, 10"), F(label: "Created", value: when("2026-11-14T07:01:02Z")),
+                                                     F(label: "Updated", value: "not a date")],
+                                            chapter: "f1a2:4096"), file: file, line: line)
+        XCTAssertEqual(task?.url, URL(string: "https://example.com/t/12"), file: file, line: line)
+        XCTAssertEqual(memory?.info, XrayInfo(fields: [F(label: "Kind", value: "feedback"), F(label: "Path", value: "/m/fast.md"),
+                                                       F(label: "Updated", value: when("2026-11-20T10:00:00Z"))],
+                                              body: "Line one\nbold line", chapter: "f1a2:0"), "nulls and empties left out", file: file, line: line)
+        XCTAssertNil(memory?.url, file: file, line: line)
+        XCTAssertEqual(schedule?.info, XrayInfo(fields: [F(label: "Status", value: "pending"), F(label: "Schedule", value: "in 20m"),
+                                                         F(label: "Next run", value: when("2026-11-27T08:25:00Z")),
+                                                         F(label: "Last run", value: when("2026-11-27T08:04:00Z")),
+                                                         F(label: "Fires", value: "14"), F(label: "Created", value: when("2026-11-27T08:05:00Z"))],
+                                                chapter: "f1a2:8192"), "a prompt the title holds whole isn't repeated", file: file, line: line)
+    }
+
+    func testRowDetails() {
+        checkDetails(XrayLists.decode(.tasks, lines([taskRow])).first, XrayLists.decode(.memory, lines([memoryRow])).first,
+                     XrayLists.decode(.schedules, lines([scheduleRow])).first)
+        let long = String(repeating: "y", count: 300)
+        let s = XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"h","prompt":"\#(long)"}}"#])).first
+        XCTAssertEqual(s?.info?.body, long, "a prompt past the title's cap shows whole")
+        XCTAssertNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "questions keep their flow")
+    }
+
+    func testFollowRowDetails() {
+        var f = XrayFollow()
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks"}"#, #"{"task":{"id":"12","title":"old"}}"#, #"{"done":true}"#,
+                          #"{"schema":1,"block":"memory"}"#, #"{"done":true}"#, #"{"schema":1,"block":"schedules"}"#, #"{"done":true}"#]))
+        XCTAssertEqual(f.feed(chunk([taskRow, memoryRow, scheduleRow])), [.tasks, .memory, .schedules])
+        checkDetails(f.items(.tasks).first, f.items(.memory).first, f.items(.schedules).first)
+    }
 
     func testDecodeTasks() {
         let d = lines([
@@ -147,7 +197,7 @@ final class XrayListsTests: XCTestCase {
             #"{"task":"flat"}"#,
             #"{"done":true,"count":3,"dropped":0}"#,
         ])
-        XCTAssertEqual(XrayLists.decode(.tasks, d), [
+        XCTAssertEqual(bare(XrayLists.decode(.tasks, d)), [
             XrayItem(title: "Fix the login test", detail: "in_progress · see CI"),
             XrayItem(title: "Bell and break", detail: "pending"),
         ])
@@ -171,7 +221,7 @@ final class XrayListsTests: XCTestCase {
             #"{"memory":{"#,
             #"{"done":true,"count":2,"dropped":0}"#,
         ])
-        XCTAssertEqual(XrayLists.decode(.memory, d), [
+        XCTAssertEqual(bare(XrayLists.decode(.memory, d)), [
             XrayItem(title: "Fast delivery", detail: "feedback · test fast while building"),
             XrayItem(title: "/r/CLAUDE.md", detail: "instructions · /r/CLAUDE.md"),
         ])
@@ -187,7 +237,7 @@ final class XrayListsTests: XCTestCase {
             #"{"done":true,"count":3,"dropped":0}"#,
         ])
         let rows = XrayLists.decode(.schedules, d)
-        XCTAssertEqual(Array(rows.prefix(2)), [
+        XCTAssertEqual(bare(Array(rows.prefix(2))), [
             XrayItem(title: "check CI on #812", detail: "every 10 minutes · pending"),
             XrayItem(title: "in 20m", detail: "in 20m · fired"),
         ])
@@ -228,7 +278,7 @@ final class XrayListsTests: XCTestCase {
             #"{"memory":{"id":"m","title":"Notes","kind":"feedback"}}"#,
             #"{"done":true,"count":1}"#,
         ])), [.memory], "a line split across chunks")
-        XCTAssertEqual(f.items(.memory), [XrayItem(title: "Notes", detail: "feedback")])
+        XCTAssertEqual(bare(f.items(.memory)), [XrayItem(title: "Notes", detail: "feedback")])
         XCTAssertEqual(f.feed(chunk([
             #"{"schema":1,"task":{"id":"3","title":"Three","status":"pending"}}"#,
             #"{"task":{"id":"1","title":"One, done","status":"completed"}}"#,
@@ -236,7 +286,7 @@ final class XrayListsTests: XCTestCase {
             #"{"schedule":{"id":"c","kind":"cron","human":"hourly","status":"pending","prompt":"check"}}"#,
         ])), [.tasks, .schedules])
         XCTAssertEqual(f.items(.tasks).map(\.title), ["One, done", "Three"], "replaced in place, new last, gone removed")
-        XCTAssertEqual(f.items(.schedules), [XrayItem(title: "check", detail: "hourly · pending")])
+        XCTAssertEqual(bare(f.items(.schedules)), [XrayItem(title: "check", detail: "hourly · pending")])
         XCTAssertEqual(f.feed(chunk([#"{"schema":1,"reset":{"why":"rotated"}}"#, #"{"schema":1,"block":"tasks","source":"none"}"#,
                                      #"{"done":true,"count":0}"#])), [.tasks])
         XCTAssertEqual(f.items(.tasks), [], "a block again starts its rows over")
