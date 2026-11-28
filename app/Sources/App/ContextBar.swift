@@ -93,12 +93,14 @@ struct ContextBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(.bar)
-        .overlay(alignment: .bottom) { Divider() }
+        // #2115: the element is set before the background: `.bar` runs up under the nav bar, and an
+        // element taken after it spanned the nav bar (0,0,402,148) and covered the back button.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(session.contextAccessibility)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 

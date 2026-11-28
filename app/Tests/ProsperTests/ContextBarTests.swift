@@ -84,6 +84,47 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(f.model.width, ideal, accuracy: 0.5, "no truncation")
     }
 
+    /// #2115: under an inline nav bar, the bar's one accessibility element covers the 32 pt bar only,
+    /// not the `.bar` material that runs up under the nav bar (QA saw (0,0,402,148)), so the
+    /// back button stays its own target.
+    @MainActor func testAccessibilityFrameIsTheBarOnly() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 700)
+        var s = DchSession(name: "t"); s.agents = 2
+        let host = UIHostingController(rootView: NavigationStack {
+            Color.clear
+                .safeAreaInset(edge: .top, spacing: 0) { ContextBar(session: s, open: {}) }
+                .navigationTitle("t").navigationBarTitleDisplayMode(.inline)
+        })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        // SwiftUI builds its accessibility nodes only for an assistive client: switch on the
+        // automation flag XCUITest uses (libAccessibility, test target only).
+        let sym = try XCTUnwrap(dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled"))
+        let automation = unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
+        automation(true)
+        defer { automation(false) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        func find(_ o: NSObject, _ depth: Int = 0) -> NSObject? {
+            if (o.accessibilityLabel ?? "").hasSuffix("X-ray"), o.isAccessibilityElement { return o }
+            guard depth < 40 else { return nil }
+            var kids = (o.accessibilityElements as? [NSObject]) ?? []
+            let n = o.accessibilityElementCount()
+            if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
+            if let v = o as? UIView { kids += v.subviews }
+            return kids.lazy.compactMap { find($0, depth + 1) }.first
+        }
+        let el = try XCTUnwrap(find(host.view), "the bar's element was found")
+        let nav = try XCTUnwrap(host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first)
+        let navBottom = nav.navigationBar.convert(nav.navigationBar.bounds, to: nil).maxY
+        let f = el.accessibilityFrame
+        XCTAssertGreaterThan(navBottom, 40, "the nav bar was laid out")
+        XCTAssertEqual(f.height, 32, accuracy: 4, "the element is the 32 pt bar: \(f)")
+        XCTAssertGreaterThanOrEqual(f.minY, navBottom - 0.5, "the element starts under the nav bar: \(f)")
+    }
+
     func testDecodeListShells() throws {
         let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","shells":2},{"name":"b"},{"name":"c","shells":-1},{"name":"d","shells":"3"},{"name":"e","shells":true},{"name":"f","shells":1.5},{"name":"g","shells":0}]"#.utf8))
         XCTAssertEqual(rows.map(\.shells), [2, nil, nil, nil, nil, nil, 0])
