@@ -47,13 +47,28 @@ enum AgentCommand {
 
     /// #2084: `start`'s create for any `command` (empty: dch's `$SHELL`) in `group`; a refusal
     /// (no_group among them) throws before any session opens.
+    /// #2110: with a group, dch 1.204's child re-checks it before its session draws; a group
+    /// deleted in between ends the create with the child's stderr line (0x10), then serve's
+    /// 0x13 no_group once it reaps the child (its loop polls every 100 ms). dch sends no
+    /// "re-check passed", so a grouped create reads on for `groupGrace` past the first output.
     static func spawn(name: String, command: [String], group: String?, on transport: SessionTransport) async throws -> String {
         let stream = try await transport.create(name: name, command: command, cols: 80, rows: 24, group: group)
         for await _ in stream.output { break }
+        if group != nil, stream.refusal == nil {
+            let drain = Task { for await _ in stream.output {} }   // ends at the FIN after a late 0x13
+            let end = ContinuousClock.now + groupGrace
+            while ContinuousClock.now < end, stream.refusal == nil, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            drain.cancel()
+        }
         stream.close()
         if let msg = stream.refusal { throw TransportError.server(msg) }   // 0x13: no session made
         return name
     }
+
+    /// How long a grouped create waits past its first output for a late no_group: 5x serve's poll.
+    static let groupGrace: Duration = .milliseconds(500)
 }
 
 /// Account settings (PLAN §3 / §6.3): sign in/out and the mandatory in-app Delete

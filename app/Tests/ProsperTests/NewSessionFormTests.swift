@@ -48,8 +48,9 @@ final class NewSessionFormTests: XCTestCase {
 
     // MARK: The wire
 
-    /// A loopback host that records the first frame and answers `reply` (type, payload).
-    private func host(_ reply: (UInt8, String)) async throws -> (ProsperTransport, Box<[(UInt8, Data)]>, NWListener) {
+    /// A loopback host that records the first frame and answers `reply` (type, payload), then
+    /// `late` 150 ms on (a 0x13 there closes, as serve's late no_group does).
+    private func host(_ reply: (UInt8, String), late: (UInt8, String)? = nil) async throws -> (ProsperTransport, Box<[(UInt8, Data)]>, NWListener) {
         let requests = Box<[(UInt8, Data)]>([])
         let listener = try loopbackServer { c in
             let buf = Box(Data())
@@ -60,6 +61,12 @@ final class NewSessionFormTests: XCTestCase {
                         requests.v.append(frame)
                         c.send(content: FrameCodec.encode(reply.0, Data(reply.1.utf8)), contentContext: .finalMessage,
                                isComplete: reply.0 == 0x13, completion: .idempotent)
+                        if let late {
+                            DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+                                c.send(content: FrameCodec.encode(late.0, Data(late.1.utf8)), contentContext: .finalMessage,
+                                       isComplete: late.0 == 0x13, completion: .idempotent)
+                            }
+                        }
                     }
                     if done || err != nil { c.cancel() } else { read() }
                 }
@@ -98,6 +105,20 @@ final class NewSessionFormTests: XCTestCase {
         do {
             _ = try await AgentCommand.spawn(name: "a", command: [], group: "Gone", on: t)
             XCTFail("no_group opened a session")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "no such group in the config")
+        }
+    }
+
+    /// #2110: dch 1.204's child re-check fails after serve's: its stderr line (0x10), then 0x13
+    /// no_group. The form gets the error (shown inline, no finish), not a session that ends.
+    func testLateNoGroupAfterOutputIsAnError() async throws {
+        let (t, _, l) = try await host((0x10, "dch: --group: no group Gone in the config (no_group)\r\n"),
+                                       late: (0x13, #"{"code":"no_group","message":"no such group in the config"}"#))
+        defer { l.cancel() }
+        do {
+            _ = try await NewSessionForm.spawn(agent: false, name: "a", group: "Gone", on: t)
+            XCTFail("a late no_group opened a session")
         } catch {
             XCTAssertEqual(error.localizedDescription, "no such group in the config")
         }
