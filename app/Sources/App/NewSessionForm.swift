@@ -22,7 +22,12 @@ struct NewSessionForm: View {
                     TextField("Name (optional)", text: $name)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                } footer: { Text("Opens a fresh dch session on \(host).") }
+                } footer: {
+                    // The error lives here (#2110): under the buttons it sat behind the keyboard;
+                    // in the name footer it stays visible and moves nothing.
+                    if let error { Text(error).foregroundStyle(.red) }
+                    else { Text("Opens a fresh dch session on \(host).") }
+                }
                 if let groups {
                     Picker("Group", selection: $group) {
                         Text(Self.automatic(name, groups)).tag(String?.none)
@@ -35,8 +40,6 @@ struct NewSessionForm: View {
                         .disabled(AgentCommand.taken(name, in: sessions) != nil)
                 }
                 .disabled(busy)
-                // Under the buttons: a new row above them pushed Create under the keyboard (#2084).
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
             }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
