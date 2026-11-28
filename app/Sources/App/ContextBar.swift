@@ -113,16 +113,23 @@ struct XrayDrawer: View {
     var ops: Set<SessionVerb> = []
     @State private var lists: [XrayTab: [XrayItem]] = [:]
     @State private var picked: XrayTab?
+    @State private var query = ""
+    @State private var hits: [XrayItem]?
+    @State private var searchFailed = false
     @Environment(\.openURL) private var openURL
 
+    private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
+
     var body: some View {
-        let tabs = XrayTab.shown(meta: session.meta, lists: lists)
+        let tabs = XrayTab.shown(meta: session.meta, lists: lists, xray: xray)
         let tab = picked.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
         NavigationStack {
             Group {
                 if let tab {
                     List {
-                        if tabs.count > 1 {
+                        if tabs.count > 4 {
+                            capsules(tabs, tab)
+                        } else if tabs.count > 1 {
                             Picker("X-ray", selection: Binding(get: { tab }, set: { picked = $0 })) {
                                 ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
                             }
@@ -130,7 +137,11 @@ struct XrayDrawer: View {
                             .listRowBackground(Color.clear)
                             .listRowInsets(EdgeInsets())
                         }
-                        if tab == .prs { prSection } else { listSection(tab) }
+                        switch tab {
+                        case .prs: prSection
+                        case .search: searchSection
+                        default: listSection(tab)
+                        }
                     }
                 } else {
                     Text("No pull requests open in this session.")
@@ -166,15 +177,70 @@ struct XrayDrawer: View {
         }
     }
 
+    /// #2096: past four tabs the segments would cut their titles: a scrolling row of capsules.
+    private func capsules(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(tabs, id: \.self) { t in
+                    Button { picked = t } label: {
+                        Text(t.segmentTitle).font(.subheadline.weight(.medium)).fixedSize()
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Capsule().fill(t == tab ? Color.accentColor : Color.secondary.opacity(0.15)))
+                            .foregroundStyle(t == tab ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(t.title)
+                    .accessibilityAddTraits(t == tab ? .isSelected : [])
+                }
+            }
+        }
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets())
+    }
+
     private func listSection(_ tab: XrayTab) -> some View {
         Section(tab.title) {
             ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: item.title).lineLimit(2)
-                    if !item.detail.isEmpty {
-                        Text(verbatim: item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                link(tab == .refs ? .refs : .prompts, item)
+            }
+        }
+    }
+
+    /// #2096: a Prompts or Search row pushes its chapter, a Refs row its mentions.
+    @ViewBuilder private func link(_ kind: XrayTab, _ item: XrayItem) -> some View {
+        if let transport, let key = item.key {
+            NavigationLink {
+                if kind == .refs {
+                    XrayRefView(name: session.name, ref: item, transport: transport)
+                } else {
+                    XrayChapterView(name: session.name, anchor: key, title: item.title, transport: transport)
+                }
+            } label: { XrayRow(item: item) }
+        } else {
+            XrayRow(item: item)
+        }
+    }
+
+    private var searchSection: some View {
+        Section("Search") {
+            TextField("Search this session", text: $query)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit {
+                    guard let q = XrayCorpus.query(query), let transport else { return }
+                    Task {
+                        hits = nil
+                        searchFailed = false
+                        hits = await XrayCorpus.runSearch(name: session.name, query: q, over: transport)
+                        searchFailed = hits == nil
                     }
                 }
+            if searchFailed {
+                Text("Search failed").foregroundStyle(.secondary)
+            } else if let hits {
+                if hits.isEmpty { Text("No matches.").foregroundStyle(.secondary) }
+                ForEach(Array(hits.enumerated()), id: \.offset) { link(.prompts, $1) }
             }
         }
     }

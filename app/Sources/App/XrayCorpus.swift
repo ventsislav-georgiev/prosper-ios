@@ -1,0 +1,222 @@
+import SwiftUI
+import OSLog
+
+/// #2096: the drawer's Prompts, Refs and Search tabs and their detail views, over the host's ctl op.
+/// Shapes from dch's README, "X-ray queries": `--xray <n> --json` (chapters, refs), `--chapter`,
+/// `--ref` (NDJSON) and `--search`. Every host string is untrusted: plain, capped, drawn verbatim.
+enum XrayCorpus {
+    static let maxEntryText = 4000
+    private static let log = Logger(subsystem: "eu.illegible.prosper", category: "xray")
+
+    /// One ctl read: its stdout on exit 0, else nil (logged).
+    static func read(_ t: SessionTransport, _ argv: [String]) async -> Data? {
+        do {
+            let r = try await t.ctl(argv: argv)
+            if r.exit == 0 { return r.stdout }
+            log.error("xray \(argv.dropFirst(2).first ?? "", privacy: .public) exit \(r.exit)")
+        } catch {
+            log.error("xray \(argv.dropFirst(2).first ?? "", privacy: .public) failed: \(error, privacy: .public)")
+        }
+        return nil
+    }
+
+    /// The three reads a tap or a submit makes; nil when the read or its decode failed.
+    static func loadChapter(name: String, anchor: String, over t: SessionTransport) async -> [Entry]? {
+        await read(t, ["--xray", name, "--chapter", anchor, "--json"]).flatMap(chapter)
+    }
+    static func loadRef(name: String, ref: String, over t: SessionTransport) async -> (definitions: [XrayItem], mentions: [XrayItem])? {
+        await read(t, ["--xray", name, "--ref", ref, "--json"]).map(self.ref)
+    }
+    static func runSearch(name: String, query q: String, over t: SessionTransport) async -> [XrayItem]? {
+        await read(t, ["--xray", name, "--search", q, "--json"]).flatMap(search)
+    }
+
+    private static func object(_ d: Data) -> [String: Any]? { (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] }
+    private static func str(_ o: [String: Any], _ k: String) -> String? {
+        (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    private static func time(_ o: [String: Any]) -> String? {
+        (o["at"] as? Double).map { Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) }
+    }
+
+    /// `--xray <n> --json`: the chapters newest first (keyed by anchor) and the refs (keyed by
+    /// their `--ref` argument: a term by its key, any other shape by its text, README "Refs").
+    static func decode(_ d: Data) -> (chapters: [XrayItem], refs: [XrayItem])? {
+        guard let o = object(d) else { return nil }
+        let chapters = ((o["chapters"] as? [Any]) ?? []).reversed().compactMap { c -> XrayItem? in
+            guard let c = c as? [String: Any], let anchor = c["anchor"] as? String,
+                  let title = (c["auto"] as? Bool == true ? str(c, "summary") : nil) ?? str(c, "title") else { return nil }
+            return XrayItem(title: title, detail: [time(c), str(c, "tools") ?? str(c, "kind")].compactMap { $0 }.joined(separator: " · "),
+                            key: anchor)
+        }
+        let refs = ((o["refs"] as? [Any]) ?? []).compactMap { r -> XrayItem? in
+            guard let r = r as? [String: Any], let shape = r["shape"] as? String, let text = r["text"] as? String,
+                  let arg = shape == "term" ? r["key"] as? String : text, (1...256).contains(arg.utf8.count),
+                  SessionMeta.plain(arg) == arg, let title = str(r, "text") else { return nil }
+            let n = (r["count"] as? Int).map { SessionMeta.words($0, "mention") }
+            let url = shape == "url" && text.hasPrefix("https://") ? URL(string: text) : nil
+            return XrayItem(title: title, detail: [shape, str(r, "title"), n].compactMap { $0 }.joined(separator: " · "),
+                            key: arg, url: url)
+        }
+        return (Array(chapters.prefix(XrayLists.maxRows)), Array(refs.prefix(XrayLists.maxRows)))
+    }
+
+    /// One entry of a chapter: who said it, its text (multi-line, capped) and whether it is code.
+    struct Entry: Hashable {
+        let who: String
+        let text: String
+        let mono: Bool
+    }
+
+    /// `--chapter <anchor> --json`: its `entries`; one with no text or role is skipped.
+    static func chapter(_ d: Data) -> [Entry]? {
+        guard let o = object(d), let entries = o["entries"] as? [Any] else { return nil }
+        return entries.prefix(XrayLists.maxRows).compactMap { e in
+            guard let e = e as? [String: Any], let role = e["role"] as? String, let raw = e["text"] as? String else { return nil }
+            let tool = str(e, "tool")
+            let who = switch role {
+            case "user": "You"
+            case "assistant": "Reply"
+            case "tool": tool ?? "Command"
+            case "output": "Output" + (tool.map { " · \($0)" } ?? "") + (e["error"] as? Bool == true ? " · error" : "")
+            default: SessionMeta.plain(role)
+            }
+            let text = block(raw)
+            return text.isEmpty ? nil : Entry(who: who, text: text, mono: role == "tool" || role == "output")
+        }
+    }
+
+    /// `--ref <ref> --json` NDJSON: the definitions and the mentions; every other line is skipped.
+    static func ref(_ d: Data) -> (definitions: [XrayItem], mentions: [XrayItem]) {
+        var defs: [XrayItem] = [], mentions: [XrayItem] = []
+        for line in d.split(separator: UInt8(ascii: "\n")) where defs.count + mentions.count < XrayLists.maxRows {
+            guard let o = object(Data(line)) else { continue }
+            if let m = o["mention"] as? [String: Any], let s = str(m, "sentence") ?? str(m, "line") {
+                let turn = (m["turn"] as? Int).map { "p\($0)" }
+                mentions.append(XrayItem(title: s, detail: [str(m, "who"), turn, time(m)].compactMap { $0 }.joined(separator: " · "),
+                                         key: m["chapter"] as? String))
+            } else if let f = o["definition"] as? [String: Any], let t = str(f, "title") {
+                defs.append(XrayItem(title: t, detail: [str(f, "passage"), time(f)].compactMap { $0 }.joined(separator: " · ")))
+            }
+        }
+        return (defs, mentions)
+    }
+
+    /// `--search <text> --json`: its hits, keyed by chapter; a hit with no snippet is skipped.
+    static func search(_ d: Data) -> [XrayItem]? {
+        guard let o = object(d), let hits = o["hits"] as? [Any] else { return nil }
+        return hits.prefix(XrayLists.maxRows).compactMap { h in
+            guard let h = h as? [String: Any], let s = str(h, "snippet") else { return nil }
+            let who = h["answer"] as? Bool == true ? "likely answer" : str(h, "tool") ?? str(h, "who")
+            return XrayItem(title: s, detail: [who, str(h, "turn_title"), time(h)].compactMap { $0 }.joined(separator: " · "),
+                            key: h["chapter"] as? String)
+        }
+    }
+
+    /// The search text as sent: control and bidi characters dropped, trimmed, at most 200
+    /// characters and dch's 200 bytes; nil when under dch's 2 bytes.
+    static func query(_ s: String) -> String? {
+        var q = SessionMeta.plain(s.filter { !$0.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) } })
+            .trimmingCharacters(in: .whitespaces)
+        while q.utf8.count > 200 { q.removeLast() }
+        q = q.trimmingCharacters(in: .whitespaces)
+        return q.utf8.count >= 2 ? q : nil
+    }
+
+    /// Multi-line host text: line breaks kept, other control and bidi characters dropped, capped.
+    static func block(_ s: String, cap: Int = maxEntryText) -> String {
+        let bidi = Set("\u{200E}\u{200F}\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}".unicodeScalars)
+        var out = String.UnicodeScalarView()
+        for u in s.prefix(cap).unicodeScalars where !bidi.contains(u) {
+            if "\n\u{2028}\u{2029}".unicodeScalars.contains(u) { out.append("\n") }
+            else if u == "\t" { out.append(" ") }
+            else if u.value >= 0x20, !(0x7F...0x9F).contains(u.value) { out.append(u) }
+        }
+        let t = String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.count > cap ? t + "\n…" : t
+    }
+}
+
+/// #2096: one row of a corpus list, as the drawer's other lists draw it.
+struct XrayRow: View {
+    let item: XrayItem
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: item.title).lineLimit(2)
+            if !item.detail.isEmpty {
+                Text(verbatim: item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+/// #2096: one chapter's entries, read when pushed.
+struct XrayChapterView: View {
+    let name: String
+    let anchor: String
+    let title: String
+    let transport: SessionTransport
+    @State private var entries: [XrayCorpus.Entry]?
+    @State private var failed = false
+
+    var body: some View {
+        List {
+            if failed {
+                Text("Could not load this chapter.").foregroundStyle(.secondary)
+            } else if let entries {
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: e.who).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(verbatim: e.text).font(e.mono ? .caption.monospaced() : .body).textSelection(.enabled)
+                    }
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .navigationTitle(Text(verbatim: title))
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            entries = await XrayCorpus.loadChapter(name: name, anchor: anchor, over: transport)
+            failed = entries == nil
+        }
+    }
+}
+
+/// #2096: one ref's definitions and mentions (default scope), read when pushed.
+struct XrayRefView: View {
+    let name: String
+    let ref: XrayItem
+    let transport: SessionTransport
+    @State private var got: (definitions: [XrayItem], mentions: [XrayItem])?
+    @State private var failed = false
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        List {
+            if let url = ref.url {
+                Button("Open link") { openURL(url) }
+            }
+            if failed {
+                Text("Could not load this ref.").foregroundStyle(.secondary)
+            } else if let got {
+                if !got.definitions.isEmpty {
+                    Section("Definitions") { ForEach(Array(got.definitions.enumerated()), id: \.offset) { XrayRow(item: $1) } }
+                }
+                Section("Mentions") {
+                    if got.mentions.isEmpty { Text("No mentions found.").foregroundStyle(.secondary) }
+                    ForEach(Array(got.mentions.enumerated()), id: \.offset) { XrayRow(item: $1) }
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .navigationTitle(Text(verbatim: ref.title))
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard let key = ref.key else { failed = true; return }
+            got = await XrayCorpus.loadRef(name: name, ref: key, over: transport)
+            failed = got == nil
+        }
+    }
+}

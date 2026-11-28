@@ -108,7 +108,7 @@ final class XrayListsTests: XCTestCase {
         f.replies["--tasks"] = (Data(#"{"task":{"title":"Fix it","status":"active"}}"#.utf8), 0)
         f.replies["--memory"] = (Data(#"{"memory":{"title":"Notes"}}"#.utf8), 1)   // a non-zero exit: no rows
         await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
-        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
+        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
                                       ["--xray", "api", "--memory", "--json"], ["--xray", "api", "--schedules", "--json"]])
         XCTAssertEqual(got[.tasks], [XrayItem(title: "Fix it", detail: "active")])
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: got), [.tasks], "failed and empty reads show no tab")
