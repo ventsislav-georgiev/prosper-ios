@@ -69,7 +69,7 @@ final class ContextBarTests: XCTestCase {
         s.agents = 88; s.shells = 99; s.meta = prs(77)
         s.model = "claude-opus-4-7-with-a-very-long-name-indeed"; s.effort = "xhigh"
         let f = frames(s, width: 320), ideal = frames(s, width: 2000).model.width
-        XCTAssertGreaterThan(f.xray.width, 20, "the label was measured")
+        XCTAssertGreaterThan(f.xray.width, 5, "the chevron was measured")
         XCTAssertLessThanOrEqual(f.xray.maxX, 320 - 16 + 0.5, "inside the bar's trailing padding")
         XCTAssertGreaterThanOrEqual(f.xray.minX, 0)
         XCTAssertLessThan(f.model.width, ideal - 1, "the model text truncates")

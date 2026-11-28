@@ -37,7 +37,7 @@ extension DchSession {
     }
 }
 
-/// #2098: the X-ray label's frame in the bar, read by the layout test.
+/// #2098: the X-ray chevron's frame in the bar, read by the layout test.
 struct XrayFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
@@ -49,7 +49,7 @@ struct ModelFrameKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
-/// #2081: the second header row under the session's nav bar: the counts on the left, "X-ray"
+/// #2081: the second header row under the session's nav bar: the counts on the left, the X-ray chevron
 /// at the right edge. The whole row is one button that opens the drawer.
 struct ContextBar: View {
     let session: DchSession
@@ -77,10 +77,7 @@ struct ContextBar: View {
                         })
                 }
                 Spacer(minLength: 8)
-                HStack(spacing: 3) {
-                    Text("X-ray").fontWeight(.medium)
-                    Image(systemName: "chevron.down").imageScale(.small)
-                }
+                Image(systemName: "chevron.down").imageScale(.medium).fontWeight(.semibold)
                 .fixedSize()
                 .foregroundStyle(.tint)
                 .background(GeometryReader { g in
@@ -132,12 +129,13 @@ struct XrayDrawer: View {
                         if tabs.count > 4 {
                             capsules(tabs, tab)
                         } else if tabs.count > 1 {
-                            Picker("X-ray", selection: Binding(get: { tab }, set: { picked = $0 })) {
+                            Picker("X-ray tabs", selection: Binding(get: { tab }, set: { picked = $0 })) {
                                 ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
                             }
                             .pickerStyle(.segmented)
                             .listRowBackground(Color.clear)
                             .listRowInsets(EdgeInsets())
+                            .accessibilityLabel("X-ray tabs")   // the nav title is gone
                         }
                         switch tab {
                         case .prs: prSection
@@ -145,16 +143,17 @@ struct XrayDrawer: View {
                         default: listSection(tab)
                         }
                     }
+                    .modifier(TopMargin())   // tabs right under the grabber
                 } else {
                     Text("No pull requests open in this session.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .navigationTitle("X-ray")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)   // root only: pushed chapter/ref views keep theirs
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .confirmationDialog("Send this answer to \(session.name)?", isPresented: confirming, titleVisibility: .visible) {
             if let argv = answer?.argv(name: session.name) {
                 Button("Send") { send(argv) }
@@ -315,5 +314,13 @@ struct XrayDrawer: View {
                 .foregroundStyle(SessionStateStyle.blocked.tint)
             if !pr.title.isEmpty { Text(verbatim: pr.title).foregroundStyle(.primary).lineLimit(2) }
         }
+    }
+}
+
+/// #2111: the drawer's tabs right under the grabber. shortcut: iOS 16 keeps the list's default
+/// top margin (contentMargins is iOS 17+); drop the check when the target reaches 17.
+private struct TopMargin: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 17, *) { content.contentMargins(.top, 8, for: .scrollContent) } else { content }
     }
 }
