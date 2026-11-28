@@ -252,7 +252,7 @@ final class SpyTransport: SessionTransport {
         stream.resizes.append((cols, rows))
         return stream
     }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         stream
     }
     func kill(name: String) async throws {}

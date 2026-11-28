@@ -280,7 +280,7 @@ private final class ScriptedMac: SessionTransport {
         return try script[min(lists, script.count) - 1].get()
     }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
     func kill(name: String) async throws {}
     func rename(name: String, alias: String?) async throws {}
 }
@@ -290,7 +290,7 @@ private final class CountingMac: SessionTransport {
     var lists = 0
     func listSessions() async throws -> [DchSession] { lists += 1; return [] }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
     func kill(name: String) async throws {}
     func rename(name: String, alias: String?) async throws {}
 }

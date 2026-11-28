@@ -1504,7 +1504,7 @@ final class DeliveryTransport: SessionTransport {
         streams.append(s)
         return s
     }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         try await attach(name: name ?? "", cols: cols, rows: rows)
     }
     func kill(name: String) async throws {}

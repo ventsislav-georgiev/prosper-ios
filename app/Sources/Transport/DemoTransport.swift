@@ -23,7 +23,7 @@ final class DemoTransport: SessionTransport {
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream {
         DemoStream(kind: name == "claude" ? .claude : .shell)
     }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         DemoStream(kind: (name == "claude") ? .claude : .shell)
     }
     func kill(name: String) async throws {}

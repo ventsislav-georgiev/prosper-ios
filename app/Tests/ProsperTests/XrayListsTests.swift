@@ -86,7 +86,7 @@ final class XrayListsTests: XCTestCase {
         var replies: [String: (Data, Int)] = [:]
         func listSessions() async throws -> [DchSession] { [] }
         func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
-        func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
+        func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
         func kill(name: String) async throws {}
         func rename(name: String, alias: String?) async throws {}
         func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {

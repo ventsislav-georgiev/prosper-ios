@@ -42,7 +42,13 @@ enum AgentCommand {
     /// from the first output on (17-164 ms after spawn); a client closed sooner leaves no
     /// session. Closing only detaches: the session keeps running for the attach that follows.
     static func start(_ setting: String, name: String, on transport: SessionTransport) async throws -> String {
-        let stream = try await transport.create(name: name, command: argv(setting), cols: 80, rows: 24)
+        try await spawn(name: name, command: argv(setting), group: nil, on: transport)
+    }
+
+    /// #2084: `start`'s create for any `command` (empty: dch's `$SHELL`) in `group`; a refusal
+    /// (no_group among them) throws before any session opens.
+    static func spawn(name: String, command: [String], group: String?, on transport: SessionTransport) async throws -> String {
+        let stream = try await transport.create(name: name, command: command, cols: 80, rows: 24, group: group)
         for await _ in stream.output { break }
         stream.close()
         if let msg = stream.refusal { throw TransportError.server(msg) }   // 0x13: no session made

@@ -585,7 +585,7 @@ private final class BadgeDemo: SessionTransport {
         }
     }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { try await demo.attach(name: name, cols: cols, rows: rows) }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         try await demo.create(name: name, command: command, cols: cols, rows: rows)
     }
     func kill(name: String) async throws {}

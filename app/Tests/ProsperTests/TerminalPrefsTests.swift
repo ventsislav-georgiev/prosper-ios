@@ -110,7 +110,7 @@ private final class CreateSpy: SessionTransport {
     var created: (name: String?, command: [String])?
     func listSessions() async throws -> [DchSession] { [] }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { stream }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         created = (name, command)
         return stream
     }

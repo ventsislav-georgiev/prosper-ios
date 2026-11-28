@@ -100,8 +100,9 @@ protocol SessionTransport: AnyObject {
     func listSessions() async throws -> [DchSession]
     /// Attach (or create) a session and return its live byte stream.
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream
-    /// Start a new session running `command` (default name when nil).
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream
+    /// Start a new session running `command` (default name when nil; dch's `$SHELL` when empty)
+    /// in config group `group` (nil = by pattern; #2084, only with `.createGroup`).
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream
     func kill(name: String) async throws
     /// Set (or clear, when nil/empty) a session's display alias.
     func rename(name: String, alias: String?) async throws
@@ -191,6 +192,12 @@ extension SessionTransport {
     }
 }
 
+extension SessionTransport {
+    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+        try await create(name: name, command: command, cols: cols, rows: rows, group: nil)
+    }
+}
+
 /// #590: a verb the Mac's server answers beyond the base frames. machineInfo lists them in
 /// `ops`; an older Mac sends no `ops`, and every control needing one stays hidden.
 enum SessionVerb: String {
@@ -209,6 +216,7 @@ enum SessionVerb: String {
     case create        // 0x02
     case pasteImage = "paste_image"   // 0x0a, the image onto the host's clipboard
     case ctl, xray     // #2083: dch serve's 0x30 ctl op, and its --xray forms; never assumed of Prosper
+    case createGroup = "create_group"   // #2084: create's "group"; dch lists it only with create
 
     /// The verbs in a machineInfo `ops` value; unknown names and a missing key give none.
     /// clipboard_max_side without clipboard is none either.

@@ -614,9 +614,10 @@ final class ProsperTransport: SessionTransport {
         try await openStream(F.attach, json(["name": name, "cols": cols, "rows": rows]))
     }
 
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         var o: [String: Any] = ["command": command, "cols": cols, "rows": rows]
         if let name { o["name"] = name }
+        if let group { o["group"] = group }   // #2084: only when chosen; a 0x13 no_group is then the last frame
         return try await openStream(F.create, json(o))
     }
 

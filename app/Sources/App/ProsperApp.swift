@@ -367,8 +367,8 @@ struct SessionListView: View {
     @State private var renaming: DchSession?       // rename alert
     @State private var renameText = ""
     @State private var killing: DchSession?        // kill-confirm alert
-    @State private var creating = false            // new-session alert
-    @State private var newName = ""
+    @State private var creating = false            // the New session form (#2084)
+    @State private var created: DchSession?        // its session, opened once the form has gone
     @State private var sleeping = false            // sleep round-trip in flight
     // #590: the Mac's verbs, from the handshake; empty (an older Mac, the demo) hides
     // Restart, the new Stop and the ⋯ menu.
@@ -510,7 +510,7 @@ struct SessionListView: View {
             }
             // #779: only once this screen's handshake ran (no + flashing on a dch host); a dch host lists it.
             if connected, SessionVerb.create.allowed(server: liveMachine?.server, ops: ops) {
-                Button { newName = ""; notice = nil; creating = true } label: { Image(systemName: "plus") }
+                Button { notice = nil; creating = true } label: { Image(systemName: "plus") }
                     .disabled(sleeping || unreachable != nil || error != nil || loading)   // no new session on an unreachable Mac
             }
             controlsMenu
@@ -593,13 +593,12 @@ struct SessionListView: View {
             let cache = (liveMachine ?? machine).flatMap { m in CommandStore.shared().map { (store: $0, machine: m) } }
             CommandsScreen(session: CommandsSession(transport: transport, cache: cache))
         }
-        .alert("New session", isPresented: $creating) {
-            TextField("Name (optional)", text: $newName)
-            Button("Create") { startNew() }
-            Button("Create agent session") { Task { await startAgent() } }
-                .disabled(existingName != nil)
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Opens a fresh dch session on \(title).") }
+        .sheet(isPresented: $creating, onDismiss: { if let s = created { created = nil; open = s } }) {
+            // #2084: the Group picker only where the host takes a group; a chosen group tab preselects it.
+            let groups = ops.contains(.createGroup) ? DchSession.groups(groupsData, sidekick: sidekickPattern) : nil
+            NewSessionForm(host: title, transport: transport, sessions: sessions.map(\.name), groups: groups,
+                           group: groups == nil ? nil : NewSessionForm.preselected(grouped, tab: chosenTab)) { created = $0 }
+        }
     }
 
     /// #1518: the row's actions by touch, the swipe and the long-press menu, in place of the
@@ -808,51 +807,6 @@ struct SessionListView: View {
     /// #814: a rename's alert, as `attempt` words it: nil when it went through or was cancelled.
     static func rename(_ name: String, to alias: String?, on t: SessionTransport) async -> (title: String, message: String)? {
         await attempt("Rename failed", on: t) { try await $0.rename(name: name, alias: alias); return [] }
-    }
-
-    private func startNew() {
-        open = DchSession(name: takeNewName(), alias: nil)
-    }
-
-    /// dch creates the session on first attach; a stable name keeps reconnects
-    /// pinned to it. Generate one when the user doesn't name it.
-    private func takeNewName() -> String {
-        let typed = newName.trimmingCharacters(in: .whitespaces)
-        newName = ""
-        return typed.isEmpty ? "ses-\(String(Int(Date().timeIntervalSince1970), radix: 36))" : typed
-    }
-
-    /// The typed name when a session already has it: dch would attach to that one and
-    /// never run the agent command.
-    private var existingName: String? {
-        AgentCommand.taken(newName, in: sessions.map(\.name))
-    }
-
-    /// Start a session running the Settings agent command (`AgentCommand`), then open it
-    /// by name like any other. The demo has no agent to start, so it opens its sample
-    /// agent session instead.
-    private func startAgent() async {
-        guard !(transport is DemoTransport) else {
-            newName = ""
-            open = DchSession(name: "claude", alias: "claude (sample)")
-            return
-        }
-        // The button is disabled for a taken name; this covers an alert that ignores that.
-        if let taken = existingName {
-            newName = ""
-            notice = "A session named \(taken) already exists, so the agent command would not run."
-            return
-        }
-        let name = takeNewName()
-        let setting = UserDefaults.standard.string(forKey: AgentCommand.key) ?? ""
-        do {
-            open = DchSession(name: try await withDeadline(seconds: 8) {
-                try await AgentCommand.start(setting, name: name, on: transport)
-            }, alias: nil)
-        } catch {
-            guard !isCancellation(error) else { return }
-            self.error = error.localizedDescription
-        }
     }
 
     /// Open a throwaway session that triggers `prosper://sleep` on the Mac, then
@@ -1081,7 +1035,7 @@ extension SessionVerb {
         case .sidekick: "Sidekick sync"   // #761: never shown, a sync failure is only logged
         case .groups: "Groups sync"   // #1769: never shown, as sidekick's
         case .watch: "Session list"   // #775: never shown, a refused stream falls back to the poll
-        case .create: "New session"   // #779: never shown, the + hides instead
+        case .create, .createGroup: "New session"   // #779: never shown, the + hides instead; #2084 inline in the form
         case .pasteImage: "Image paste"   // #779: never shown, the terminal says it in its status line
         case .ctl, .xray: "X-ray"   // #2083: never shown, a failed read is only logged
         }
@@ -1376,7 +1330,7 @@ final class MockTransport: SessionTransport {
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream {
         throw TransportError.notConnected
     }
-    func create(name: String?, command: [String], cols: Int, rows: Int) async throws -> TerminalStream {
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream {
         throw TransportError.notConnected
     }
     func kill(name: String) async throws {}
