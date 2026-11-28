@@ -29,13 +29,14 @@ struct NewSessionForm: View {
                         ForEach(Self.choices(groups), id: \.id) { Text($0.name).tag(Optional($0.name)) }
                     }
                 }
-                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
                 Section {
                     Button("Create") { Task { await create(agent: false) } }
                     Button("Create agent session") { Task { await create(agent: true) } }
                         .disabled(AgentCommand.taken(name, in: sessions) != nil)
                 }
                 .disabled(busy)
+                // Under the buttons: a new row above them pushed Create under the keyboard (#2084).
+                if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
             }
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
@@ -44,7 +45,10 @@ struct NewSessionForm: View {
                 if busy { ToolbarItem(placement: .topBarTrailing) { ProgressView() } }
             }
         }
-        .presentationDetents([.medium, .large])
+        // Full height, no .medium detent (#2084): the keyboard raised a medium sheet to large, and
+        // after a session opened from the form and back, a later sheet was drawn raised while its
+        // touch geometry stayed at medium (QA's AX frames: the inset medium card), so Create and
+        // the Group row sat under the keyboard for touches and did nothing; Cancel, above it, did.
     }
 
     /// Without a group, Create opens the name and its attach creates it (as before); with one, or
@@ -61,15 +65,21 @@ struct NewSessionForm: View {
         busy = true
         defer { busy = false }
         do {
-            let command = agent ? AgentCommand.argv(UserDefaults.standard.string(forKey: AgentCommand.key) ?? "") : []
             let group = group
-            finish(DchSession(name: try await withDeadline(seconds: 8) {
-                try await AgentCommand.spawn(name: name, command: command, group: group, on: transport)
+            finish(DchSession(name: try await withDeadline(seconds: 8) { [transport] in
+                try await Self.spawn(agent: agent, name: name, group: group, on: transport)
             }, alias: nil))
         } catch {
             guard !isCancellation(error) else { return }
             self.error = error.localizedDescription
         }
+    }
+
+    /// The one 0x02 create behind a grouped Create or Create agent session: the Settings agent
+    /// command (or none: dch's `$SHELL`) and the chosen group in the same frame.
+    static func spawn(agent: Bool, name: String, group: String?, on transport: SessionTransport) async throws -> String {
+        let command = agent ? AgentCommand.argv(UserDefaults.standard.string(forKey: AgentCommand.key) ?? "") : []
+        return try await AgentCommand.spawn(name: name, command: command, group: group, on: transport)
     }
 
     private func finish(_ s: DchSession) {
