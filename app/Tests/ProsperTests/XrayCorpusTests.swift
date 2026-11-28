@@ -98,7 +98,7 @@ final class XrayCorpusTests: XCTestCase {
     }
 
     func testTabOrderAndGate() {
-        XCTAssertEqual(XrayTab.allCases, [.prs, .prompts, .tasks, .questions, .memory, .schedules, .refs, .search])
+        XCTAssertEqual(XrayTab.allCases, [.prs, .agents, .shells, .prompts, .tasks, .questions, .memory, .schedules, .refs, .search])
         let one = [XrayItem(title: "a", detail: "")]
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.refs: one, .prompts: one, .tasks: one]), [.prompts, .tasks, .refs],
                        "no Search without xray")

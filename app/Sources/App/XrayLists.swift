@@ -25,11 +25,13 @@ struct XrayInfo: Hashable {
 /// #2083: the drawer's tabs, in their order. Pull requests come from the list's meta; the rest
 /// are one-shot `dch --xray <name> --<kind> --json` reads over the host's ctl op.
 enum XrayTab: Int, CaseIterable, Hashable {
-    case prs, prompts, tasks, questions, memory, schedules, refs, search   // #2096: the order shown
+    case prs, agents, shells, prompts, tasks, questions, memory, schedules, refs, search   // #2096: the order shown
 
     var title: String {
         switch self {
         case .prs: "Pull requests"
+        case .agents: "Agents"
+        case .shells: "Shells"
         case .tasks: "Tasks"
         case .questions: "Questions"
         case .memory: "Memory"
@@ -46,7 +48,7 @@ enum XrayTab: Int, CaseIterable, Hashable {
     /// The read's flag and its rows' wrapper key; nil for the PRs and the #2096 corpus tabs.
     var kind: (flag: String, key: String)? {
         switch self {
-        case .prs, .prompts, .refs, .search: nil
+        case .prs, .agents, .shells, .prompts, .refs, .search: nil
         case .tasks: ("--tasks", "task")
         case .questions: ("--questions", "question")
         case .memory: ("--memory", "memory")
@@ -129,7 +131,7 @@ enum XrayLists {
         case .questions: (s("title"), [s("id"), s("label") ?? s("status")])
         case .memory: (s("title"), [s("kind"), s("note") ?? s("path")])
         case .schedules: (s("prompt") ?? s("human") ?? s("id"), [s("human") ?? s("cron"), s("status")])
-        case .prs, .prompts, .refs, .search: (nil, [])
+        case .prs, .agents, .shells, .prompts, .refs, .search: (nil, [])
         }
         guard let title else { return nil }
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
@@ -161,7 +163,7 @@ enum XrayLists {
                      ("Fires", (o["fires"] as? Int).map { SessionMeta.count($0) }), ("Created", date("created"))]
             // The title holds the first 200 characters: a longer prompt shows whole.
             body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title ? nil : $0 }
-        case .prs, .prompts, .questions, .refs, .search:
+        case .prs, .agents, .shells, .prompts, .questions, .refs, .search:
             return nil
         }
         return XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } },
@@ -204,6 +206,71 @@ enum XrayLists {
 
     /// #2118: the tabs the follow has delivered (main actor, like `each`).
     @MainActor private final class Followed { var tabs = Set<XrayTab>(); nonisolated init() {} }
+
+    // MARK: - Agents and Shells (#2082)
+
+    /// #2082: while the drawer is open, the session's subagents and shells from `--ls-json`
+    /// (README `--ls-json` row: `shells`, `subagents`), read at once and every `every` seconds
+    /// until cancelled. Only over ctl; a failed read keeps the lists shown.
+    static func sessionLists(name: String, ops: Set<SessionVerb>, over t: SessionTransport, every: TimeInterval = 5,
+                             each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
+        guard ops.contains(.ctl) else { return }
+        let each = await cached(name, t, [.agents, .shells], each)
+        while !Task.isCancelled {
+            if let d = await XrayCorpus.read(t, ["--ls-json"]), let got = sessionLists(d, name: name) {
+                await each(.agents, got.agents)
+                await each(.shells, got.shells)
+            }
+            try? await Task.sleep(nanoseconds: UInt64(every * 1e9))
+        }
+    }
+
+    /// The `--ls-json` row named `name`: its subagents and shells (monitors among them, as dch
+    /// orders them). nil when the output is no array; a missing or wrong-typed list is empty.
+    static func sessionLists(_ d: Data, name: String, now: Date = Date()) -> (agents: [XrayItem], shells: [XrayItem])? {
+        guard let rows = (try? JSONSerialization.jsonObject(with: d)) as? [Any] else { return nil }
+        let row = rows.lazy.compactMap { $0 as? [String: Any] }.first { $0["name"] as? String == name }
+        func list(_ k: String) -> [[String: Any]] { ((row?[k] as? [Any]) ?? []).prefix(maxRows).compactMap { $0 as? [String: Any] } }
+        return (list("subagents").compactMap { agent($0, now: now) }, list("shells").compactMap { shell($0, now: now) })
+    }
+
+    private static func str(_ o: [String: Any], _ k: String) -> String? {
+        (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    private static func epoch(_ o: [String: Any], _ k: String) -> Double? { (o[k] as? NSNumber).map(\.doubleValue) }
+    private static func when(_ t: Double?) -> String? {
+        t.map { Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) }
+    }
+
+    /// Seconds under a minute, then the row age's units (4m, 2h, 3d).
+    static func elapsed(_ seconds: Double) -> String {
+        let s = max(0, seconds.isFinite ? seconds : 0)
+        return s < 60 ? "\(Int(s))s" : DchSession.age(s).short
+    }
+
+    static func agent(_ o: [String: Any], now: Date) -> XrayItem? {
+        guard let title = str(o, "description") ?? str(o, "type") else { return nil }
+        let state = str(o, "state")
+        let word = state.map { ["running": "Running", "done": "Done", "failed": "Failed"][$0] ?? $0 }
+        let started = epoch(o, "started"), ended = epoch(o, "ended")
+        let end = state == "running" || ended == nil ? now.timeIntervalSince1970 : ended!
+        let pairs: [(String, String?)] = [("Type", str(o, "type")), ("State", word), ("Started", when(started)),
+                                          ("Ended", when(ended)), ("Agent id", str(o, "id"))]
+        return XrayItem(title: title, detail: [str(o, "type"), word, started.map { elapsed(end - $0) }].compactMap { $0 }.joined(separator: " · "),
+                        info: XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } }))
+    }
+
+    static func shell(_ o: [String: Any], now: Date) -> XrayItem? {
+        guard let title = str(o, "description") ?? str(o, "command") else { return nil }
+        let kind = o["monitor"] as? Bool == true ? "Monitor" : o["background"] as? Bool == true ? "Background" : "Shell"
+        let started = epoch(o, "started")
+        let from = str(o, "agent_description")
+        let pairs: [(String, String?)] = [("Kind", kind), ("Command", str(o, "command")), ("Started", when(started)),
+                                          ("PID", (o["pid"] as? Int).map(String.init)), ("Output", str(o, "output")), ("From agent", from)]
+        return XrayItem(title: title, detail: [kind, started.map { elapsed(now.timeIntervalSince1970 - $0) }, from.map { "from \($0)" }]
+                            .compactMap { $0 }.joined(separator: " · "),
+                        info: XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } }))
+    }
 
     // MARK: - Cache (#2118)
 

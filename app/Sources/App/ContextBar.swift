@@ -160,7 +160,9 @@ struct XrayDrawer: View {
         }
         .task {
             guard let transport else { return }
+            async let agents: Void = XrayLists.sessionLists(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }   // #2082
             await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+            await agents
         }
     }
 

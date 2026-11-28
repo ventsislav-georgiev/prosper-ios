@@ -110,8 +110,9 @@ final class XrayListsTests: XCTestCase {
         func rename(name: String, alias: String?) async throws {}
         func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {
             await MainActor.run { asked.append(argv) }
-            while await MainActor.run(body: { held.contains(argv[2]) }) { try await Task.sleep(nanoseconds: 10_000_000) }
-            guard let r = replies[argv[2]] else { throw TransportError.server("no") }
+            let key = argv.count > 2 ? argv[2] : argv[0]   // #2082: `--ls-json` alone
+            while await MainActor.run(body: { held.contains(key) }) { try await Task.sleep(nanoseconds: 10_000_000) }
+            guard let r = replies[key] else { throw TransportError.server("no") }
             return r
         }
     }
@@ -263,6 +264,105 @@ final class XrayListsTests: XCTestCase {
         let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
         XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.memory: one, .schedules: one]), [.prs, .memory, .schedules])
         XCTAssertEqual(XrayTab.shown(meta: SessionMeta(merged: 2), lists: [:]), [.prs], "merged only still shows PRs")
+        // #2082: Agents and Shells right after PRs, each only with rows.
+        XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.agents: [], .shells: []]), [.prs])
+        XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.tasks: one, .shells: one, .agents: one]), [.prs, .agents, .shells, .tasks])
+        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.shells: one]), [.shells])
+    }
+
+    // MARK: - Agents and Shells (#2082, README `--ls-json`)
+
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private func stamp(_ t: Double) -> String { Date(timeIntervalSince1970: t).formatted(date: .abbreviated, time: .shortened) }
+
+    private var lsJSON: Data {
+        Data(#"""
+        [{"name":"other","subagents":[{"id":"x","type":"Explore","description":"Not this one","started":1799999000,"state":"running","row":0}],
+          "shells":[{"id":"y","pid":1,"started":1799999000,"command":"sleep 9","output":"/t/y.output","pgid":1}]},
+         {"name":"api","agents":2,
+          "subagents":[
+            {"id":"a1","type":"worker","description":"Fix the \u202elogin\u0007 test","started":1799999700,"state":"running","row":0},
+            {"id":"a2","type":"Explore","description":"","started":1799990000,"state":"done","ended":1799993725,"row":null},
+            {"id":"a3","type":"Plan","description":"Plan it","started":1799999950.5,"state":"failed","ended":1799999980.9},
+            {"id":"a4","type":"","description":""},
+            "junk"],
+          "shells":[
+            {"id":"s1","pid":4242,"started":1799999990,"command":"npm test","output":"/tmp/t/s1.output","pgid":4242},
+            {"id":"s2","pid":4300,"started":1799996400,"command":"make build 2>&1","output":"/tmp/t/s2.output","pgid":4300,"agent":"a1","agent_description":"Fix the login test","description":"Build it","background":true},
+            {"id":null,"pid":4400,"started":1799999880,"command":"tail -f log","pgid":4400,"monitor":true}]}]
+        """#.utf8)
+    }
+
+    func testAgentsAndShellsOfTheNamedSession() throws {
+        let got = try XCTUnwrap(XrayLists.sessionLists(lsJSON, name: "api", now: now))
+        XCTAssertEqual(bare(got.agents), [XrayItem(title: "Fix the login test", detail: "worker · Running · 5m"),
+                                          XrayItem(title: "Explore", detail: "Explore · Done · 1h"),
+                                          XrayItem(title: "Plan it", detail: "Plan · Failed · 30s")],
+                       "only api's rows; running: now − started, else ended − started; an empty description shows the type")
+        guard got.agents.count == 3 else { return }
+        XCTAssertEqual(got.agents[0].info, XrayInfo(fields: [F(label: "Type", value: "worker"), F(label: "State", value: "Running"),
+                                                            F(label: "Started", value: stamp(1799999700)), F(label: "Agent id", value: "a1")]))
+        XCTAssertEqual(got.agents[1].info?.fields.map(\.label), ["Type", "State", "Started", "Ended", "Agent id"])
+        XCTAssertEqual(got.agents[1].info?.fields[3].value, stamp(1799993725))
+        XCTAssertEqual(bare(got.shells), [XrayItem(title: "npm test", detail: "Shell · 10s"),
+                                          XrayItem(title: "Build it", detail: "Background · 1h · from Fix the login test"),
+                                          XrayItem(title: "tail -f log", detail: "Monitor · 2m")])
+        guard got.shells.count == 3 else { return }
+        XCTAssertEqual(got.shells[1].info, XrayInfo(fields: [F(label: "Kind", value: "Background"), F(label: "Command", value: "make build 2>&1"),
+                                                            F(label: "Started", value: stamp(1799996400)), F(label: "PID", value: "4300"),
+                                                            F(label: "Output", value: "/tmp/t/s2.output"), F(label: "From agent", value: "Fix the login test")]))
+        XCTAssertEqual(got.shells[2].info?.fields.map(\.label), ["Kind", "Command", "Started", "PID"], "a monitor with a null id and no output")
+        XCTAssertNil(got.shells[0].url)
+        XCTAssertNil(got.shells[0].info?.chapter)
+        let other = try XCTUnwrap(XrayLists.sessionLists(lsJSON, name: "other", now: now))
+        XCTAssertEqual(other.agents.map(\.title), ["Not this one"])
+        XCTAssertEqual(other.shells.map(\.title), ["sleep 9"])
+    }
+
+    func testMissingOrWrongTypedListsAreEmpty() throws {
+        let d = Data(#"[{"name":"api","shells":"no","subagents":[{"id":7,"type":"Explore","description":["x"],"started":"soon","state":3}]},{"name":"old"}]"#.utf8)
+        let api = try XCTUnwrap(XrayLists.sessionLists(d, name: "api", now: now))
+        XCTAssertEqual(api.shells, [], "a wrong-typed list is empty")
+        XCTAssertEqual(bare(api.agents), [XrayItem(title: "Explore", detail: "Explore")], "wrong-typed fields drop, the row stays")
+        let old = try XCTUnwrap(XrayLists.sessionLists(d, name: "old", now: now))
+        XCTAssertEqual(old.agents, [], "an older master leaves the keys out")
+        XCTAssertEqual(old.shells, [])
+        XCTAssertEqual(XrayLists.sessionLists(d, name: "gone", now: now)?.agents, [])
+        XCTAssertNil(XrayLists.sessionLists(Data("{}".utf8), name: "api"), "no array: keep what is shown")
+    }
+
+    @MainActor
+    func testSessionListsRereadUntilTheDrawerCloses() async throws {
+        let f = Fake()
+        f.replies["--ls-json"] = (lsJSON, 0)
+        var got: [XrayTab: [XrayItem]] = [:]
+        await XrayLists.sessionLists(name: "api", ops: [.xray], over: f, every: 0.02) { got[$0] = $1 }
+        XCTAssertEqual(f.asked, [], "no ctl, nothing sent")
+        let poll = Task { await XrayLists.sessionLists(name: "polled", ops: [.ctl], over: f, every: 0.02) { got[$0] = $1 } }
+        try await until { f.asked.count >= 3 }
+        XCTAssertGreaterThanOrEqual(f.asked.count, 3, "read again while open")
+        XCTAssertEqual(Set(f.asked), [["--ls-json"]])
+        poll.cancel()
+        await poll.value
+        let n = f.asked.count
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(f.asked.count, n, "closing the drawer stops the re-read")
+
+        f.replies["--ls-json"] = (lsJSON, 0)
+        await withTaskGroup(of: Void.self) { g in   // one read, then closed
+            g.addTask { await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f, every: 60) { got[$0] = $1 } }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            g.cancelAll()
+        }
+        XCTAssertEqual(got[.agents]?.count, 3)
+        got = [:]
+        f.held = ["--ls-json"]
+        let reopen = Task { await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f) { got[$0] = $1 } }
+        try await until { got[.shells] != nil }
+        XCTAssertEqual(got[.shells]?.count, 3, "a reopen shows the cached lists before the read returns")
+        reopen.cancel()
+        f.held = []
+        await reopen.value
     }
 
     // MARK: - Live (#2097)
