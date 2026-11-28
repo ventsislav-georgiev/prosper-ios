@@ -202,7 +202,7 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(cut?.body, "first line\nsecond bold\n\nthird\n…")
         let notCut = XrayLists.decode(.tasks, lines([descRow(desc + #""cut":"true","#)])).first?.info
         XCTAssertEqual(notCut?.body, multi?.body, "only a real true marks a cut")
-        for tail in [#""description":null,"#, ""] {
+        for tail in [#""description":null,"#, "", #""description":"   ","#, #""description":"\n\n","#] {
             let i = XrayLists.decode(.tasks, lines([descRow(tail)])).first?.info
             XCTAssertNil(i?.body)
             XCTAssertEqual(i?.fields, [F(label: "Status", value: "in_progress"), F(label: "Note", value: "first line")])

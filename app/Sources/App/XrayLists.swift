@@ -153,7 +153,7 @@ enum XrayLists {
             let blocked = (o["blocked_by"] as? [Any])?.compactMap { $0 as? String }.map(SessionMeta.plain).filter { !$0.isEmpty }
             // dch 1.211.0: the whole description (up to 16 KB; "cut" when longer). The note is its
             // first line, so it shows only without a body. An older dch sends no description.
-            if let d = o["description"] as? String, !d.isEmpty {
+            if let d = o["description"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {   // whitespace only: no body
                 let b = XrayCorpus.block(d, cap: 16_384)
                 body = SessionMeta.isTrue(o["cut"]) ? b + "\n…" : b
             }
