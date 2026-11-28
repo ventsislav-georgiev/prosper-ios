@@ -124,7 +124,11 @@ enum XrayCorpus {
     }
 
     /// Multi-line host text: line breaks kept, other control and bidi characters dropped, capped.
-    static func block(_ s: String, cap: Int = maxEntryText) -> String {
+    static func block(_ raw: String, cap: Int = maxEntryText) -> String {
+        // #2109: whole ANSI escape sequences go first, so the cap counts visible text.
+        let s = raw.replacingOccurrences(
+            of: "(?:\u{1B}\\[|\u{9B})[\u{20}-\u{3F}]*[\u{40}-\u{7E}]|\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)|\u{1B}[\u{40}-\u{5F}]",
+            with: "", options: .regularExpression)
         let bidi = Set("\u{200E}\u{200F}\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}".unicodeScalars)
         var out = String.UnicodeScalarView()
         for u in s.prefix(cap).unicodeScalars where !bidi.contains(u) {

@@ -53,7 +53,7 @@ final class XrayCorpusTests: XCTestCase {
         XCTAssertEqual(Array(e.prefix(3)), [
             .init(who: "You", text: "Fix it now", mono: false),
             .init(who: "Bash", text: "git status", mono: true),
-            .init(who: "Output · Bash · error", text: "line 1\nline 2[0m", mono: true),
+            .init(who: "Output · Bash · error", text: "line 1\nline 2", mono: true),
         ])
         XCTAssertEqual(e.count, 4, "a bad entry skipped")
         XCTAssertEqual(e.last?.text.count, XrayCorpus.maxEntryText + 2, "capped, with a mark")
@@ -100,6 +100,15 @@ final class XrayCorpusTests: XCTestCase {
                        "no Search without xray")
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.prompts: []], xray: true), [.search], "Search even with nothing else")
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.refs: one], xray: true), [.refs, .search])
+    }
+
+    /// #2109: ANSI escape sequences are stripped whole, not just the ESC byte.
+    func testBlockStripsEscapes() {
+        XCTAssertEqual(XrayCorpus.block("QA out\u{1B}[31m red\u{202E}evil"), "QA out redevil")
+        XCTAssertEqual(XrayCorpus.block("a\u{9B}1;2Hb"), "ab")
+        XCTAssertEqual(XrayCorpus.block("\u{1B}]8;;https://x\u{07}link\u{1B}]8;;\u{07}"), "link")
+        XCTAssertEqual(XrayCorpus.block("x\u{1B}]0;t\u{1B}\\y\u{1B}Mz"), "xyz")
+        XCTAssertEqual(XrayCorpus.block("end\u{1B}"), "end")
     }
 
     func testQuery() {
