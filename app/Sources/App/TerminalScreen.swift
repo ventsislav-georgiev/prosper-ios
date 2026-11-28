@@ -1476,14 +1476,18 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private func animateKeyboard(_ n: Notification?, offset: CGFloat) {
         let dur = (n?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
         let target = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
-        kbAnimGen += 1
+        // A dismissal posts both the frame change and the hide. The second finds the content
+        // already headed to the same lift: its animation is a no-op that completes at once, so it
+        // must not own the mask, or the resting mask came back as a band for the whole lower.
+        let joins = kbAnimating && target == tv.transform
+        if !joins { kbAnimGen += 1 }
         let gen = kbAnimGen
         // A move in flight counts: a numpad swap during it must not bring the mask back early.
-        let moves = kbAnimating || abs(target.ty - tv.transform.ty) >= 0.5
+        let moves = !joins && (kbAnimating || abs(target.ty - tv.transform.ty) >= 0.5)
         if moves { kbAnimating = true; view.layer.mask = nil }
         UIView.animate(withDuration: dur, animations: {
             self.tv.transform = target
-            if !moves { self.clipPartialRow() }
+            if !moves && !self.kbAnimating { self.clipPartialRow() }
             self.view.layoutIfNeeded()
         }, completion: { _ in
             guard moves, gen == self.kbAnimGen else { return }

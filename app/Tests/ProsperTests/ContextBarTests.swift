@@ -175,6 +175,24 @@ final class ContextBarTests: XCTestCase {
         XCTAssertNil(vc.view.layer.mask, "a layout pass mid-animation keeps it off")
         until { vc.view.layer.mask != nil }
         XCTAssertTrue(edgeOK(), "the mask is back at the row edge")
+        // A dismissal as the app gets it: the frame change and the hide, both to the same rest.
+        // The second finds the content already headed there: its no-op animation must not
+        // end the move (that put the resting mask back as a band for the whole lower).
+        let gone = CGRect(x: 0, y: 700, width: 390, height: 300)
+        for hideFirst in [false, true] {
+            post(UIResponder.keyboardWillChangeFrameNotification, kb)
+            until { vc.view.layer.mask != nil }
+            if hideFirst { post(UIResponder.keyboardWillHideNotification, gone) }
+            post(UIResponder.keyboardWillChangeFrameNotification, gone)
+            if !hideFirst { post(UIResponder.keyboardWillHideNotification, gone) }
+            for _ in 0..<6 {
+                spin(0.05)
+                XCTAssertNil(vc.view.layer.mask, "no mask while the content lowers (hide first: \(hideFirst))")
+            }
+            until { vc.view.layer.mask != nil }
+            XCTAssertEqual(tvv.transform.ty, 0)
+            XCTAssertTrue(edgeOK(), "the mask is back at rest after the lower")
+        }
         // A raise and an at-once lower: one mask, correct, after the last animation.
         post(UIResponder.keyboardWillHideNotification, CGRect(x: 0, y: 700, width: 390, height: 300))
         post(UIResponder.keyboardWillChangeFrameNotification, kb)
