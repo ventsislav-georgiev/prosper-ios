@@ -107,6 +107,7 @@ struct ContextBar: View {
 
 /// #2081: the session's drawer. Only tabs with data show (#2083): the open PRs, then the X-ray
 /// lists read once as it opens when the host offers `xray`; a segmented picker with two or more.
+/// #2097: Tasks, Memory and Schedules stay live while it is open; a question can be answered.
 struct XrayDrawer: View {
     let session: DchSession
     var transport: SessionTransport?
@@ -116,6 +117,7 @@ struct XrayDrawer: View {
     @State private var query = ""
     @State private var hits: [XrayItem]?
     @State private var searchFailed = false
+    @State private var answer: XrayAnswer?
     @Environment(\.openURL) private var openURL
 
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
@@ -153,9 +155,17 @@ struct XrayDrawer: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
+        .confirmationDialog("Send this answer to \(session.name)?", isPresented: confirming, titleVisibility: .visible) {
+            if let argv = answer?.argv(name: session.name) {
+                Button("Send") { send(argv) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(verbatim: answer?.text ?? "")
+        }
         .task {
             guard let transport else { return }
-            await XrayLists.load(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+            await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
         }
     }
 
@@ -201,7 +211,61 @@ struct XrayDrawer: View {
     private func listSection(_ tab: XrayTab) -> some View {
         Section(tab.title) {
             ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
-                link(tab == .refs ? .refs : .prompts, item)
+                if tab == .questions {
+                    question(item)
+                } else {
+                    link(tab == .refs ? .refs : .prompts, item)
+                }
+            }
+            // The answered question left the list on its reread: its result stays here.
+            if tab == .questions, let a = answer, case .done(let ok, let text) = a.phase,
+               !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
+                Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
+            }
+        }
+    }
+
+    /// #2097: a question row; Answer opens a field under it, Send asks before anything goes out,
+    /// and the result stays under the row.
+    @ViewBuilder private func question(_ item: XrayItem) -> some View {
+        XrayRow(item: item)
+        if let qid = item.key, transport != nil {
+            if let a = answer, a.qid == qid {
+                switch a.phase {
+                case .editing, .confirming:
+                    TextField("Answer", text: Binding(get: { answer?.text ?? "" }, set: { answer?.text = $0 }), axis: .vertical)
+                        .lineLimit(1...6)
+                    HStack {
+                        Button("Cancel", role: .cancel) { answer = nil }
+                        Spacer()
+                        Button("Send…") { answer?.review() }.disabled(!a.sendable)
+                    }
+                    .buttonStyle(.borderless)
+                case .sending:
+                    ProgressView()
+                case .done(let ok, let text):
+                    Text(verbatim: text).foregroundStyle(ok ? Color.secondary : Color.red)
+                }
+            } else {
+                Button("Answer") { answer = XrayAnswer(qid: qid) }
+            }
+        }
+    }
+
+    /// #2097: "Send this answer to <session>?"; only its Send runs `--answer`.
+    private var confirming: Binding<Bool> {
+        Binding(get: { answer?.phase == .confirming },
+                set: { if !$0, answer?.phase == .confirming { answer?.phase = .editing } })
+    }
+
+    private func send(_ argv: [String]) {
+        guard let transport else { return }
+        answer?.phase = .sending
+        Task {
+            let r = await XrayLists.answer(argv, over: transport)
+            answer?.phase = .done(ok: r.ok, text: r.text)
+            if r.ok {   // the follow has no questions: read them again
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions]) { lists[$0] = $1 }
             }
         }
     }

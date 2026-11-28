@@ -61,16 +61,19 @@ enum XrayLists {
     private static let log = Logger(subsystem: "eu.illegible.prosper", category: "xray")
 
     /// #2083: each list read once, in parallel, `each` called as one lands. Nothing is sent unless
-    /// the host offered `xray`; a failed read is logged and shows no tab.
-    static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
+    /// the host offered `xray`; a failed read is logged and shows no tab. #2097: only `tabs`
+    /// (Prompts reads the corpus, which feeds Refs too).
+    static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         await withTaskGroup(of: [(XrayTab, [XrayItem])].self) { g in
-            g.addTask {   // #2096: the corpus object feeds Prompts and Refs
-                let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode)
-                return [(.prompts, c?.chapters ?? []), (.refs, c?.refs ?? [])]
+            if tabs.contains(.prompts) {
+                g.addTask {   // #2096: the corpus object feeds Prompts and Refs
+                    let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode)
+                    return [(.prompts, c?.chapters ?? []), (.refs, c?.refs ?? [])]
+                }
             }
-            for tab in XrayTab.allCases {
+            for tab in XrayTab.allCases where tabs.contains(tab) {
                 guard let kind = tab.kind else { continue }
                 g.addTask {
                     do {
@@ -93,19 +96,153 @@ enum XrayLists {
         guard let key = tab.kind?.key else { return [] }
         var out: [XrayItem] = []
         for line in stdout.split(separator: UInt8(ascii: "\n")) where out.count < maxRows {
-            guard let o = ((try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any])?[key] as? [String: Any]
-            else { continue }
-            func s(_ k: String) -> String? { (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 } }
-            let (title, detail): (String?, [String?]) = switch tab {
-            case .tasks: (s("title"), [s("label") ?? s("status"), s("note")])
-            case .questions: (s("title"), [s("id"), s("label") ?? s("status")])
-            case .memory: (s("title"), [s("kind"), s("note") ?? s("path")])
-            case .schedules: (s("prompt") ?? s("human") ?? s("id"), [s("human") ?? s("cron"), s("status")])
-            case .prs, .prompts, .refs, .search: (nil, [])
-            }
-            guard let title else { continue }
-            out.append(XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · ")))
+            guard let o = ((try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any])?[key] as? [String: Any],
+                  let item = item(tab, o) else { continue }
+            out.append(item)
         }
         return out
     }
+
+    /// One row object as its tab shows it; nil without a title. A question's `key` is its qid (#2097).
+    static func item(_ tab: XrayTab, _ o: [String: Any]) -> XrayItem? {
+        func s(_ k: String) -> String? { (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 } }
+        let (title, detail): (String?, [String?]) = switch tab {
+        case .tasks: (s("title"), [s("label") ?? s("status"), s("note")])
+        case .questions: (s("title"), [s("id"), s("label") ?? s("status")])
+        case .memory: (s("title"), [s("kind"), s("note") ?? s("path")])
+        case .schedules: (s("prompt") ?? s("human") ?? s("id"), [s("human") ?? s("cron"), s("status")])
+        case .prs, .prompts, .refs, .search: (nil, [])
+        }
+        guard let title else { return nil }
+        return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
+                        key: tab == .questions ? o["id"] as? String : nil)
+    }
+
+    // MARK: - Live (#2097)
+
+    static let followed: [XrayTab] = [.tasks, .memory, .schedules]
+
+    /// #2097: while the drawer is open: the corpus and Questions read once, Tasks, Memory and
+    /// Schedules kept live over `--xray <n> --json --follow …` (README "Tasks and Memory in the
+    /// stream"). A follow that ends before its first block (refused, an older dch's exit 2) falls
+    /// back to the one-shot reads. Cancelling this task ends the follow (0x34).
+    static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
+                     each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
+        guard ops.contains(.ctl), ops.contains(.xray) else { return }
+        async let once: Void = load(name: name, ops: ops, over: t, tabs: [.prompts, .questions], each: each)
+        var f = XrayFollow()
+        do {
+            for try await chunk in t.ctlStream(argv: ["--xray", name, "--json", "--follow", "--tasks", "--memory", "--schedules"]) {
+                for tab in f.feed(chunk) { await each(tab, f.items(tab)) }
+            }
+        } catch {
+            log.error("xray follow failed: \(error, privacy: .public)")
+        }
+        if !f.started, !Task.isCancelled {
+            await load(name: name, ops: ops, over: t, tabs: Set(followed), each: each)
+        }
+        await once
+    }
+
+    // MARK: - Answering (#2097)
+
+    /// One line for what `--answer` did (README "Answering"): its JSON line, else the error.
+    static func answer(_ argv: [String], over t: SessionTransport) async -> (ok: Bool, text: String) {
+        do {
+            let r = try await t.ctl(argv: argv)
+            let o = r.stdout.split(separator: UInt8(ascii: "\n")).lazy
+                .compactMap { (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any] }.first
+            if r.exit == 0, o?["answered"] as? Bool == true { return (true, "Answered.") }
+            let why = [o?["why"] as? String, o?["detail"] as? String].compactMap { $0 }.filter { !$0.isEmpty }
+            return (false, "Not answered: " + (why.isEmpty ? "exit \(r.exit)" : SessionMeta.plain(why.joined(separator: ": "))))
+        } catch {
+            return (false, "Not answered: " + error.localizedDescription)
+        }
+    }
+}
+
+/// #2097: one question's answer as it is written, confirmed and sent. Nothing can be sent
+/// before `review()` moved it to `confirming`.
+struct XrayAnswer: Equatable {
+    enum Phase: Equatable { case editing, confirming, sending, done(ok: Bool, text: String) }
+    let qid: String
+    var text = ""
+    var phase = Phase.editing
+
+    /// dch's rule: 1 to 4000 bytes, not only blanks (the host checks the rest again).
+    var sendable: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 4000
+    }
+
+    mutating func review() { if phase == .editing, sendable { phase = .confirming } }
+
+    /// The ctl argv, only while confirming.
+    func argv(name: String) -> [String]? {
+        phase == .confirming ? ["--xray", name, "--answer", qid, text, "--json"] : nil
+    }
+}
+
+/// #2097: the follow stream's Tasks, Memory and Schedules blocks, rows kept by `id` as dch's
+/// README says: a block header starts its rows over, a row line replaces its id in place or
+/// adds it last, `gone` removes it. A block is shown only once its `done` line closed it.
+struct XrayFollow {
+    private var rows: [XrayTab: [[String: Any]]] = [:]
+    private var open: XrayTab?
+    private var line = Data()
+    private var skipping = false
+    /// A first block arrived: the stream carries the lists.
+    private(set) var started = false
+    /// A line past this is skipped (the snapshot can be MiBs; it isn't read here).
+    var lineCap = 1 << 20
+
+    /// The tabs whose rows changed in `chunk`, with any partial line kept for the next.
+    mutating func feed(_ chunk: Data) -> Set<XrayTab> {
+        var changed = Set<XrayTab>()
+        for b in chunk {
+            if b != UInt8(ascii: "\n") {
+                if !skipping { line.append(b) }
+                if line.count > lineCap { line = Data(); skipping = true }
+                continue
+            }
+            if !skipping, let tab = apply(line) { changed.insert(tab) }
+            line = Data()
+            skipping = false
+        }
+        return changed.filter { $0 != open }
+    }
+
+    func items(_ tab: XrayTab) -> [XrayItem] {
+        Array((rows[tab] ?? []).lazy.compactMap { XrayLists.item(tab, $0) }.prefix(XrayLists.maxRows))
+    }
+
+    private mutating func apply(_ line: Data) -> XrayTab? {
+        guard let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        if let block = o["block"] as? String {
+            open = XrayLists.followed.first { $0.kind?.key == Self.key(block) }
+            if let open { rows[open] = []; started = true }
+            return open
+        }
+        if o["done"] != nil {
+            defer { open = nil }
+            return open
+        }
+        for tab in XrayLists.followed {
+            guard let key = tab.kind?.key, let row = o[key] as? [String: Any] else { continue }
+            var list = rows[tab] ?? []
+            let i = (row["id"] as? String).flatMap { id in list.firstIndex { $0["id"] as? String == id } }
+            if row["gone"] as? Bool == true {
+                if let i { list.remove(at: i) }
+            } else if let i {
+                list[i] = row
+            } else if list.count < 5000 {
+                list.append(row)
+            }
+            rows[tab] = list
+            return tab
+        }
+        return nil
+    }
+
+    /// A header's `block` to its rows' key: "tasks" → "task".
+    private static func key(_ block: String) -> String { block == "memory" ? block : String(block.dropLast()) }
 }

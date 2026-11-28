@@ -84,6 +84,18 @@ final class XrayListsTests: XCTestCase {
     private final class Fake: SessionTransport {
         var asked: [[String]] = []
         var replies: [String: (Data, Int)] = [:]
+        /// #2097: the follow's stdout chunks, then exit 0; nil refuses it.
+        var follow: [Data]?
+        var follows: [[String]] = []
+        func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> {
+            follows.append(argv)
+            let follow = follow
+            return AsyncThrowingStream { c in
+                guard let follow else { return c.finish(throwing: TransportError.refused(code: "busy", message: "no")) }
+                follow.forEach { c.yield($0) }
+                c.finish()
+            }
+        }
         func listSessions() async throws -> [DchSession] { [] }
         func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
         func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
@@ -141,7 +153,7 @@ final class XrayListsTests: XCTestCase {
             #"{"question":{"id":"OQ-4","title":42}}"#,
             #"{"done":true,"count":1,"dropped":0}"#,
         ])
-        XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN")])
+        XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN", key: "OQ-3")])
     }
 
     func testDecodeMemory() {
@@ -186,5 +198,113 @@ final class XrayListsTests: XCTestCase {
         let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
         XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.memory: one, .schedules: one]), [.prs, .memory, .schedules])
         XCTAssertEqual(XrayTab.shown(meta: SessionMeta(merged: 2), lists: [:]), [.prs], "merged only still shows PRs")
+    }
+
+    // MARK: - Live (#2097)
+
+    private func chunk(_ l: [String]) -> Data { Data((l.joined(separator: "\n") + "\n").utf8) }
+
+    func testFollowAppliesDeltas() {
+        var f = XrayFollow()
+        let first = chunk([
+            #"{"schema":1,"snapshot":{"schema":1,"session":"api","chapters":[],"refs":[]}}"#,
+            #"{"schema":1,"block":"tasks","session":"api","source":"claude","title":null,"partial":false}"#,
+            #"{"task":{"id":"1","title":"One","status":"active"}}"#,
+            #"{"task":{"id":"2","title":"Two","status":"pending"}}"#,
+        ])
+        XCTAssertEqual(f.feed(first), [], "an open block shows nothing yet")
+        XCTAssertTrue(f.started)
+        XCTAssertEqual(f.feed(Data(#"{"done":true,"count":2}"#.utf8) + Data("\n".utf8) + Data(#"{"schema":1,"block":"mem"#.utf8)), [.tasks])
+        XCTAssertEqual(f.items(.tasks).map(\.title), ["One", "Two"])
+        XCTAssertEqual(f.feed(chunk([
+            #"ory","source":"claude","title":null,"partial":false}"#,
+            #"{"memory":{"id":"m","title":"Notes","kind":"feedback"}}"#,
+            #"{"done":true,"count":1}"#,
+        ])), [.memory], "a line split across chunks")
+        XCTAssertEqual(f.items(.memory), [XrayItem(title: "Notes", detail: "feedback")])
+        XCTAssertEqual(f.feed(chunk([
+            #"{"schema":1,"task":{"id":"3","title":"Three","status":"pending"}}"#,
+            #"{"task":{"id":"1","title":"One, done","status":"completed"}}"#,
+            #"{"task":{"id":"2","gone":true}}"#,
+            #"{"schedule":{"id":"c","kind":"cron","human":"hourly","status":"pending","prompt":"check"}}"#,
+        ])), [.tasks, .schedules])
+        XCTAssertEqual(f.items(.tasks).map(\.title), ["One, done", "Three"], "replaced in place, new last, gone removed")
+        XCTAssertEqual(f.items(.schedules), [XrayItem(title: "check", detail: "hourly · pending")])
+        XCTAssertEqual(f.feed(chunk([#"{"schema":1,"reset":{"why":"rotated"}}"#, #"{"schema":1,"block":"tasks","source":"none"}"#,
+                                     #"{"done":true,"count":0}"#])), [.tasks])
+        XCTAssertEqual(f.items(.tasks), [], "a block again starts its rows over")
+        f.lineCap = 64
+        XCTAssertEqual(f.feed(Data((String(repeating: "x", count: 200) + "\n").utf8) + chunk([#"{"task":{"id":"9","title":"Nine"}}"#])), [.tasks],
+                       "a line past the cap is skipped, the next one read")
+    }
+
+    @MainActor
+    func testLiveFollowsAndFallsBackWhenRefused() async {
+        let f = Fake()
+        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        var got: [XrayTab: [XrayItem]] = [:]
+        await XrayLists.live(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
+        XCTAssertEqual(f.follows, [["--xray", "api", "--json", "--follow", "--tasks", "--memory", "--schedules"]])
+        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--json"], ["--xray", "api", "--questions", "--json"],
+                                      ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--memory", "--json"],
+                                      ["--xray", "api", "--schedules", "--json"]], "refused: the one-shot reads")
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Polled"])
+
+        let g = Fake()
+        g.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])]
+        got = [:]
+        await XrayLists.live(name: "api", ops: [.ctl, .xray], over: g) { got[$0] = $1 }
+        XCTAssertEqual(Set(g.asked), [["--xray", "api", "--json"], ["--xray", "api", "--questions", "--json"]], "following: no list polls")
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"])
+    }
+
+    func testCtlStreamYieldsUntilTheExit() async throws {
+        let (t, _) = try await host([(0x31, Data("a\n".utf8)), (0x32, Data("w".utf8)), (0x31, Data("b\n".utf8)), (0x33, Data(#"{"exit":0}"#.utf8))])
+        var out = Data()
+        for try await c in t.ctlStream(argv: ["--xray", "api", "--json", "--follow"]) { out.append(c) }
+        XCTAssertEqual(String(decoding: out, as: UTF8.self), "a\nb\n")
+    }
+
+    func testClosingTheDrawerCancelsTheFollow() async throws {
+        let block = chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])
+        let (t, got) = try await host([(0x31, block)])   // never exits
+        let seen = Box(false)
+        let live = Task { await XrayLists.live(name: "api", ops: [.ctl, .xray], over: t) { tab, _ in if tab == .tasks { seen.v = true } } }
+        let end = Date().addingTimeInterval(3)
+        while !seen.v, Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(seen.v, "the follow's block landed")
+        XCTAssertFalse(got.v.contains { $0.0 == 0x34 })
+        live.cancel()
+        let end2 = Date().addingTimeInterval(3)
+        while !got.v.contains(where: { $0.0 == 0x34 }), Date() < end2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(got.v.contains { $0.0 == 0x34 }, "a 0x34 went out")
+        await live.value
+    }
+
+    // MARK: - Answering (#2097)
+
+    @MainActor
+    func testAnswerOnlyAfterConfirm() async {
+        var a = XrayAnswer(qid: "OQ-7")
+        XCTAssertNil(a.argv(name: "api"), "nothing to send while editing")
+        a.text = " \n "
+        a.review()
+        XCTAssertEqual(a.phase, .editing, "blanks are not an answer")
+        a.text = "Yes, ship it."
+        XCTAssertNil(a.argv(name: "api"))
+        a.review()
+        XCTAssertEqual(a.phase, .confirming)
+        let argv = a.argv(name: "api")
+        XCTAssertEqual(argv, ["--xray", "api", "--answer", "OQ-7", "Yes, ship it.", "--json"])
+
+        let f = Fake()
+        f.replies["--answer"] = (Data(#"{"answered":true,"id":"OQ-7"}"#.utf8), 0)
+        let r = await XrayLists.answer(argv!, over: f)
+        XCTAssertEqual(f.asked, [argv!])
+        XCTAssertEqual(r.ok, true)
+        f.replies["--answer"] = (Data(#"{"answered":false,"id":"OQ-7","why":"not_open","detail":"answered elsewhere"}"#.utf8), 5)
+        let no = await XrayLists.answer(argv!, over: f)
+        XCTAssertEqual(no.ok, false)
+        XCTAssertEqual(no.text, "Not answered: not_open: answered elsewhere")
     }
 }

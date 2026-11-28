@@ -246,6 +246,41 @@ final class ProsperTransport: SessionTransport {
 
     static let ctlTooLong = "ctl output too long"
 
+    /// #2097: `ctl` without the buffer: each 0x31's bytes yielded as they land, stderr dropped,
+    /// 0x33 ends it (exit 0 finishes, any other throws), a 0x13 throws. Its own connection, no
+    /// cap: the consumer holds what it keeps. Ending the consumer sends 0x34, then closes.
+    func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { cont in
+            let task = Task {
+                do {
+                    let conn = try await connect()
+                    defer { conn.cancel() }
+                    try Task.checkCancellation()
+                    conn.send(content: FrameCodec.encode(F.ctl, json(["argv": argv])), completion: .contentProcessed { _ in })
+                    var buf = Data()
+                    let cancel = FrameCodec.encode(F.ctlCancel, Data())
+                    while true {
+                        if Task.isCancelled { try? await Self.send(conn, cancel); return }
+                        let (t, p) = try await withTaskCancellationHandler { try await FrameCodec.read(from: conn, &buf) } onCancel: {
+                            conn.send(content: cancel, completion: .contentProcessed { _ in conn.cancel() })
+                        }
+                        switch t {
+                        case F.ctlOut: cont.yield(p)
+                        case F.ctlErr: continue
+                        case F.ctlExit:
+                            let code = ((try? JSONSerialization.jsonObject(with: p)) as? [String: Any])?["exit"] as? Int
+                            if code != 0 { throw TransportError.protocolError("ctl exit \(code.map(String.init) ?? "unreadable")") }
+                            cont.finish()
+                            return
+                        default: _ = try Self.expect((t, p), F.ctlExit)
+                        }
+                    }
+                } catch { cont.finish(throwing: error) }
+            }
+            cont.onTermination = { _ in task.cancel() }
+        }
+    }
+
     // MARK: - Clipboard history (#621)
 
     func clipboardList(limit: Int, before: String?, since: String?) async throws -> [ClipboardRow] {

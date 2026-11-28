@@ -156,6 +156,10 @@ protocol SessionTransport: AnyObject {
 
     /// #2083: one dch verb on a dch serve host (its `ctl` op): its stdout and exit status.
     func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int)
+    /// #2097: the same op as stdout chunks as they come, for a verb that runs until stopped
+    /// (`--xray <n> --follow`). Finishes on exit 0, throws on any other; ending the consumer
+    /// sends 0x34 and closes the connection.
+    func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error>
 }
 
 /// #590: the demo and the test stubs have no dch behind them. Their machine lists no
@@ -187,6 +191,9 @@ extension SessionTransport {
     func sidekickSync(_ mine: SidekickValue) async throws -> SidekickValue { throw TransportError.server("Not supported here.") }
     func groupsSync() async throws -> [SessionGroup] { throw TransportError.server("Not supported here.") }
     func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) { throw TransportError.server("Not supported here.") }
+    func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
+    }
     func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
