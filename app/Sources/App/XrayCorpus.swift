@@ -230,6 +230,30 @@ struct XrayRefView: View {
     }
 }
 
+/// #2126: one field of a detail view. Side by side when the value fits whole on one line,
+/// else the label above and the value below at full width, wrapping without a line limit.
+struct XrayFieldRow: View {
+    let field: XrayInfo.Field
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: field.label).foregroundStyle(.secondary)
+                Spacer(minLength: 16)
+                Text(verbatim: field.value).lineLimit(1).fixedSize().textSelection(.enabled)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: field.label).font(.subheadline).foregroundStyle(.secondary)
+                Text(verbatim: field.value)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
 /// #2119: a Tasks, Memory or Schedules row's details: its title, fields and full text, with
 /// its chapter in the transcript and its link.
 struct XrayDetailView: View {
@@ -247,20 +271,16 @@ struct XrayDetailView: View {
 
     var body: some View {
         List {
-            if Self.showsTitle(item) { Section { Text(verbatim: item.title).textSelection(.enabled) } }
+            if Self.showsTitle(item) { Section { Text(verbatim: item.title).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) } }
             if let fields = item.info?.fields, !fields.isEmpty {
                 Section {
                     ForEach(fields, id: \.self) { f in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(verbatim: f.label).foregroundStyle(.secondary)
-                            Spacer(minLength: 16)
-                            Text(verbatim: f.value).multilineTextAlignment(.trailing).textSelection(.enabled)
-                        }
+                        XrayFieldRow(field: f)
                     }
                 }
             }
             if let body = item.info?.body {
-                Section { Text(verbatim: body).font(.callout).textSelection(.enabled) }
+                Section { Text(verbatim: body).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             }
             if let transport, let chapter = item.info?.chapter {
                 NavigationLink("Open in transcript") {

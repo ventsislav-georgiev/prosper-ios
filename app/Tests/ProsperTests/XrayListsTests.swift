@@ -1,5 +1,6 @@
 import XCTest
 import Network
+import SwiftUI
 @testable import Prosper
 
 /// #2083: the ctl client (0x30 → 0x31… 0x33), the `xray` gate and the drawer's four list tabs.
@@ -423,5 +424,24 @@ final class XrayListsTests: XCTestCase {
         let no = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(no.ok, false)
         XCTAssertEqual(no.text, "Not answered: not_open: answered elsewhere")
+    }
+
+    // MARK: #2126 field rows never truncate
+
+    @MainActor private func rowHeight(_ label: String, _ value: String) -> CGFloat {
+        let host = UIHostingController(rootView: XrayFieldRow(field: .init(label: label, value: value)))
+        return host.sizeThatFits(in: CGSize(width: 370, height: CGFloat.greatestFiniteMagnitude)).height
+    }
+
+    @MainActor func testLongNoteWrapsInFull() {
+        XCTAssertGreaterThan(rowHeight("Note", String(repeating: "word ", count: 60)), 100)
+    }
+
+    @MainActor func testShortStatusIsOneLine() {
+        XCTAssertLessThan(rowHeight("Status", "Done"), 35, "side by side, one line")
+    }
+
+    @MainActor func testDateStaysOneLine() {
+        XCTAssertLessThan(rowHeight("Created", "25 Nov 2026 at 12:28"), 35, "side by side, one line")
     }
 }
