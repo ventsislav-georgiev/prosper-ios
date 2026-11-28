@@ -201,6 +201,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private var pendingRemoteScroll = 0            // jog lines held for the next batch
     private var lastRemoteScrollSend: CFTimeInterval = 0
     private var kbOverlap: CGFloat = 0   // keyboard cover height while shown (for live re-lift)
+    private var kbAnimGen = 0            // #2108: newest keyboard animation; a stale completion leaves the mask alone
+    private var kbAnimating = false      // #2108: the mask stays off while the content slides
     private var kbFrame: CGRect?         // last keyboard frame (screen coords), re-applied after rotation
     /// Sticky ctrl / alt / shift from the shortcut bar: off, once, or locked (double tap).
     private var modifiers: [ShortcutKey.Kind: ShiftState] = [:]
@@ -1394,7 +1396,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         super.viewDidLayoutSubviews()
         fitDictationStrip()
         fitBar()   // the bar's height after a turn
-        clipPartialRow()
+        if !kbAnimating { clipPartialRow() }
         guard kbOverlap > 0, let f = kbFrame else { return }
         let overlap = keyboardOverlap(f)
         guard overlap > 0, overlap != kbOverlap else { return }
@@ -1417,6 +1419,12 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// keyboard lift cuts a row anywhere: either left half a scrollback row under the context
     /// bar. The mask starts at the first row boundary. Only the view's own content is masked:
     /// the status chip, keyboard and accessory live elsewhere.
+    ///
+    /// #2108 (ruling: "slide under the bar"): while the keyboard moves the content, the mask
+    /// is off, so rows slide under the header like any scrolling list (the view clips to
+    /// bounds, so they are cut at the bar's bottom edge); at rest the half row stays hidden.
+    /// The mask returns once, in the animation's completion, unless a newer animation began.
+    /// Animating the mask along with the content was tried and failed QA: do not.
     func clipPartialRow() {
         let cell = tv.caretFrame.height
         guard cell > 0, tv.bounds.height >= cell else { view.layer.mask = nil; return }
@@ -1438,7 +1446,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         guard kbOverlap > 0 else { return }
         let offset = caretLiftOffset(overlap: kbOverlap)
         let t = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
-        if tv.transform != t { tv.transform = t; clipPartialRow() }
+        if tv.transform != t { tv.transform = t; if !kbAnimating { clipPartialRow() } }
     }
 
     /// How far to lift the terminal so the lowest non-empty row clears the bar+keyboard.
@@ -1467,11 +1475,21 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// there is no SIGWINCH and no remote repaint — the freed-rows blank gap is gone.
     private func animateKeyboard(_ n: Notification?, offset: CGFloat) {
         let dur = (n?.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-        UIView.animate(withDuration: dur) {
-            self.tv.transform = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
-            self.clipPartialRow()
+        let target = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
+        kbAnimGen += 1
+        let gen = kbAnimGen
+        // A move in flight counts: a numpad swap during it must not bring the mask back early.
+        let moves = kbAnimating || abs(target.ty - tv.transform.ty) >= 0.5
+        if moves { kbAnimating = true; view.layer.mask = nil }
+        UIView.animate(withDuration: dur, animations: {
+            self.tv.transform = target
+            if !moves { self.clipPartialRow() }
             self.view.layoutIfNeeded()
-        }
+        }, completion: { _ in
+            guard moves, gen == self.kbAnimGen else { return }
+            self.kbAnimating = false
+            self.clipPartialRow()
+        })
     }
 
     @objc private func onForeground() {

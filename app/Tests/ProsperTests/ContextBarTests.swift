@@ -152,6 +152,39 @@ final class ContextBarTests: XCTestCase {
         let mask = try XCTUnwrap(vc.view.layer.mask, "the view masks the partial row")
         XCTAssertEqual(mask.frame.minY, strip, accuracy: 0.5)
         XCTAssertEqual(mask.frame.maxY, vc.view.bounds.maxY, "the mask leaves the rest whole")
+
+        // #2108: no mask while the keyboard lifts the content; one at the row edge once it lands.
+        tvv.feed(text: String(repeating: "x\r\n", count: 80))
+        func post(_ name: Notification.Name, _ frame: CGRect) {
+            NotificationCenter.default.post(name: name, object: nil, userInfo: [
+                UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: frame),
+                UIResponder.keyboardAnimationDurationUserInfoKey: 0.4])
+        }
+        func edgeOK() -> Bool {
+            guard let m = vc.view.layer.mask else { return false }
+            let c = tvv.caretFrame.height
+            var r = (tvv.frame.minY + tvv.bounds.height.truncatingRemainder(dividingBy: c)).truncatingRemainder(dividingBy: c)
+            if r < 0 { r += c }
+            return abs(m.frame.minY - ((r < 0.5 || c - r < 0.5) ? 0 : r)) < 0.5
+        }
+        let kb = CGRect(x: 0, y: 400, width: 390, height: 300)
+        post(UIResponder.keyboardWillChangeFrameNotification, kb)
+        XCTAssertNotEqual(tvv.transform.ty, 0, "the keyboard lifted the content")
+        XCTAssertNil(vc.view.layer.mask, "no mask while the content slides")
+        vc.view.layoutIfNeeded()
+        XCTAssertNil(vc.view.layer.mask, "a layout pass mid-animation keeps it off")
+        until { vc.view.layer.mask != nil }
+        XCTAssertTrue(edgeOK(), "the mask is back at the row edge")
+        // A raise and an at-once lower: one mask, correct, after the last animation.
+        post(UIResponder.keyboardWillHideNotification, CGRect(x: 0, y: 700, width: 390, height: 300))
+        post(UIResponder.keyboardWillChangeFrameNotification, kb)
+        post(UIResponder.keyboardWillHideNotification, CGRect(x: 0, y: 700, width: 390, height: 300))
+        XCTAssertNil(vc.view.layer.mask)
+        spin(0.2)
+        XCTAssertNil(vc.view.layer.mask, "the stale completion left the mask off")
+        until { vc.view.layer.mask != nil }
+        XCTAssertEqual(tvv.transform.ty, 0)
+        XCTAssertEqual(try XCTUnwrap(vc.view.layer.mask).frame.minY, strip, accuracy: 0.5, "back to the resting mask")
         until { spy.lists > 0 }
         XCTAssertEqual(spy.lists, 1, "the screen lists its row once on appearing")
         let edge = try XCTUnwrap(vc.view.gestureRecognizers?.lazy.compactMap { $0 as? UIScreenEdgePanGestureRecognizer }.first)
