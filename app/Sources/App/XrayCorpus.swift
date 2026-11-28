@@ -238,9 +238,16 @@ struct XrayDetailView: View {
     let transport: SessionTransport?
     @Environment(\.openURL) private var openURL
 
+    /// #2123: the title is hidden when the body starts with it (a long schedule prompt), so the
+    /// text shows once. Compared as the title was made: `plain` turns the body's newlines to spaces.
+    static func showsTitle(_ item: XrayItem) -> Bool {
+        guard let body = item.info?.body else { return true }
+        return !SessionMeta.plain(body).hasPrefix(item.title)
+    }
+
     var body: some View {
         List {
-            Section { Text(verbatim: item.title).textSelection(.enabled) }
+            if Self.showsTitle(item) { Section { Text(verbatim: item.title).textSelection(.enabled) } }
             if let fields = item.info?.fields, !fields.isEmpty {
                 Section {
                     ForEach(fields, id: \.self) { f in

@@ -170,12 +170,19 @@ final class XrayListsTests: XCTestCase {
                                                 chapter: "f1a2:8192"), "a prompt the title holds whole isn't repeated", file: file, line: line)
     }
 
-    func testRowDetails() {
+    func testRowDetails() throws {
         checkDetails(XrayLists.decode(.tasks, lines([taskRow])).first, XrayLists.decode(.memory, lines([memoryRow])).first,
                      XrayLists.decode(.schedules, lines([scheduleRow])).first)
         let long = String(repeating: "y", count: 300)
         let s = XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"h","prompt":"\#(long)"}}"#])).first
         XCTAssertEqual(s?.info?.body, long, "a prompt past the title's cap shows whole")
+        XCTAssertFalse(XrayDetailView.showsTitle(try XCTUnwrap(s)), "long schedule: the body carries the text")
+        let lines3 = (1...3).map { "line \($0) " + String(repeating: "z", count: 90) }.joined(separator: "\\n")
+        let multi = try XCTUnwrap(XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"m","prompt":"\#(lines3)"}}"#])).first)
+        XCTAssertNotNil(multi.info?.body)
+        XCTAssertFalse(XrayDetailView.showsTitle(multi), "a multi-line prompt: its title has spaces where the body has newlines")
+        XCTAssertTrue(XrayDetailView.showsTitle(try XCTUnwrap(XrayLists.decode(.schedules, lines([scheduleRow])).first)), "short schedule: no body")
+        XCTAssertTrue(XrayDetailView.showsTitle(try XCTUnwrap(XrayLists.decode(.memory, lines([memoryRow])).first)), "memory title is a name")
         XCTAssertNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "questions keep their flow")
     }
 
