@@ -126,24 +126,18 @@ struct XrayDrawer: View {
             Group {
                 if let tab {
                     List {
-                        if tabs.count > 4 {
-                            capsules(tabs, tab)
-                        } else if tabs.count > 1 {
-                            Picker("X-ray tabs", selection: Binding(get: { tab }, set: { picked = $0 })) {
-                                ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
-                            }
-                            .pickerStyle(.segmented)
-                            .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets())
-                            .accessibilityLabel("X-ray tabs")   // the nav title is gone
-                        }
                         switch tab {
                         case .prs: prSection
                         case .search: searchSection
                         default: listSection(tab)
                         }
                     }
-                    .modifier(TopMargin())   // tabs right under the grabber
+                    .modifier(TightTop())
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        tabBar(tabs, tab)
+                            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 4)
+                            .background(Color(.systemGroupedBackground))
+                    }
                 } else {
                     Text("No pull requests open in this session.")
                         .foregroundStyle(.secondary)
@@ -170,7 +164,7 @@ struct XrayDrawer: View {
 
     @ViewBuilder private var prSection: some View {
         if let meta = session.meta {
-            Section("Pull requests") {
+            Section {
                 ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
                     if let url = pr.url {
                         Button { openURL(url) } label: { row(pr) }
@@ -183,6 +177,18 @@ struct XrayDrawer: View {
                         .accessibilityLabel(SessionMeta.words(m, "merged pull request"))
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func tabBar(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
+        if tabs.count > 4 {
+            capsules(tabs, tab)
+        } else if tabs.count > 1 {
+            Picker("X-ray tabs", selection: Binding(get: { tab }, set: { picked = $0 })) {
+                ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("X-ray tabs")   // the nav title is gone
         }
     }
 
@@ -203,12 +209,10 @@ struct XrayDrawer: View {
                 }
             }
         }
-        .listRowBackground(Color.clear)
-        .listRowInsets(EdgeInsets())
     }
 
     private func listSection(_ tab: XrayTab) -> some View {
-        Section(tab.title) {
+        Section {
             ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
                 if tab == .questions {
                     question(item)
@@ -285,7 +289,7 @@ struct XrayDrawer: View {
     }
 
     private var searchSection: some View {
-        Section("Search") {
+        Section {
             TextField("Search this session", text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -317,10 +321,12 @@ struct XrayDrawer: View {
     }
 }
 
-/// #2111: the drawer's tabs right under the grabber. shortcut: iOS 16 keeps the list's default
-/// top margin (contentMargins is iOS 17+); drop the check when the target reaches 17.
-private struct TopMargin: ViewModifier {
+/// The first section starts right under the pinned tabs. shortcut: iOS 16 keeps the default
+/// spacing (these modifiers are iOS 17+); drop the check when the target reaches 17.
+private struct TightTop: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(iOS 17, *) { content.contentMargins(.top, 8, for: .scrollContent) } else { content }
+        if #available(iOS 17, *) {
+            content.listSectionSpacing(.compact).contentMargins(.top, 4, for: .scrollContent)
+        } else { content }
     }
 }
