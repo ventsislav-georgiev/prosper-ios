@@ -29,6 +29,60 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(s.contextAccessibility, "5 subagents running, X-ray")
     }
 
+    /// #2098: model and effort after the counts; nil when both are absent.
+    func testModelAndEffortText() {
+        var s = DchSession(name: "a")
+        XCTAssertNil(s.contextModelText)
+        XCTAssertEqual(s.contextAccessibility, "X-ray")
+        s.model = "opus"; s.effort = "high"; s.agents = 2
+        XCTAssertEqual(s.contextModelText, "opus · high")
+        XCTAssertEqual(s.contextAccessibility, "2 subagents running, model opus, high effort, X-ray")
+        s.effort = nil
+        XCTAssertEqual(s.contextModelText, "opus")
+        XCTAssertEqual(s.contextAccessibility, "2 subagents running, model opus, X-ray")
+        s.model = nil; s.effort = "high"
+        XCTAssertEqual(s.contextModelText, "high effort")
+        XCTAssertEqual(s.contextAccessibility, "2 subagents running, high effort, X-ray")
+    }
+
+    /// #2098: hosts the bar in a UIHostingController at `width`; the bar reports the X-ray label's
+    /// and the model text's frames through preference keys (SwiftUI frames can't be read from UIKit).
+    @MainActor private func frames(_ s: DchSession, width: CGFloat) -> (xray: CGRect, model: CGRect) {
+        var f = (xray: CGRect.zero, model: CGRect.zero)
+        let root = ContextBar(session: s, open: {})
+            .onPreferenceChange(XrayFrameKey.self) { f.xray = $0 }
+            .onPreferenceChange(ModelFrameKey.self) { f.model = $0 }
+        let host = UIHostingController(rootView: root)
+        let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
+        win.rootViewController = host; win.makeKeyAndVisible()
+        host.view.frame = win.bounds
+        host.view.setNeedsLayout(); host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        return f
+    }
+
+    /// #2098: at 320 pt with 3 big counts and a long model name, X-ray is wholly inside the bar and the
+    /// model text is cut below its ideal width.
+    @MainActor func testXrayStaysVisibleAtNarrowWidth() {
+        var s = DchSession(name: "a")
+        s.agents = 88; s.shells = 99; s.meta = prs(77)
+        s.model = "claude-opus-4-7-with-a-very-long-name-indeed"; s.effort = "xhigh"
+        let f = frames(s, width: 320), ideal = frames(s, width: 2000).model.width
+        XCTAssertGreaterThan(f.xray.width, 20, "the label was measured")
+        XCTAssertLessThanOrEqual(f.xray.maxX, 320 - 16 + 0.5, "inside the bar's trailing padding")
+        XCTAssertGreaterThanOrEqual(f.xray.minX, 0)
+        XCTAssertLessThan(f.model.width, ideal - 1, "the model text truncates")
+    }
+
+    /// #2098: on a wide phone "opus · high" is drawn whole, at its ideal width.
+    @MainActor func testModelTextWholeOnAWidePhone() {
+        var s = DchSession(name: "a")
+        s.agents = 2; s.model = "opus"; s.effort = "high"
+        let f = frames(s, width: 390), ideal = frames(s, width: 2000).model.width
+        XCTAssertGreaterThan(ideal, 20, "the text was measured")
+        XCTAssertEqual(f.model.width, ideal, accuracy: 0.5, "no truncation")
+    }
+
     func testDecodeListShells() throws {
         let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","shells":2},{"name":"b"},{"name":"c","shells":-1},{"name":"d","shells":"3"},{"name":"e","shells":true},{"name":"f","shells":1.5},{"name":"g","shells":0}]"#.utf8))
         XCTAssertEqual(rows.map(\.shells), [2, nil, nil, nil, nil, nil, 0])

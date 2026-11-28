@@ -19,15 +19,34 @@ extension DchSession {
         ].filter { $0.n > 0 }
     }
 
-    /// #2081: what VoiceOver reads for the whole bar.
+    /// #2098: the model and effort when they differ from the Mac's default ("opus · high"); nil when neither.
+    var contextModelText: String? {
+        let parts = [model, effort.map { model == nil ? "\($0) effort" : $0 }].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// #2081: what VoiceOver reads for the whole bar. #2098: the model and effort sit before "X-ray".
     var contextAccessibility: String {
-        (contextCounts.map(\.spoken) + ["X-ray"]).joined(separator: ", ")
+        let mine = [model.map { "model \($0)" }, effort.map { "\($0) effort" }].compactMap { $0 }
+        return (contextCounts.map(\.spoken) + [mine.isEmpty ? nil : mine.joined(separator: ", ")].compactMap { $0 } + ["X-ray"]).joined(separator: ", ")
     }
 
     /// #2081: the list's current row for this session; this one when the list no longer has it.
     func live(in list: [DchSession]) -> DchSession {
         list.first { $0.name == name } ?? self
     }
+}
+
+/// #2098: the X-ray label's frame in the bar, read by the layout test.
+struct XrayFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+/// #2098: the model text's frame in the bar, read by the layout test.
+struct ModelFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
 /// #2081: the second header row under the session's nav bar: the counts on the left, "X-ray"
@@ -47,14 +66,28 @@ struct ContextBar: View {
                         }
                         Text(verbatim: SessionMeta.count(c.n))
                     }
+                    .fixedSize()
+                }
+                // #2098: the counts and the button are fixed-size, so this and the Spacer are the
+                // only flexible views; the text takes what the counts and button leave and truncates first.
+                if let m = session.contextModelText {
+                    Text(verbatim: m).truncationMode(.tail)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
+                        })
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 3) {
                     Text("X-ray").fontWeight(.medium)
                     Image(systemName: "chevron.down").imageScale(.small)
                 }
+                .fixedSize()
                 .foregroundStyle(.tint)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
+                })
             }
+            .coordinateSpace(name: "contextBar")
             .font(.footnote.monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
