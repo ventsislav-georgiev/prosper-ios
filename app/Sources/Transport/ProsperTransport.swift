@@ -47,6 +47,8 @@ final class ProsperTransport: SessionTransport {
         static let sidekickSync: UInt8 = 0x2d   // #761
         static let watch: UInt8 = 0x2e   // #775
         static let groupsSync: UInt8 = 0x2f   // #1769
+        // #2083: dch serve's ctl op (remote frames 1.1): request, stdout, stderr, exit, cancel.
+        static let ctl: UInt8 = 0x30, ctlOut: UInt8 = 0x31, ctlErr: UInt8 = 0x32, ctlExit: UInt8 = 0x33, ctlCancel: UInt8 = 0x34
         // #621: clipboard history sync.
         static let clipboardList: UInt8 = 0x15, clipboardItem: UInt8 = 0x16
         static let addClipboardHistory: UInt8 = 0x22, clipboardUpload: UInt8 = 0x23
@@ -209,6 +211,40 @@ final class ProsperTransport: SessionTransport {
         if t == F.error { throw decodeError(p) }
         throw TransportError.protocolError("unexpected reply 0x\(String(t, radix: 16))")
     }
+
+    /// #2083: how much stdout one ctl may hold. Settable for tests.
+    var ctlCap = 1 << 20
+
+    /// #2083: one dch verb on a dch serve host, on a connection of its own (one request per
+    /// connection): 0x30 {"argv"}, then 0x31 stdout and 0x32 stderr (dropped) frames, then 0x33
+    /// {"exit"}. A 0x13 throws as `decodeError` reads it. Past `ctlCap` a 0x34 cancels it and it
+    /// throws. Cancelling the task closes the connection, which ends the verb on the host too.
+    func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {
+        let conn = try await connect()
+        defer { conn.cancel() }
+        conn.send(content: FrameCodec.encode(F.ctl, json(["argv": argv])), completion: .contentProcessed { _ in })
+        var buf = Data(), out = Data()
+        while true {
+            let (t, p) = try await withTaskCancellationHandler { try await FrameCodec.read(from: conn, &buf) } onCancel: { conn.cancel() }
+            switch t {
+            case F.ctlOut:
+                out.append(p)
+                if out.count > ctlCap {
+                    try? await Self.send(conn, FrameCodec.encode(F.ctlCancel, Data()))
+                    throw TransportError.protocolError(Self.ctlTooLong)
+                }
+            case F.ctlErr: continue
+            case F.ctlExit:
+                guard let code = ((try? JSONSerialization.jsonObject(with: p)) as? [String: Any])?["exit"] as? Int else {
+                    throw TransportError.protocolError("unreadable ctl exit")
+                }
+                return (out, code)
+            default: _ = try Self.expect((t, p), F.ctlExit)   // a 0x13 or a stray frame: throws
+            }
+        }
+    }
+
+    static let ctlTooLong = "ctl output too long"
 
     // MARK: - Clipboard history (#621)
 

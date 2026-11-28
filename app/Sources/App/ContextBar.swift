@@ -72,29 +72,32 @@ struct ContextBar: View {
     }
 }
 
-/// #2081: the session's drawer. Only tabs with data show; for now that is the open PRs.
+/// #2081: the session's drawer. Only tabs with data show (#2083): the open PRs, then the X-ray
+/// lists read once as it opens when the host offers `xray`; a segmented picker with two or more.
 struct XrayDrawer: View {
     let session: DchSession
+    var transport: SessionTransport?
+    var ops: Set<SessionVerb> = []
+    @State private var lists: [XrayTab: [XrayItem]] = [:]
+    @State private var picked: XrayTab?
     @Environment(\.openURL) private var openURL
 
     var body: some View {
+        let tabs = XrayTab.shown(meta: session.meta, lists: lists)
+        let tab = picked.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
         NavigationStack {
             Group {
-                if let meta = session.meta, !meta.open.isEmpty || (meta.merged ?? 0) > 0 {
+                if let tab {
                     List {
-                        Section("Pull requests") {
-                            ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
-                                if let url = pr.url {
-                                    Button { openURL(url) } label: { row(pr) }
-                                } else {
-                                    row(pr)
-                                }
+                        if tabs.count > 1 {
+                            Picker("X-ray", selection: Binding(get: { tab }, set: { picked = $0 })) {
+                                ForEach(tabs, id: \.self) { Text($0.title).tag($0) }
                             }
-                            if let m = meta.merged, m > 0 {
-                                Text(verbatim: "+\(SessionMeta.count(m)) merged").foregroundStyle(.secondary)
-                                    .accessibilityLabel(SessionMeta.words(m, "merged pull request"))
-                            }
+                            .pickerStyle(.segmented)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets())
                         }
+                        if tab == .prs { prSection } else { listSection(tab) }
                     }
                 } else {
                     Text("No pull requests open in this session.")
@@ -106,6 +109,41 @@ struct XrayDrawer: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
+        .task {
+            guard let transport else { return }
+            await XrayLists.load(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+        }
+    }
+
+    @ViewBuilder private var prSection: some View {
+        if let meta = session.meta {
+            Section("Pull requests") {
+                ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
+                    if let url = pr.url {
+                        Button { openURL(url) } label: { row(pr) }
+                    } else {
+                        row(pr)
+                    }
+                }
+                if let m = meta.merged, m > 0 {
+                    Text(verbatim: "+\(SessionMeta.count(m)) merged").foregroundStyle(.secondary)
+                        .accessibilityLabel(SessionMeta.words(m, "merged pull request"))
+                }
+            }
+        }
+    }
+
+    private func listSection(_ tab: XrayTab) -> some View {
+        Section(tab.title) {
+            ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.title).lineLimit(2)
+                    if !item.detail.isEmpty {
+                        Text(verbatim: item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
     }
 
     private func row(_ pr: SessionMeta.PR) -> some View {

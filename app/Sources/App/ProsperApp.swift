@@ -536,7 +536,8 @@ struct SessionListView: View {
             if let open {
                 // Tracked so that session's own "needs you" alert doesn't banner over it.
                 TerminalScreen(transport: transport, session: open, live: open.live(in: sessions),   // #2081
-                               pastesImages: SessionVerb.pasteImage.allowed(server: liveMachine?.server, ops: ops))
+                               pastesImages: SessionVerb.pasteImage.allowed(server: liveMachine?.server, ops: ops),
+                               ops: ops)   // #2083
                     .onAppear {
                         LiveStatus.shared.attached = LiveTarget(macId: liveMachine?.serverDeviceId, session: open.name)
                         if let machine { ShareInbox.last = ShareTarget(machine: machine.id, session: open.name) }   // #610
@@ -1082,6 +1083,7 @@ extension SessionVerb {
         case .watch: "Session list"   // #775: never shown, a refused stream falls back to the poll
         case .create: "New session"   // #779: never shown, the + hides instead
         case .pasteImage: "Image paste"   // #779: never shown, the terminal says it in its status line
+        case .ctl, .xray: "X-ray"   // #2083: never shown, a failed read is only logged
         }
     }
 }

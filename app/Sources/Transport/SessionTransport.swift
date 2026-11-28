@@ -152,6 +152,9 @@ protocol SessionTransport: AnyObject {
     /// anything else when it died.
     /// Ending the consumer closes the connection.
     func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error>
+
+    /// #2083: one dch verb on a dch serve host (its `ctl` op): its stdout and exit status.
+    func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int)
 }
 
 /// #590: the demo and the test stubs have no dch behind them. Their machine lists no
@@ -182,6 +185,7 @@ extension SessionTransport {
     func putPhoneSnippets(_ body: Data) async throws -> (count: Int, hash: String) { throw TransportError.server("Not supported here.") }
     func sidekickSync(_ mine: SidekickValue) async throws -> SidekickValue { throw TransportError.server("Not supported here.") }
     func groupsSync() async throws -> [SessionGroup] { throw TransportError.server("Not supported here.") }
+    func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) { throw TransportError.server("Not supported here.") }
     func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
@@ -204,6 +208,7 @@ enum SessionVerb: String {
     // #779: base frames a Prosper host serves unlisted; another host only when it lists them.
     case create        // 0x02
     case pasteImage = "paste_image"   // 0x0a, the image onto the host's clipboard
+    case ctl, xray     // #2083: dch serve's 0x30 ctl op, and its --xray forms; never assumed of Prosper
 
     /// The verbs in a machineInfo `ops` value; unknown names and a missing key give none.
     /// clipboard_max_side without clipboard is none either.

@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
 struct TerminalScreen: View {
     let transport: SessionTransport
     let session: DchSession
+    /// #2083: the host's ops, for the drawer's X-ray reads.
+    let ops: Set<SessionVerb>
     /// #2081: the session's current row (counts for the context bar), seeded from the list's and
     /// kept fresh here: the list's own poll ends while a session is pushed.
     @State private var live: DchSession
@@ -20,9 +22,11 @@ struct TerminalScreen: View {
     @State private var confirmKill = false
     @Environment(\.dismiss) private var dismiss
 
-    init(transport: SessionTransport, session: DchSession, live: DchSession? = nil, pastesImages: Bool = true) {
+    init(transport: SessionTransport, session: DchSession, live: DchSession? = nil, pastesImages: Bool = true,
+         ops: Set<SessionVerb> = []) {
         self.transport = transport
         self.session = session
+        self.ops = ops
         _live = State(initialValue: live ?? session)
         _conn = StateObject(wrappedValue: SessionConnection(transport: transport, session: session, pastesImages: pastesImages))
     }
@@ -60,7 +64,7 @@ struct TerminalScreen: View {
             }
         }
         .sheet(isPresented: $handle.drawerShown, onDismiss: { handle.drawerClosed() }) {
-            XrayDrawer(session: live)
+            XrayDrawer(session: live, transport: transport, ops: ops)
         }
         .sheet(isPresented: $editingShortcuts, onDismiss: { handle.vc?.reloadShortcuts() }) {
             ShortcutEditor()
