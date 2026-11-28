@@ -135,7 +135,7 @@ struct XrayDrawer: View {
                     .modifier(TightTop())
                     .safeAreaInset(edge: .top, spacing: 0) {
                         tabBar(tabs, tab)
-                            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 4)
+                            .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4)   // 16: clears the grabber (QA R2120)
                             .background(Color(.systemGroupedBackground))
                     }
                 } else {
