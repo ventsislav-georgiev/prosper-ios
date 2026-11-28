@@ -323,7 +323,47 @@ struct XrayDrawer: View {
             Text(verbatim: pr.chip).font(.caption.monospaced().weight(.medium))
                 .foregroundStyle(SessionStateStyle.blocked.tint)
             if !pr.title.isEmpty { Text(verbatim: pr.title).foregroundStyle(.primary).lineLimit(2) }
+            let badges = pr.badges
+            if !badges.isEmpty {
+                // One line when they all fit, else two (six badges are wider than a phone); never cut, never hidden.
+                ViewThatFits(in: .horizontal) {
+                    Self.badgeLine(badges)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Self.badgeLine(Array(badges.prefix(3)))
+                        Self.badgeLine(Array(badges.dropFirst(3)))
+                    }
+                }
+            }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([pr.chip, pr.title, pr.statusWords].filter { !$0.isEmpty }.joined(separator: ", "))
+    }
+
+    private static func badgeLine(_ badges: [SessionMeta.PR.Badge]) -> some View {
+        HStack(spacing: 6) { ForEach(badges, id: \.self) { badge($0) } }
+    }
+
+    private static func badge(_ b: SessionMeta.PR.Badge) -> some View {
+        let (symbol, text, tint): (String, String, Color) = switch b {
+        case .ci(.pass): ("checkmark.circle.fill", "CI", .green)
+        case .ci(.fail): ("xmark.circle.fill", "CI", .red)
+        case .ci(.pending): ("clock", "CI", .orange)
+        case .review(.approved): ("checkmark.seal.fill", "Approved", .green)
+        case .review(.changes_requested): ("exclamationmark.bubble.fill", "Changes", .red)
+        case .review(.required): ("person.crop.circle.badge.questionmark", "Review", .secondary)
+        case .threads(let n): ("bubble.left.and.bubble.right", SessionMeta.count(n), .secondary)
+        case .conflict: ("arrow.triangle.branch", "Conflict", .red)
+        case .draft: ("pencil", "Draft", .secondary)
+        case .autoMerge: ("arrow.triangle.merge", "Auto-merge", .purple)
+        }
+        return HStack(spacing: 3) {
+            Image(systemName: symbol).imageScale(.small)
+            Text(verbatim: text)
+        }
+        .font(.caption2).lineLimit(1).fixedSize()
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(tint.opacity(0.12), in: Capsule())
     }
 }
 

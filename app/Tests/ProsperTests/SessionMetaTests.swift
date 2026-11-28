@@ -19,6 +19,32 @@ final class SessionMetaTests: XCTestCase {
                                                    repo: "o/prosper", num: 12, title: "Fix it")], merged: 4))
     }
 
+    private func firstPR(_ fields: String) -> SessionMeta.PR? {
+        meta(#"{"prs":{"open":[{"repo":"o/r","num":1,"title":"T",\#(fields)}]}}"#)?.open.first
+    }
+
+    func testStatusBadgesAll() {
+        let p = firstPR(#""ci":"fail","review":"changes_requested","threads":2,"draft":true,"mergeable":"conflict","autoMerge":true"#)!
+        XCTAssertEqual(p.badges, [.ci(.fail), .review(.changes_requested), .threads(2), .conflict, .draft, .autoMerge])
+        XCTAssertEqual(p.statusWords, "CI failing, changes requested, 2 unresolved threads, conflict, draft, auto-merge on")
+        XCTAssertEqual(firstPR(#""ci":"pass","review":"approved","threads":1"#)!.statusWords, "CI passing, approved, 1 unresolved thread")
+    }
+
+    func testStatusBadgesNone() {
+        let p = firstPR(#""url":"https://github.com/o/r/pull/1""#)!
+        XCTAssertEqual(p.badges, [])
+        XCTAssertEqual(p.statusWords, "")
+    }
+
+    func testStatusBadgesJunkKeepsRow() {
+        for f in [#""ci":"weird""#, #""review":"x""#, #""threads":true"#, #""threads":-1"#, #""threads":0"#, #""threads":"3""#,
+                  #""draft":1"#, #""draft":"true""#, #""draft":false"#, #""autoMerge":false"#, #""autoMerge":1"#, #""mergeable":"ok""#] {
+            let p = firstPR(f)
+            XCTAssertEqual(p?.title, "T", f)
+            XCTAssertEqual(p?.badges, [], f)
+        }
+    }
+
     /// Absent or non-object meta is nil, so the row draws as before.
     func testDecodeAbsent() {
         XCTAssertNil(SessionMeta(json: nil))

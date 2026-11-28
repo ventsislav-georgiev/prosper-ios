@@ -13,6 +13,43 @@ struct SessionMeta: Hashable {
         var repo: String        // "owner/repo"
         var num: Int?
         var title: String       // untrusted: plain text, newlines collapsed
+        // Status badges (kit 0.4.1); each is absent/false when the Mac left it out or sent junk.
+        var ci: CI? = nil
+        var review: Review? = nil
+        var threads: Int? = nil     // unresolved review threads; nil when 0 or unknown
+        var draft = false
+        var conflict = false
+        var autoMerge = false
+
+        enum CI: String, Hashable { case pass, fail, pending }
+        enum Review: String, Hashable { case approved, changes_requested, required }
+
+        enum Badge: Hashable { case ci(CI), review(Review), threads(Int), conflict, draft, autoMerge }
+
+        /// The badges to draw, in order: CI, review, threads, conflict, draft, auto-merge.
+        var badges: [Badge] {
+            [ci.map(Badge.ci), review.map(Badge.review), threads.map(Badge.threads),
+             conflict ? .conflict : nil, draft ? .draft : nil, autoMerge ? .autoMerge : nil].compactMap { $0 }
+        }
+
+        /// What VoiceOver reads for a badge.
+        static func words(_ b: Badge) -> String {
+            switch b {
+            case .ci(.pass): return "CI passing"
+            case .ci(.fail): return "CI failing"
+            case .ci(.pending): return "CI pending"
+            case .review(.approved): return "approved"
+            case .review(.changes_requested): return "changes requested"
+            case .review(.required): return "review required"
+            case .threads(let n): return "\(SessionMeta.words(n, "unresolved thread"))"
+            case .conflict: return "conflict"
+            case .draft: return "draft"
+            case .autoMerge: return "auto-merge on"
+            }
+        }
+
+        /// "CI failing, changes requested, 2 unresolved threads, conflict"; "" with no badge.
+        var statusWords: String { badges.map(Self.words).joined(separator: ", ") }
 
         /// "prosper#12": the repo's name part, then the number when there is one.
         var chip: String { chip(maxRepo: nil) }
@@ -46,7 +83,11 @@ struct SessionMeta: Hashable {
                 guard let e = e as? [String: Any], let repo = e["repo"] as? String, !repo.isEmpty else { return nil }
                 return PR(url: Self.pullURL(e["url"]), repo: Self.plain(String(repo.prefix(100))),
                           num: Self.count(e["num"]).flatMap { $0 <= 9_999_999 ? $0 : nil },   // a chip stays chip-sized
-                          title: Self.plain(e["title"] as? String ?? ""))
+                          title: Self.plain(e["title"] as? String ?? ""),
+                          ci: (e["ci"] as? String).flatMap(PR.CI.init), review: (e["review"] as? String).flatMap(PR.Review.init),
+                          threads: Self.count(e["threads"]).flatMap { $0 > 0 ? $0 : nil },
+                          draft: Self.isTrue(e["draft"]), conflict: e["mergeable"] as? String == "conflict",
+                          autoMerge: Self.isTrue(e["autoMerge"]))
             }.prefix(50))
         }
         if open.isEmpty && (merged ?? 0) == 0 { return nil }
@@ -62,6 +103,12 @@ struct SessionMeta: Hashable {
         guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
               let i = v as? Int, i >= 0 else { return nil }
         return i
+    }
+
+    /// A real JSON `true`; a number or string never counts.
+    static func isTrue(_ v: Any?) -> Bool {
+        guard let n = v as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID() && n.boolValue
     }
 
     /// The Mac already sends only github.com pull URLs; this is the cheap second check.
