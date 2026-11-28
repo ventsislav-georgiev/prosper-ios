@@ -248,6 +248,17 @@ final class SpyTransport: SessionTransport {
     var list: [DchSession] = []   // #2081: what listSessions returns
     var lists = 0
     func listSessions() async throws -> [DchSession] { lists += 1; return list }
+    /// #2086: the watch stream's events, yielded and then held open; nil refuses the stream.
+    var events: [WatchEvent]?
+    var watches = 0
+    func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
+        watches += 1
+        let events = events
+        return AsyncThrowingStream { c in
+            guard let events else { return c.finish(throwing: TransportError.server("Not supported here.")) }
+            events.forEach { c.yield($0) }
+        }
+    }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream {
         stream.resizes.append((cols, rows))
         return stream

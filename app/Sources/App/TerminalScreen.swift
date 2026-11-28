@@ -85,16 +85,34 @@ struct TerminalScreen: View {
             if state == .ended { dismiss() }
             if state == .connected { ClipboardSync.kick() }   // #621
         }
-        // #2081: a list at once (again when the drawer opens or closes), then one per the poll's
-        // slowest wait. A failed list waits for the next turn; the task ends with the screen.
+        // #2086: the row over the device's watch stream while it's wanted, else the #2081 list
+        // refresh. The list's own stream ended with its `.task` on the push; this one ends with
+        // the screen's, before the list's restarts on the pop: one stream per device.
+        .task {
+            await Self.keepLive(session, over: transport, watch: SessionWatch.wanted(ops, UpdateMode.effective),
+                                device: SessionWatch.device) { live = $0 }
+        }
+        // #2081: opening the drawer lists at once, so its PRs are fresh with the stream on too.
         .task(id: handle.drawerShown) {
-            while !Task.isCancelled {
-                if let row = await Self.liveRow(session, over: transport), !Task.isCancelled { live = row }
-                try? await Task.sleep(nanoseconds: UInt64(SessionPoll.slowest(UpdateMode.effective) * 1_000_000_000))
-            }
+            guard handle.drawerShown, let row = await Self.liveRow(session, over: transport), !Task.isCancelled else { return }
+            live = row
         }
         .onAppear { conn.deliver(ShareInbox.take(for: session.name)) }   // Share › Prosper (#610)
         .onDisappear { conn.close() }
+    }
+
+    /// #2086: keeps the row live until cancelled: each list the watch stream pushes while
+    /// `watch`; else, or once the Mac refuses or closes the stream (for the rest of the screen),
+    /// a list at once, then one per the poll's slowest wait (#2081). A failed list waits a turn.
+    @MainActor static func keepLive(_ session: DchSession, over t: SessionTransport, watch: Bool, device: String?,
+                         sleep: () async -> Void = {
+                             try? await Task.sleep(nanoseconds: UInt64(SessionPoll.slowest(UpdateMode.effective) * 1_000_000_000))
+                         }, apply: (DchSession) -> Void) async {
+        if watch, !(await SessionWatch.run(t, device: device, apply: { apply(session.live(in: $0)) })) { return }
+        while !Task.isCancelled {
+            if let row = await liveRow(session, over: t), !Task.isCancelled { apply(row) }
+            await sleep()
+        }
     }
 
     /// #2081: the session's row in a fresh list; nil when the list fails.
