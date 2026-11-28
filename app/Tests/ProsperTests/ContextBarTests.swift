@@ -121,6 +121,50 @@ final class ContextBarTests: XCTestCase {
         XCTAssertTrue(XrayTab.allCases.allSatisfy { $0.segmentTitle.count <= 9 })
     }
 
+    /// #2108: the keyboard lift moves the content over ~0.25 s; the mask's top has to follow it
+    /// frame by frame (a row boundary at every instant), not jump to the final edge at once.
+    @MainActor func testMaskFollowsTheContentWhileTheKeyboardRises() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let vc = TerminalHostVC(conn: SessionConnection(transport: SpyTransport(), session: DchSession(name: "t")),
+                                handle: TermHandle())
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        vc.view.layoutIfNeeded()
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is SwiftTerm.TerminalView } as? SwiftTerm.TerminalView)
+        tv.feed(text: String(repeating: "line\r\n", count: 200) + "$ ")   // the caret on the bottom row: a full lift
+        let cell = tv.caretFrame.height, h = vc.view.bounds.height
+        let strip = tv.bounds.height.truncatingRemainder(dividingBy: cell)
+        func edge(_ tvMinY: CGFloat) -> CGFloat {
+            var m = (tvMinY + strip).truncatingRemainder(dividingBy: cell)
+            if m < 0 { m += cell }
+            return m < 0.5 || cell - m < 0.5 ? 0 : m
+        }
+        let y0 = tv.frame.minY
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil,
+            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: 500, width: 393, height: 352)),
+                       UIResponder.keyboardAnimationDurationUserInfoKey: 0.25])
+        let y1 = tv.frame.minY
+        XCTAssertGreaterThan(y0 - y1, 3 * cell, "precondition: the content lifts several rows")
+        let mask = try XCTUnwrap(vc.view.layer.mask)
+        XCTAssertEqual(mask.frame.minY, edge(y1), accuracy: 0.5, "the model value is the final edge")
+        let move = try XCTUnwrap(tv.layer.animation(forKey: "transform") as? CABasicAnimation, "the lift animates")
+        let k = try XCTUnwrap(mask.animationKeys()?.lazy.compactMap { mask.animation(forKey: $0) as? CAKeyframeAnimation }.first,
+                              "the mask jumps to the final edge while the content moves")
+        XCTAssertEqual(k.duration, move.duration); XCTAssertEqual(k.beginTime, move.beginTime)
+        let heights = try XCTUnwrap(k.values as? [CGFloat]), times = try XCTUnwrap(k.keyTimes?.map { CGFloat($0.doubleValue) })
+        XCTAssertEqual(h - heights[0], edge(y0), accuracy: 0.5, "it starts at the resting edge")
+        XCTAssertEqual(h - heights[heights.count - 1], edge(y1), accuracy: 0.5, "and ends at the lifted one")
+        XCTAssertEqual(times.count, heights.count)
+        XCTAssertEqual(times, times.sorted(), "key times run forward")
+        let jumps = zip(heights, heights.dropFirst()).filter { abs($0 - $1) > cell / 2 }.count
+        XCTAssertEqual(jumps, Int(((y0 - y1) - edge(y0) + edge(y1)) / cell + 0.5),
+                       "a row disappears at the top for each boundary that passes it")
+    }
+
     func testBarAndEdgeSwipeOpenTheDrawer() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
