@@ -56,10 +56,12 @@ final class ContextBarTests: XCTestCase {
 
     /// #2098: hosts the bar in a UIHostingController at `width`; the bar reports the X-ray label's
     /// and the model text's frames through preference keys (SwiftUI frames can't be read from UIKit).
-    @MainActor private func frames(_ s: DchSession, width: CGFloat) -> (xray: CGRect, model: CGRect) {
-        var f = (xray: CGRect.zero, model: CGRect.zero)
-        let root = ContextBar(session: s, questions: 66, schedules: 55, open: { _, _ in })
+    @MainActor private func frames(_ s: DchSession, width: CGFloat, questions: Int? = 66, schedules: Int? = 55)
+        -> (xray: CGRect, model: CGRect, slots: [CGRect]) {
+        var f = (xray: CGRect.zero, model: CGRect.zero, slots: [CGRect]())
+        let root = ContextBar(session: s, questions: questions, schedules: schedules, open: { _, _ in })
             .onPreferenceChange(XrayFrameKey.self) { f.xray = $0 }
+            .onPreferenceChange(SlotFramesKey.self) { f.slots = $0 }
             .onPreferenceChange(ModelFrameKey.self) { f.model = $0 }
         let host = UIHostingController(rootView: root)
         let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
@@ -78,16 +80,42 @@ final class ContextBarTests: XCTestCase {
         s.model = "claude-opus-4-7-with-a-very-long-name-indeed"; s.effort = "xhigh"
         let f = frames(s, width: 320), ideal = frames(s, width: 2000).model.width
         XCTAssertGreaterThanOrEqual(f.xray.width, 44, "the button was measured, a full hit target")
-        XCTAssertEqual(f.xray.maxX, 320 - 2 * 8, accuracy: 0.5, "at the right edge of the row inside the bar's 8 pt paddings")
+        XCTAssertEqual(f.xray.maxX, 320 - 8, accuracy: 0.5, "at the right edge of the bar inside its 8 pt padding")
         XCTAssertGreaterThanOrEqual(f.xray.minX, f.model.maxX, "after the model text")
         XCTAssertLessThan(f.model.width, ideal - 1, "the model text truncates")
     }
 
-    /// #2098: on a wide phone "opus · high" is drawn whole, at its ideal width.
+    /// #2140: five slots of one width and one gap (>= 6), where they are whether the counts are zero or
+    /// live (2 digits); at 320 pt they shrink (not below 44) and 12/34/5/67/8 fit whole before X-ray.
+    @MainActor func testSlotsAreEvenAndStable() {
+        for width in [402.0, 320.0] {
+            var zero = DchSession(name: "a"); zero.agents = 0; zero.shells = 0
+            var live = DchSession(name: "a"); live.agents = 12; live.shells = 34; live.meta = prs(56)
+            let z = frames(zero, width: width, questions: 0, schedules: 0)
+            let l = frames(live, width: width, questions: 78, schedules: 90)
+            XCTAssertEqual(l.slots.count, 5)
+            XCTAssertEqual(z.slots, l.slots, "nothing moves from zero to live at \(width)")
+            XCTAssertEqual(Set(l.slots.map { $0.width.rounded() }).count, 1, "one width")
+            XCTAssertGreaterThanOrEqual(l.slots[0].width, 44)
+            let gaps = zip(l.slots, l.slots.dropFirst()).map { $1.minX - $0.maxX }
+            XCTAssertGreaterThanOrEqual(gaps.min() ?? 0, 6 - 0.01)
+            XCTAssertEqual(gaps.max() ?? 0, gaps.min() ?? 0, accuracy: 0.5, "one gap")
+            XCTAssertLessThanOrEqual(l.slots[4].maxX + 4, l.xray.minX, "X-ray is after the slots")
+        }
+        var s = DchSession(name: "a"); s.agents = 12; s.shells = 34; s.meta = prs(5)
+        let f = frames(s, width: 320, questions: 67, schedules: 8)
+        XCTAssertEqual(f.slots[0].width, 46, accuracy: 0.5, "320 pt: one 46 pt slot, as wide as the bar allows")
+        XCTAssertEqual(f.slots[0].minX, 8, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(f.slots[4].maxX + 4, f.xray.minX)
+        XCTAssertEqual(ContextCount(n: 120, spoken: "", group: .agents, tab: .agents).text, "99+")
+        XCTAssertEqual(ContextCount(n: 99, spoken: "", group: .agents, tab: .agents).text, "99")
+    }
+
+    /// #2098: on a 402 pt phone "opus · high" is drawn whole, at its ideal width.
     @MainActor func testModelTextWholeOnAWidePhone() {
         var s = DchSession(name: "a")
         s.agents = 2; s.model = "opus"; s.effort = "high"
-        let f = frames(s, width: 390), ideal = frames(s, width: 2000).model.width
+        let f = frames(s, width: 402), ideal = frames(s, width: 2000).model.width
         XCTAssertGreaterThan(ideal, 20, "the text was measured")
         XCTAssertEqual(f.model.width, ideal, accuracy: 0.5, "no truncation")
     }

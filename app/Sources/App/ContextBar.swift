@@ -9,7 +9,7 @@ struct ContextCount: Hashable {
     let tab: XrayTab
     var enabled: Bool { (n ?? 0) > 0 }
     /// #2140: the number drawn; none at zero or missing (the glyph alone, disabled).
-    var text: String? { enabled ? n.map(SessionMeta.count) : nil }
+    var text: String? { enabled ? n.map { $0 > 99 ? "99+" : "\($0)" } : nil }
 }
 
 extension DchSession {
@@ -55,6 +55,12 @@ struct ModelFrameKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
+/// #2140: the five count slots' frames in the bar, read by the layout test.
+struct SlotFramesKey: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
+
 /// #2081: the second header row under the session's nav bar. #2134: a button per count, grouped as the
 /// drawers they open ([subagents shells] [PRs questions schedules]), the model text, and 🩻 at the
 /// right edge for the X-ray drawer.
@@ -66,11 +72,11 @@ struct ContextBar: View {
 
     var body: some View {
         let counts = session.contextCounts(questions: questions, schedules: schedules)
+        GeometryReader { g in
+        // #2140: five slots of one width, live or not, evenly spaced; they shrink to fit (floor 44).
+        let slot = min(Self.slotMax, max(44, (g.size.width - 16 - Self.xrayWidth - 4 - 4 * Self.gap) / 5))
         HStack(spacing: 0) {
-            // #2140: groups set apart by spacing alone, no dividers.
-            HStack(spacing: Self.gap) { ForEach(counts.prefix(2), id: \.self, content: button) }
-                .padding(.trailing, Self.groupGap)
-            HStack(spacing: Self.gap) { ForEach(counts.dropFirst(2), id: \.self, content: button) }
+            HStack(spacing: Self.gap) { ForEach(counts, id: \.self) { button($0, slot: slot) } }
             // #2098: the buttons are fixed-size, so this and the Spacer are the only flexible views;
             // the text takes what the buttons leave and truncates first.
             if let m = session.contextModelText {
@@ -89,18 +95,19 @@ struct ContextBar: View {
             }
             Spacer(minLength: 4)
             Button { Self.tap(); open(.xray, nil) } label: { Text(verbatim: "🩻") }
-            .buttonStyle(Pill(ink: .secondary))
-            .fixedSize(horizontal: true, vertical: false)   // the full bar height stays the hit area
+            .buttonStyle(Pill(ink: .secondary, width: Self.xrayWidth))
             .accessibilityLabel("X-ray")
             .background(GeometryReader { g in
                 Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
             })
         }
+        .padding(.horizontal, 8)
+        .frame(width: g.size.width, height: g.size.height)
+        }
         .coordinateSpace(name: "contextBar")
         .font(.footnote.monospacedDigit())
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
         // #2115: accessibility is set before the background: `.bar` runs up under the nav bar, and an
         // element taken after it spanned the nav bar (0,0,402,148) and covered the back button.
@@ -110,7 +117,9 @@ struct ContextBar: View {
     }
 
     static let height: CGFloat = 40   // #2134: touch-sized
-    private static let gap: CGFloat = 6, groupGap: CGFloat = 16 - gap
+    private static let gap: CGFloat = 6, xrayWidth: CGFloat = 44
+    /// Glyph + two digits in a capsule (~34 pt) with 6 pt padding; below ~318 pt the slot shrinks to 44. Wider would crowd the model text.
+    private static let slotMax: CGFloat = 46
 
     /// #2134: one warm generator, as the keyboard toolbar's (`ShortcutBar.tap`).
     @MainActor private static let haptics = UIImpactFeedbackGenerator(style: .light)
@@ -120,28 +129,28 @@ struct ContextBar: View {
         haptics.prepare()
     }
 
-    /// #2140: a 28 pt capsule in the ink at 15% (25% pressed, scaled to 0.94); disabled, no capsule.
-    /// The hit area is at least 44 pt wide and the full bar height, never drawn.
+    /// #2140: a 28 pt capsule filling a `width` slot, in the ink at 15% (25% pressed, scaled to 0.94);
+    /// disabled, no capsule, the label centred. The hit area is the slot and the full bar height, never drawn.
     private struct Pill: ButtonStyle {
         let ink: Color
+        let width: CGFloat
         @Environment(\.isEnabled) private var enabled
 
         func makeBody(configuration c: Configuration) -> some View {
             c.label
                 .fixedSize()
-                .padding(.horizontal, 10)
-                .frame(height: 28)
+                .frame(width: width, height: 28)
                 .background(Capsule().fill(ink.opacity(enabled ? c.isPressed ? 0.25 : 0.15 : 0)))
                 .scaleEffect(c.isPressed ? 0.94 : 1)
                 .animation(.easeOut(duration: c.isPressed ? 0.05 : 0.13), value: c.isPressed)
-                .frame(minWidth: 44, maxHeight: .infinity)
+                .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
     }
 
     /// #2134: always drawn at the same place. #2140: live, glyph and count in the ink on its pill;
     /// at zero or with no data, the glyph alone, faint and not tappable.
-    private func button(_ c: ContextCount) -> some View {
+    private func button(_ c: ContextCount, slot: CGFloat) -> some View {
         let bar = c.tab.bar, ink = bar?.ink ?? .secondary
         return Button { Self.tap(); open(c.group, c.tab) } label: {
             HStack(spacing: 4) {
@@ -150,7 +159,10 @@ struct ContextBar: View {
             }
             .foregroundStyle(c.enabled ? ink : Color.secondary.opacity(0.35))
         }
-        .buttonStyle(Pill(ink: ink))
+        .buttonStyle(Pill(ink: c.tab == .shells ? .secondary : ink, width: slot))   // shells: ink is .primary, a grey button at 15%; its glyph stays .primary
+        .background(GeometryReader { g in
+            Color.clear.preference(key: SlotFramesKey.self, value: [g.frame(in: .named("contextBar"))])
+        })
         .disabled(!c.enabled)
         .accessibilityLabel(c.spoken)
         .accessibilityHint(bar?.hint ?? "")
