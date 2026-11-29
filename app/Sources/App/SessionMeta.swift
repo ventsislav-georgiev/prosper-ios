@@ -262,8 +262,48 @@ struct SessionRow: View {
 
     /// The Mac's state mark: the state's glyph, "○" with no known state.
     static func mark(_ s: SessionStateStyle?) -> String { s?.glyph ?? "\u{25CB}" }
-    /// #1551: every mark a row can draw, for the column's width.
-    static let marks = Array(Set(([nil] + SessionStateStyle.allCases).map(mark))).sorted()
+    /// #2155: what the state mark draws: text, or an SF Symbol (Codex).
+    enum RowMark: Equatable { case text(String), symbol(String) }
+    /// #2155: Claude Code's spinner, there and back: · ✢ ✳ ✶ ✻ ✽ ✽ ✻ ✶ ✳ ✢ · (12 steps, 120 ms each).
+    static let spinner: [String] = {
+        let up = ["\u{00B7}"] + ["\u{2722}", "\u{2733}", "\u{2736}", "\u{273B}", "\u{273D}"].map { $0 + "\u{FE0E}" }
+        return up + up.reversed()
+    }()
+    static let claudeRest = "\u{273B}\u{FE0E}"   // ✻
+    static let codexSymbol = "chevron.left.forwardslash.chevron.right"
+    /// #2155: the mark for a state and agent. Blocked is "!" for all; Claude spins while working
+    /// (✻ under Reduce Motion), rests on ✻; Codex draws </>; no known agent keeps the old glyph.
+    static func mark(state s: SessionStateStyle?, agent: String?, frame: Int, reduceMotion: Bool) -> RowMark {
+        guard let s, s != .blocked, let agent else { return .text(mark(s)) }
+        switch agent {
+        case "claude": return .text(s == .working && !reduceMotion ? spinner[((frame % 12) + 12) % 12] : claudeRest)
+        case "codex": return .symbol(codexSymbol)
+        default: return .text(mark(s))
+        }
+    }
+    /// #1551: every text mark a row can draw, for the column's width.
+    static let marks = Array(Set(([nil] + SessionStateStyle.allCases).map(mark) + spinner + [claudeRest])).sorted()
+
+    /// #2155: the state mark. Only Claude's working spinner ticks, and only here, so the row around it
+    /// doesn't redraw every 120 ms.
+    struct StateMark: View {
+        let style: SessionStateStyle?
+        let agent: String?
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        var body: some View {
+            if agent == "claude", style == .working, !reduceMotion {
+                TimelineView(.periodic(from: .now, by: 0.12)) { ctx in
+                    draw(Int(ctx.date.timeIntervalSinceReferenceDate / 0.12) % 12)
+                }
+            } else { draw(0) }
+        }
+        @ViewBuilder private func draw(_ frame: Int) -> some View {
+            switch SessionRow.mark(state: style, agent: agent, frame: frame, reduceMotion: reduceMotion) {
+            case .text(let t): Text(verbatim: t)
+            case .symbol(let n): Image(systemName: n).font(.caption2.bold()).imageScale(.small)   // #2155: within the text marks' column
+            }
+        }
+    }
 
     /// #1532: the minute tick redraws the age and the label; the list has no tick of its own.
     var body: some View {
@@ -284,7 +324,7 @@ struct SessionRow: View {
             // column is glyphWidth or the widest mark, the same in every row.
             ZStack {
                 ForEach(Self.marks, id: \.self) { Text(verbatim: $0).hidden() }
-                Text(verbatim: Self.mark(style)).foregroundStyle(style?.tint ?? Color(uiColor: .tertiaryLabel))
+                StateMark(style: style, agent: session.agent).foregroundStyle(style?.tint ?? Color(uiColor: .tertiaryLabel))
             }
             .font(.subheadline.bold())
             .fixedSize()

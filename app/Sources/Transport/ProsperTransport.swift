@@ -116,6 +116,7 @@ final class ProsperTransport: SessionTransport {
             r.model = DchSession.model(o["model"])
             r.effort = (o["effort"] as? String).flatMap { r.model != nil && DchSession.efforts.contains($0) ? $0 : nil }
             r.activity = SessionMeta.count(o["activity"]).flatMap { $0 > 0 ? $0 : nil }
+            r.agent = (o["agent"] as? String).flatMap { $0 == "claude" || $0 == "codex" ? $0 : nil }   // #2155
             r.shells = SessionMeta.count(o["shells"])   // #2081: a whole count >= 0, else nil
             r.questions = SessionMeta.count(o["questions"])   // #2137: same
             return r

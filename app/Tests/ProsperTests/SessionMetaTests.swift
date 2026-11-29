@@ -608,4 +608,45 @@ final class SessionMetaTests: XCTestCase {
             XCTAssertGreaterThanOrEqual((max(a, d) + 0.05) / (min(a, d) + 0.05), 3)
         }
     }
+
+    /// #2155: the Mac list row's `agent` decodes to claude or codex only.
+    func testAgentDecode() throws {
+        let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","agent":"claude"},{"name":"b","agent":"codex"},{"name":"c","agent":"other"},{"name":"d"},{"name":"e","agent":1},{"name":"f","agent":true}]"#.utf8))
+        XCTAssertEqual(rows.map(\.agent), ["claude", "codex", nil, nil, nil, nil])
+    }
+
+    func testAgentMarks() {
+        typealias R = SessionRow
+        func m(_ s: SessionStateStyle?, _ a: String?, _ f: Int = 0, rm: Bool = false) -> SessionRow.RowMark {
+            R.mark(state: s, agent: a, frame: f, reduceMotion: rm)
+        }
+        let rest = SessionRow.RowMark.text("\u{273B}\u{FE0E}")
+        XCTAssertEqual(m(.idle, "claude"), rest)
+        XCTAssertEqual(m(.done, "claude"), rest)
+        XCTAssertEqual(m(.working, "claude", 3, rm: true), rest, "Reduce Motion: ✻ still")
+        XCTAssertEqual(m(.blocked, "claude"), .text("!"))
+        XCTAssertEqual(m(.blocked, "codex"), .text("!"))
+        for s in [SessionStateStyle.working, .idle, .done] {
+            XCTAssertEqual(m(s, "codex"), .symbol("chevron.left.forwardslash.chevron.right"))
+        }
+        for a in [nil, "shell"] as [String?] {
+            XCTAssertEqual(m(.working, a), .text("\u{2733}\u{FE0E}"))
+            XCTAssertEqual(m(.blocked, a), .text("!"))
+            XCTAssertEqual(m(.idle, a), .text("\u{25CF}"))
+            XCTAssertEqual(m(.done, a), .text("\u{25CF}"))
+            XCTAssertEqual(m(nil, a), .text("\u{25CB}"))
+        }
+        XCTAssertEqual(m(nil, "claude"), .text("\u{25CB}"))
+    }
+
+    func testSpinnerSequence() {
+        let strip = SessionRow.spinner.map { $0.replacingOccurrences(of: "\u{FE0E}", with: "") }
+        XCTAssertEqual(strip.joined(), "·✢✳✶✻✽✽✻✶✳✢·")
+        XCTAssertEqual(strip.count, 12)
+        for f in 0..<24 {
+            XCTAssertEqual(SessionRow.mark(state: .working, agent: "claude", frame: f, reduceMotion: false), .text(SessionRow.spinner[f % 12]))
+        }
+        XCTAssertTrue(SessionRow.marks.contains(SessionRow.claudeRest))
+        XCTAssertTrue(Set(SessionRow.spinner).isSubset(of: Set(SessionRow.marks)), "the column fits every frame")
+    }
 }
