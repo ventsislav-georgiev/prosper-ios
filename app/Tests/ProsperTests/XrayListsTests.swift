@@ -435,6 +435,34 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(other.shells.map(\.title), ["sleep 9"])
     }
 
+    @MainActor
+    func testLsJSONFailureCallsFailedNotEach() async {
+        let f = Fake()
+        f.replies["--ls-json"] = (Data(), 1)
+        var failed = 0, delivered = 0
+        let poll = Task { await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f, every: 0.02, failed: { failed += 1 }) { _, _ in delivered += 1 } }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        poll.cancel()
+        await poll.value
+        XCTAssertGreaterThan(failed, 0)
+        XCTAssertEqual(delivered, 0)
+
+        f.replies["--ls-json"] = (Data("[]".utf8), 0)
+        var tabs: [XrayTab] = []
+        let ok = Task { await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f, every: 0.02, failed: { failed = -100 }) { t, _ in tabs.append(t) } }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        ok.cancel()
+        await ok.value
+        XCTAssertTrue(tabs.contains(.agents) && tabs.contains(.shells))
+        XCTAssertGreaterThan(failed, -100)
+    }
+
+    func testEmptyText() {
+        XCTAssertEqual(XrayDrawer.emptyText(tab: .shells, unavailable: true), "Running shells unavailable")
+        XCTAssertEqual(XrayDrawer.emptyText(tab: .agents, unavailable: true), "Agents unavailable")
+        XCTAssertEqual(XrayDrawer.emptyText(tab: .shells, unavailable: false), "No running shells")
+    }
+
     func testBackgroundSubagentIsLiveAndTicks() throws {
         let n = now.timeIntervalSince1970
         let item = try XCTUnwrap(XrayLists.agent(["type": "worker", "state": "background", "started": n - 120, "ended": n - 60], now: now))

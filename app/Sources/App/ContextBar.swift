@@ -190,6 +190,7 @@ struct XrayDrawer: View {
     var group = XrayGroup.xray
     var initial: XrayTab? = nil
     @State private var lists: [XrayTab: [XrayItem]] = [:]
+    @State private var unavailable: Set<XrayTab> = []   // #2175: Agents/Shells whose --ls-json read failed
     @State private var picked: XrayTab?
     @State private var query = ""
     @State private var hits: [XrayItem]?
@@ -247,7 +248,8 @@ struct XrayDrawer: View {
         .task {
             guard let transport else { return }
             if group == .agents {   // #2082
-                await XrayLists.sessionLists(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+                await XrayLists.sessionLists(name: session.name, ops: ops, over: transport, failed: { unavailable = [.agents, .shells] },
+                                                 each: { unavailable = []; lists[$0] = $1 })
             } else {
                 await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
             }
@@ -281,8 +283,14 @@ struct XrayDrawer: View {
     }
 
     /// #2134: an empty Agents or Inbox tab still shows, with a line saying so.
-    @ViewBuilder private static func placeholder(_ tab: XrayTab) -> some View {
-        if let b = tab.bar { Text(verbatim: "No \(b.many)").foregroundStyle(.secondary) }
+    @ViewBuilder private static func placeholder(_ tab: XrayTab, unavailable: Bool = false) -> some View {
+        if let t = emptyText(tab: tab, unavailable: unavailable) { Text(verbatim: t).foregroundStyle(.secondary) }
+    }
+
+    /// #2175: a failed read says "unavailable", not "No …".
+    static func emptyText(tab: XrayTab, unavailable: Bool) -> String? {
+        guard let b = tab.bar else { return nil }
+        return unavailable ? b.many.prefix(1).uppercased() + b.many.dropFirst() + " unavailable" : "No \(b.many)"
     }
 
     @ViewBuilder private func tabBar(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
@@ -339,7 +347,7 @@ struct XrayDrawer: View {
                !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
                 Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
             }
-            if (lists[tab] ?? []).isEmpty { Self.placeholder(tab) }
+            if (lists[tab] ?? []).isEmpty { Self.placeholder(tab, unavailable: unavailable.contains(tab)) }
         }
     }
 

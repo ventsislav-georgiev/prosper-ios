@@ -273,13 +273,18 @@ enum XrayLists {
     /// (README `--ls-json` row: `shells`, `subagents`), read at once and every `every` seconds
     /// until cancelled. Only over ctl; a failed read keeps the lists shown.
     static func sessionLists(name: String, ops: Set<SessionVerb>, over t: SessionTransport, every: TimeInterval = 5,
+                             failed: @escaping @MainActor () -> Void = {},
                              each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl) else { return }
         let each = await cached(name, t, [.agents, .shells], each)
+        var ok = false   // #2175: `failed` only until a read succeeds; then the last good lists stay
         while !Task.isCancelled {
             if let d = await XrayCorpus.read(t, ["--ls-json"]), let got = sessionLists(d, name: name) {
+                ok = true
                 await each(.agents, got.agents)
                 await each(.shells, got.shells)
+            } else if !ok {
+                await failed()
             }
             try? await Task.sleep(nanoseconds: UInt64(every * 1e9))
         }
