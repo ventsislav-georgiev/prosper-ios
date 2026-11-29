@@ -407,6 +407,11 @@ final class XrayListsTests: XCTestCase {
         XCTAssertTrue(item.detail.contains("Background"))
         XCTAssertTrue(item.detail.contains("2m"), item.detail)
         XCTAssertFalse(item.detail.contains("1m"), item.detail)
+        let labels = item.info?.fields.map(\.label) ?? []
+        XCTAssertTrue(labels.contains("Turn ended"), "\(labels)")
+        XCTAssertFalse(labels.contains("Ended"), "\(labels)")
+        let done = try XCTUnwrap(XrayLists.agent(["type": "worker", "state": "done", "started": n - 120, "ended": n - 60], now: now))
+        XCTAssertTrue(done.info?.fields.map(\.label).contains("Ended") ?? false)
     }
 
     func testMissingOrWrongTypedListsAreEmpty() throws {

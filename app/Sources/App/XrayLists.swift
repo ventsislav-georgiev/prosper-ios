@@ -310,8 +310,9 @@ enum XrayLists {
         let started = epoch(o, "started"), ended = epoch(o, "ended")
         let end = state == "running" || state == "background" || ended == nil  // #2152: background is live too
              ? now.timeIntervalSince1970 : ended!
+        // #2153: for a background subagent dch's ended is the end of its turn; the agent is still live.
         let pairs: [(String, String?)] = [("Type", str(o, "type")), ("State", word), ("Started", when(started)),
-                                          ("Ended", when(ended)), ("Agent id", str(o, "id"))]
+                                          (state == "background" ? "Turn ended" : "Ended", when(ended)), ("Agent id", str(o, "id"))]
         return XrayItem(title: title, detail: [str(o, "type"), word, started.map { elapsed(end - $0) }].compactMap { $0 }.joined(separator: " · "),
                         info: XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } }))
     }
