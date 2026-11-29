@@ -360,6 +360,11 @@ final class SessionMetaTests: XCTestCase {
         sh.shells = 2
         XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent, 2 running shells")
         XCTAssertEqual(sh.rowAccessibility(RowDetails(agents: false)), "a")
+        sh.questions = 0
+        XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent, 2 running shells")
+        sh.questions = 3
+        XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent, 2 running shells, 3 open questions")
+        XCTAssertEqual(sh.rowAccessibility(RowDetails(agents: false)), "a")
     }
 
     /// #1518: each toggle hides its piece and frees its room; all off leaves the title (and

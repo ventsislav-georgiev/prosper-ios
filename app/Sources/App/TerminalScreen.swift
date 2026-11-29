@@ -44,7 +44,7 @@ struct TerminalScreen: View {
         }
         // #2081: the context bar is header, so the terminal starts under it.
         .safeAreaInset(edge: .top, spacing: 0) {
-            ContextBar(session: live, questions: XrayLists.openCount(inbox[.questions]),
+            ContextBar(session: live, questions: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])),
                        schedules: XrayLists.openCount(inbox[.schedules])) { handle.openDrawer($0, tab: $1) }
         }
         .navigationTitle(session.title)

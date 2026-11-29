@@ -171,6 +171,20 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(rows.map(\.shells), [2, nil, nil, nil, nil, nil, 0])
     }
 
+    func testDecodeListQuestions() throws {
+        let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","questions":2},{"name":"b"},{"name":"c","questions":-1},{"name":"d","questions":"3"},{"name":"e","questions":1.5},{"name":"g","questions":0}]"#.utf8))
+        XCTAssertEqual(rows.map(\.questions), [2, nil, nil, nil, nil, 0])
+    }
+
+    func testBarQuestionsPrecedence() {
+        var s = DchSession(name: "a")
+        XCTAssertEqual(s.barQuestions(polled: 4), 4, "unknown: the poll")
+        s.questions = 0
+        XCTAssertEqual(s.barQuestions(polled: 4), 0, "0 is known")
+        s.questions = 7
+        XCTAssertEqual(s.barQuestions(polled: 4), 7)
+    }
+
     /// The bar draws the list's current row, found by name; a row the list lost keeps the one opened.
     func testLiveRowUpdatesTheCounts() {
         let opened = DchSession(name: "a")

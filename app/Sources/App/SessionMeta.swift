@@ -188,6 +188,9 @@ enum SessionRowAction: Hashable {
 }
 
 extension DchSession {
+    /// #2137: the bar's open questions: the list row's count when the Mac sent one, else the polled inbox's.
+    func barQuestions(polled: Int?) -> Int? { questions ?? polled }
+
     /// What VoiceOver reads for the row: the title, then only the details shown, in the
     /// order of the Row details toggles. #1532: the model, "high effort", "active 5 minutes ago".
     func rowAccessibility(_ d: RowDetails, now: Date = Date()) -> String {
@@ -195,10 +198,11 @@ extension DchSession {
         let effort = d.effort ? effort.map { "\($0) effort" } : nil
         let agents: String? = d.agents && self.agents > 0 ? SessionMeta.words(self.agents, "agent") : nil
         let shells: String? = d.agents && (self.shells ?? 0) > 0 ? SessionMeta.words(self.shells ?? 0, "running shell") : nil
+        let questions: String? = d.agents && (self.questions ?? 0) > 0 ? SessionMeta.words(self.questions ?? 0, "open question") : nil
         let merged: String? = d.merged ? meta?.merged.flatMap { $0 > 0 ? SessionMeta.words($0, "merged pull request") : nil } : nil
         let open = d.openPRs ? meta?.open.count ?? 0 : 0
         let prs: String? = open > 0 ? SessionMeta.words(open, "open pull request") : nil
-        return [title, model, effort, SessionStateStyle(state)?.label, agents, shells, merged, prs, age(d, now: now)?.spoken]
+        return [title, model, effort, SessionStateStyle(state)?.label, agents, shells, questions, merged, prs, age(d, now: now)?.spoken]
             .compactMap { $0 }.joined(separator: ", ")
     }
 
@@ -291,6 +295,7 @@ struct SessionRow: View {
                     // state word, and both may wrap, so both always show.
                     Text(session.title).fontWeight(.medium).lineLimit(2)
                     if d.agents, session.agents > 0 { Self.agentsCapsule(session.agents) }
+                    if d.agents, let n = session.questions, n > 0 { Self.questionsCapsule(n) }
                     if d.agents, let n = session.shells, n > 0 { Self.shellsCapsule(n) }
                     // #1532: the badges' own line folds too: drawn whole, the fixed-size pills ran past the row.
                     if session.badgeFolds(d).first?.isEmpty == false {
@@ -305,6 +310,7 @@ struct SessionRow: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Self.title(session.title)
                                 if d.agents, session.agents > 0 { Self.agentsCapsule(session.agents).layoutPriority(1) }
+                                if d.agents, let n = session.questions, n > 0 { Self.questionsCapsule(n).layoutPriority(1) }
                                 if d.agents, let n = session.shells, n > 0 { Self.shellsCapsule(n).layoutPriority(1) }
                                 // #1575: the pills sit at the trailing edge, over the age on line 2; the Spacer's ideal width is its minLength, so the folds still measure as before.
                                 if !b.isEmpty { Spacer(minLength: 0); Self.badges(b).layoutPriority(1) }
@@ -408,6 +414,17 @@ struct SessionRow: View {
     }
 
     static let agentsPurple = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x9D/255, green: 0x7B/255, blue: 0xEA/255, alpha: 1) : UIColor(red: 0x78/255, green: 0x51/255, blue: 0xA9/255, alpha: 1) })
+
+    /// #2137: open questions, in the Mac's orange.
+    static func questionsCapsule(_ n: Int) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "questionmark.bubble").imageScale(.small)
+            Text(verbatim: SessionMeta.count(n))
+        }
+        .font(.caption2.monospaced().weight(.medium))
+        .foregroundStyle(Color(red: 1.0, green: 0.58, blue: 0.20))
+        .lineLimit(1)
+    }
 
     static func shellsCapsule(_ n: Int) -> some View {
         HStack(spacing: 3) {
