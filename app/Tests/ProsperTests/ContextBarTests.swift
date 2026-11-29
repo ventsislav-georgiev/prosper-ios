@@ -19,6 +19,7 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(c.map(\.group), [.agents, .agents, .inbox, .inbox, .inbox])
         XCTAssertEqual(c.map(\.n), [0, nil, nil, nil, nil])
         XCTAssertEqual(c.map(\.enabled), [false, false, false, false, false])
+        XCTAssertEqual(c.map(\.text), [nil, nil, nil, nil, nil], "#2140: disabled slots draw the glyph alone, no 0 or –")
         XCTAssertEqual(c.map(\.spoken), ["No agents", "Running shells unavailable", "Open pull requests unavailable",
                                          "Open questions unavailable", "Pending schedules unavailable"])
 
@@ -26,6 +27,7 @@ final class ContextBarTests: XCTestCase {
         c = s.contextCounts(questions: 1, schedules: 0)
         XCTAssertEqual(c.map(\.n), [2, 1, 3, 1, 0])
         XCTAssertEqual(c.map(\.enabled), [true, true, true, true, false])
+        XCTAssertEqual(c.map(\.text), ["2", "1", "3", "1", nil], "enabled slots draw their count")
         XCTAssertEqual(c.map(\.spoken), ["2 agents", "1 running shell", "3 open pull requests", "1 open question",
                                          "No pending schedules"])
 

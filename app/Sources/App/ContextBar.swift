@@ -1,13 +1,15 @@
 import SwiftUI
 
 /// #2081: one count the session screen's context bar draws: a glyph and a number. #2134: each is a
-/// button opening its drawer on its tab; nil `n` is data missing ("–"); zero or missing is disabled.
+/// button opening its drawer on its tab; nil `n` is data missing; zero or missing is disabled.
 struct ContextCount: Hashable {
     let n: Int?
     let spoken: String   // "2 agents"
     let group: XrayGroup
     let tab: XrayTab
     var enabled: Bool { (n ?? 0) > 0 }
+    /// #2140: the number drawn; none at zero or missing (the glyph alone, disabled).
+    var text: String? { enabled ? n.map(SessionMeta.count) : nil }
 }
 
 extension DchSession {
@@ -54,7 +56,7 @@ struct ModelFrameKey: PreferenceKey {
 }
 
 /// #2081: the second header row under the session's nav bar. #2134: a button per count, grouped as the
-/// drawers they open ([subagents shells] | [PRs questions schedules]), the model text, and 🩻 at the
+/// drawers they open ([subagents shells] [PRs questions schedules]), the model text, and 🩻 at the
 /// right edge for the X-ray drawer.
 struct ContextBar: View {
     let session: DchSession
@@ -65,16 +67,15 @@ struct ContextBar: View {
     var body: some View {
         let counts = session.contextCounts(questions: questions, schedules: schedules)
         HStack(spacing: 0) {
-            // A gap between the buttons of a group, a divider between groups.
+            // #2140: groups set apart by spacing alone, no dividers.
             HStack(spacing: Self.gap) { ForEach(counts.prefix(2), id: \.self, content: button) }
-            groupDivider
+                .padding(.trailing, Self.groupGap)
             HStack(spacing: Self.gap) { ForEach(counts.dropFirst(2), id: \.self, content: button) }
-            if session.contextModelText != nil { groupDivider }   // none before empty space
             // #2098: the buttons are fixed-size, so this and the Spacer are the only flexible views;
             // the text takes what the buttons leave and truncates first.
             if let m = session.contextModelText {
                 let text = Text(verbatim: m).truncationMode(.tail)
-                    .padding(.leading, 4)
+                    .padding(.leading, 8)
                     .accessibilityLabel(session.contextModelSpoken ?? m)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
@@ -88,7 +89,7 @@ struct ContextBar: View {
             }
             Spacer(minLength: 4)
             Button { Self.tap(); open(.xray, nil) } label: { Text(verbatim: "🩻") }
-            .buttonStyle(KeyCap())
+            .buttonStyle(Pill(ink: .secondary))
             .fixedSize(horizontal: true, vertical: false)   // the full bar height stays the hit area
             .accessibilityLabel("X-ray")
             .background(GeometryReader { g in
@@ -108,14 +109,8 @@ struct ContextBar: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
-    /// Disabled ink: grey at 0.35, in the color itself (a `.saturation`/`.opacity` on the stack left the
-    /// secondary count undimmed, and a compositing group dropped it).
-    private static let dim = Color.gray.opacity(0.35)
-
-    private var groupDivider: some View { Divider().frame(height: 14).padding(.horizontal, 3) }
-
     static let height: CGFloat = 40   // #2134: touch-sized
-    private static let gap: CGFloat = 2   // 4 overflowed 320 pt with two-digit counts
+    private static let gap: CGFloat = 6, groupGap: CGFloat = 16 - gap
 
     /// #2134: one warm generator, as the keyboard toolbar's (`ShortcutBar.tap`).
     @MainActor private static let haptics = UIImpactFeedbackGenerator(style: .light)
@@ -125,47 +120,37 @@ struct ContextBar: View {
         haptics.prepare()
     }
 
-    /// #2134: the keyboard toolbar's keycap (`KeyCapButton`, `ShortcutBar.shade`): a 32 pt surface cap at
-    /// least 44 pt wide with a hairline and a crisp bottom shadow; pressed, the fill lifts, the cap sinks
-    /// and the shadow deepens. Disabled: half the fill, no shadow. The hit area is the full bar height.
-    private struct KeyCap: ButtonStyle {
+    /// #2140: a 28 pt capsule in the ink at 15% (25% pressed, scaled to 0.94); disabled, no capsule.
+    /// The hit area is at least 44 pt wide and the full bar height, never drawn.
+    private struct Pill: ButtonStyle {
+        let ink: Color
         @Environment(\.isEnabled) private var enabled
 
         func makeBody(configuration c: Configuration) -> some View {
-            typealias S = TerminalKeyboard.Style
-            let r = RoundedRectangle(cornerRadius: S.radius, style: .continuous)
-            return c.label
+            c.label
                 .fixedSize()
-                .padding(.horizontal, 4)
-                .frame(minWidth: 44, minHeight: 32)
-                .background(
-                    r.fill(Color(uiColor: c.isPressed ? S.surfacePressed : S.surface).opacity(enabled ? 1 : 0.5))
-                        .overlay(r.strokeBorder(Color(uiColor: S.hairline), lineWidth: 1))
-                        .shadow(color: .black.opacity(enabled ? c.isPressed ? 1 : 0.35 : 0), radius: 0, y: 1)
-                )
-                .scaleEffect(c.isPressed ? 0.92 : 1)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(Capsule().fill(ink.opacity(enabled ? c.isPressed ? 0.25 : 0.15 : 0)))
+                .scaleEffect(c.isPressed ? 0.94 : 1)
                 .animation(.easeOut(duration: c.isPressed ? 0.05 : 0.13), value: c.isPressed)
-                .frame(maxHeight: .infinity)
+                .frame(minWidth: 44, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
     }
 
-    /// #2134: always drawn at the same place; dimmed and not tappable at zero or with no data.
+    /// #2134: always drawn at the same place. #2140: live, glyph and count in the ink on its pill;
+    /// at zero or with no data, the glyph alone, faint and not tappable.
     private func button(_ c: ContextCount) -> some View {
-        let attention = c.tab == .questions && c.enabled   // questions wait on the operator
-        let bar = c.tab.bar
+        let bar = c.tab.bar, ink = bar?.ink ?? .secondary
         return Button { Self.tap(); open(c.group, c.tab) } label: {
-            HStack(spacing: 3) {
-                Group {
-                    if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
-                }
-                .foregroundStyle(c.enabled ? bar?.ink ?? .secondary : Self.dim)
-                Text(verbatim: c.n.map(SessionMeta.count) ?? "–")
-                    .foregroundStyle(attention ? Color.orange : c.enabled ? Color.secondary : Self.dim)
-                    .fontWeight(attention ? .semibold : nil)
+            HStack(spacing: 4) {
+                if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
+                if let t = c.text { Text(verbatim: t).fontWeight(.semibold) }
             }
+            .foregroundStyle(c.enabled ? ink : Color.secondary.opacity(0.35))
         }
-        .buttonStyle(KeyCap())
+        .buttonStyle(Pill(ink: ink))
         .disabled(!c.enabled)
         .accessibilityLabel(c.spoken)
         .accessibilityHint(bar?.hint ?? "")

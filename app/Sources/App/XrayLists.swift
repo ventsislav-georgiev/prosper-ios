@@ -57,7 +57,7 @@ enum XrayTab: Int, CaseIterable, Hashable {
         case .shells: ("terminal", .primary, "running shell", "running shells", "Show shells")
         case .prs: ("arrow.triangle.pull", .blue, "open pull request", "open pull requests", "Show pull requests")
         case .questions: ("questionmark.bubble", .orange, "open question", "open questions", "Show questions")
-        case .schedules: ("clock", .secondary, "pending schedule", "pending schedules", "Show schedules")
+        case .schedules: ("clock", .teal, "pending schedule", "pending schedules", "Show schedules")
         case .prompts, .tasks, .memory, .refs, .search: nil
         }
     }
