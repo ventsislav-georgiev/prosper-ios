@@ -370,6 +370,7 @@ struct XrayQuestionView: View {
     let reload: () async -> Void
     @State private var answer: XrayAnswer?
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var confirming: Binding<Bool> {
         Binding(get: { answer?.phase == .confirming },
@@ -408,7 +409,8 @@ struct XrayQuestionView: View {
             if let s = info?.suggestions, !s.isEmpty {
                 Section("Suggested answers") {
                     ForEach(s, id: \.self) { sug in
-                        let row = HStack(alignment: .firstTextBaseline) {
+                        // #2178: at accessibility sizes stack the caption under the text; side-by-side squeezes the option.
+                        let row = (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                             Text(verbatim: sug.text).frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                             if sug.recommended { Text("Recommended").font(.caption.weight(.semibold)).foregroundStyle(.green) }
