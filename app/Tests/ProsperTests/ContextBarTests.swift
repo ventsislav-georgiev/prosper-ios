@@ -31,6 +31,9 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(c.map(\.spoken), ["3 open pull requests", "1 open question", "No pending schedules",
                                          "2 agents", "1 running shell"])
 
+        s.meta = SessionMeta(open: prs(3).open, openTotal: 120)
+        XCTAssertEqual(s.contextCounts().first?.n, 120)
+
         s.agents = 1; s.shells = 0; s.meta = SessionMeta(merged: 4)
         c = s.contextCounts(questions: 0, schedules: 2)
         XCTAssertEqual(c.map(\.enabled), [false, false, true, true, false], "merged-only PRs: nothing open")

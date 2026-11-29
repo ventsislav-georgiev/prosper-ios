@@ -68,6 +68,9 @@ struct SessionMeta: Hashable {
 
     var open: [PR] = []
     var merged: Int?
+    /// Every open PR, beyond the 50 listed; nil from an older sender.
+    var openTotal: Int?
+    var openCount: Int { max(openTotal ?? 0, open.count) }
 
     static let maxChips = 3
     static let maxRepo = 18    // the Mac's cut
@@ -78,7 +81,8 @@ struct SessionMeta: Hashable {
         guard let o = json as? [String: Any] else { return nil }
         if let p = o["prs"] as? [String: Any] {
             merged = Self.count(p["merged"])
-            // ponytail: at most 50 kept, so beyond 50 open PRs "+M" undercounts; send a total if that matters.
+            openTotal = Self.count(p["open_total"])
+            // ponytail: at most 50 listed; open_total covers counts beyond that cap.
             open = Array(((p["open"] as? [Any]) ?? []).lazy.compactMap { e -> PR? in
                 guard let e = e as? [String: Any], let repo = e["repo"] as? String, !repo.isEmpty else { return nil }
                 return PR(url: Self.pullURL(e["url"]), repo: Self.plain(String(repo.prefix(100))),
@@ -90,11 +94,11 @@ struct SessionMeta: Hashable {
                           autoMerge: Self.isTrue(e["autoMerge"]))
             }.prefix(50))
         }
-        if open.isEmpty && (merged ?? 0) == 0 { return nil }
+        if openCount == 0 && (merged ?? 0) == 0 { return nil }
     }
 
-    init(open: [PR] = [], merged: Int? = nil) {
-        (self.open, self.merged) = (open, merged)
+    init(open: [PR] = [], merged: Int? = nil, openTotal: Int? = nil) {
+        (self.open, self.merged, self.openTotal) = (open, merged, openTotal)
     }
 
     /// A JSON integer >= 0; nil for anything else (bools included: JSONSerialization
@@ -149,14 +153,15 @@ struct SessionMeta: Hashable {
     /// merged count, then nothing. The state word is outside them, so it never folds.
     func detailLines(_ d: RowDetails) -> [DetailLine] {
         let merged = d.merged ? merged.flatMap { $0 > 0 ? $0 : nil } : nil
-        let open = d.openPRs && !open.isEmpty ? open : []
+        let open = d.openPRs ? open : []
+        let total = d.openPRs ? openCount : 0
         // #1530: "#N" when every open PR is in one repo, "repo#N" across several.
         let bare = Set(open.map(\.repo)).count == 1
         var lines = stride(from: min(open.count, Self.maxChips), through: 1, by: -1).map { k in
-            DetailLine(merged: merged, open: open.count, chips: open.prefix(k).map { $0.chip(maxRepo: Self.maxRepo, bare: bare) },
-                       more: open.count > k ? open.count - k : nil)
+            DetailLine(merged: merged, open: total, chips: open.prefix(k).map { $0.chip(maxRepo: Self.maxRepo, bare: bare) },
+                       more: total > k ? total - k : nil)
         }
-        for l in [DetailLine(merged: merged, open: open.isEmpty ? nil : open.count), DetailLine(merged: merged), DetailLine()]
+        for l in [DetailLine(merged: merged, open: total == 0 ? nil : total), DetailLine(merged: merged), DetailLine()]
         where lines.last != l { lines.append(l) }
         return lines
     }
@@ -200,7 +205,7 @@ extension DchSession {
         let shells: String? = d.agents && (self.shells ?? 0) > 0 ? SessionMeta.words(self.shells ?? 0, "running shell") : nil
         let questions: String? = d.agents && (self.questions ?? 0) > 0 ? SessionMeta.words(self.questions ?? 0, "open question") : nil
         let merged: String? = d.merged ? meta?.merged.flatMap { $0 > 0 ? SessionMeta.words($0, "merged pull request") : nil } : nil
-        let open = d.openPRs ? meta?.open.count ?? 0 : 0
+        let open = d.openPRs ? meta?.openCount ?? 0 : 0
         let prs: String? = open > 0 ? SessionMeta.words(open, "open pull request") : nil
         return [title, model, effort, SessionStateStyle(state)?.label, agents, shells, questions, merged, prs, age(d, now: now)?.spoken]
             .compactMap { $0 }.joined(separator: ", ")

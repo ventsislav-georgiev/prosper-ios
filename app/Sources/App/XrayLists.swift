@@ -81,7 +81,7 @@ enum XrayTab: Int, CaseIterable, Hashable {
     static func shown(meta: SessionMeta?, lists: [XrayTab: [XrayItem]], xray: Bool = false) -> [XrayTab] {
         allCases.filter { t in
             switch t {
-            case .prs: !(meta?.open.isEmpty ?? true) || (meta?.merged ?? 0) > 0
+            case .prs: (meta?.openCount ?? 0) > 0 || (meta?.merged ?? 0) > 0
             case .search: xray
             default: !(lists[t]?.isEmpty ?? true)
             }

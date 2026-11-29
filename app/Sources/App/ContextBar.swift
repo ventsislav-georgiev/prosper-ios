@@ -17,7 +17,7 @@ struct ContextCount: Hashable {
 extension DchSession {
     /// #2134: open PRs, open questions, pending schedules, subagents, shells (#2147: the operator's priority), always all five.
     func contextCounts(questions: Int? = nil, schedules: Int? = nil) -> [ContextCount] {
-        let counts: [(XrayGroup, XrayTab, Int?)] = [(.inbox, .prs, meta?.open.count), (.inbox, .questions, questions), (.inbox, .schedules, schedules),
+        let counts: [(XrayGroup, XrayTab, Int?)] = [(.inbox, .prs, meta?.openCount), (.inbox, .questions, questions), (.inbox, .schedules, schedules),
                                                    (.agents, .agents, agents), (.agents, .shells, shells)]
         return counts.compactMap { group, tab, n in
             guard let b = tab.bar else { return nil }
@@ -255,7 +255,7 @@ struct XrayDrawer: View {
     }
 
     @ViewBuilder private var prSection: some View {
-        if let meta = session.meta, !meta.open.isEmpty || (meta.merged ?? 0) > 0 {
+        if let meta = session.meta, meta.openCount > 0 || (meta.merged ?? 0) > 0 {
             Section {
                 ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
                     if let url = pr.url {

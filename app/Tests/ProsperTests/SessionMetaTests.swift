@@ -106,6 +106,23 @@ final class SessionMetaTests: XCTestCase {
         XCTAssertEqual(meta("{\"prs\":{\"merged\":\(Int.max)}}")?.detailLines(RowDetails()).first?.merged, Int.max, "drawn capped")
     }
 
+    func testOpenTotal() {
+        func total(_ v: String) -> Int?? { meta(#"{"prs":{"merged":1,"open_total":"# + v + "}}").map(\.openTotal) }
+        XCTAssertEqual(total("120"), .some(120))
+        XCTAssertEqual(total("0"), .some(0))
+        XCTAssertEqual(total("-1"), .some(nil))
+        XCTAssertEqual(total("\"5\""), .some(nil))
+        XCTAssertEqual(meta(#"{"prs":{"merged":1}}"#)?.openTotal, nil)
+        XCTAssertNotNil(meta(#"{"prs":{"open_total":3}}"#), "a total alone is something to show")
+        XCTAssertEqual(SessionMeta(open: [pr("o/a", 1), pr("o/a", 2)], openTotal: 1).openCount, 2)
+        XCTAssertEqual(SessionMeta(open: [pr("o/a", 1)], openTotal: 120).openCount, 120)
+        XCTAssertEqual(SessionMeta(open: [pr("o/a", 1)]).openCount, 1)
+        let m = SessionMeta(open: [pr("o/a", 1), pr("o/a", 2), pr("o/a", 3)], openTotal: 120)
+        XCTAssertEqual(m.detailLines(RowDetails()).first?.more, 117)
+        XCTAssertEqual(m.detailLines(RowDetails()).first?.open, 120)
+        XCTAssertEqual(DchSession(name: "a", alias: nil, meta: m).rowAccessibility(RowDetails()), "a, 120 open pull requests")
+    }
+
     func testChipsMoreAndMerged() {
         XCTAssertEqual(pr("o/prosper", 12).chip, "prosper#12")
         XCTAssertEqual(pr("o/prosper", nil).chip, "prosper")
