@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import Prosper
 
 /// #2096: the Prompts, Refs and Search tabs: decoding (shapes from dch's README, "X-ray queries"),
@@ -153,5 +154,85 @@ final class XrayCorpusTests: XCTestCase {
         XCTAssertEqual(f.asked, [["--xray", "api", "--chapter", "f1:0", "--json"],
                                  ["--xray", "api", "--ref", "o/r#7", "--json"],
                                  ["--xray", "api", "--search", "push retry", "--json"]])
+    }
+}
+
+/// #2141: a detail pushed in the drawer sheet has its nav bar below the grabber from the first
+/// frame, and keeps it there when the live lists update. With the root's bar hidden, the pushed
+/// bar first sat at the sheet's top (over the grabber) and moved 20 pt down later.
+final class XrayDrawerPushTests: XCTestCase {
+    private final class Live: SessionTransport {
+        var stream: AsyncThrowingStream<Data, Error>.Continuation?
+        func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> { AsyncThrowingStream { stream = $0 } }
+        func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {
+            if argv.contains("--tasks") { return (Data(#"{"task":{"id":"1","title":"First","status":"active"}}"#.utf8), 0) }
+            if argv.contains("--memory") { return (Data(#"{"memory":{"title":"Notes"}}"#.utf8), 0) }
+            return (Data(), 1)
+        }
+        func listSessions() async throws -> [DchSession] { [] }
+        func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
+        func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
+        func kill(name: String) async throws {}
+        func rename(name: String, alias: String?) async throws {}
+    }
+
+    @MainActor func testPushedNavBarStaysPutWhenListsUpdate() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 912)
+        let t = Live()
+        let host = UIHostingController(rootView: Color.clear.sheet(isPresented: .constant(true)) {
+            XrayDrawer(session: DchSession(name: "push2141"), transport: t, ops: [.ctl, .xray], initial: .tasks)
+        })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let sym = try XCTUnwrap(dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled"))
+        let automation = unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
+        automation(true)
+        defer { automation(false) }
+        func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+        func until(_ ok: () -> Bool) { for _ in 0..<50 where !ok() { spin(0.1) } }
+        func find(_ o: NSObject, _ label: String, _ depth: Int = 0) -> NSObject? {
+            if o.accessibilityLabel?.hasPrefix(label) == true, o.isAccessibilityElement { return o }
+            guard depth < 40 else { return nil }
+            var kids = (o.accessibilityElements as? [NSObject]) ?? []
+            let n = o.accessibilityElementCount()
+            if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
+            if let v = o as? UIView { kids += v.subviews }
+            return kids.lazy.compactMap { find($0, label, depth + 1) }.first
+        }
+        func navs(_ vc: UIViewController) -> [UINavigationController] {
+            ((vc as? UINavigationController).map { [$0] } ?? []) + vc.children.flatMap(navs) + (vc.presentedViewController.map(navs) ?? [])
+        }
+        until { host.presentedViewController != nil && t.stream != nil }
+        let sheet = try XCTUnwrap(host.presentedViewController)
+        sheet.sheetPresentationController?.animateChanges { sheet.sheetPresentationController?.selectedDetentIdentifier = .large }
+        var row: NSObject?, tabs: NSObject?
+        until { row = find(sheet.view, "First"); tabs = find(sheet.view, "Memory"); return row != nil && tabs != nil }
+        spin(0.6)
+        let nav = try XCTUnwrap(navs(sheet).first)
+        let bar = nav.navigationBar
+        let top = sheet.view.convert(sheet.view.bounds, to: nil).minY
+        // The root's clear bar doesn't move its tabs down nor take their touches.
+        let tf = try XCTUnwrap(tabs).accessibilityFrame
+        XCTAssertEqual(tf.minY - top, 16, accuracy: 2, "the tabs start under the grabber: \(tf)")
+        let hit = sheet.view.hitTest(sheet.view.convert(CGPoint(x: tf.minX + 20, y: tf.midY), from: nil), with: nil)
+        XCTAssertNotNil(hit)
+        XCTAssertFalse(hit?.isDescendant(of: bar) ?? true, "the bar doesn't take the tabs' touches")
+
+        let rest = bar.convert(bar.bounds, to: nil).minY
+        XCTAssertEqual(rest - top, 20, accuracy: 2, "the bar is below the grabber")
+        XCTAssertTrue(try XCTUnwrap(row, "the task row").accessibilityActivate())
+        until { nav.viewControllers.count == 2 }
+        XCTAssertEqual(nav.viewControllers.count, 2, "the detail was pushed")
+        var ys: [CGFloat] = []
+        for _ in 0..<20 { ys.append(bar.convert(bar.bounds, to: nil).minY); spin(0.05) }
+        t.stream?.yield(Data((["{\"schema\":1,\"block\":\"tasks\",\"source\":\"claude\"}", "{\"task\":{\"id\":\"1\",\"title\":\"First\"}}",
+                               "{\"task\":{\"id\":\"2\",\"title\":\"Second\"}}", "{\"done\":true}"].joined(separator: "\n") + "\n").utf8))
+        for _ in 0..<10 { spin(0.05); ys.append(bar.convert(bar.bounds, to: nil).minY) }
+        XCTAssertFalse(bar.isHidden, "the detail shows its nav bar")
+        XCTAssertEqual(Set(ys), [rest], "the bar never moved, through the push and the update: \(ys)")
+        t.stream?.finish()
     }
 }

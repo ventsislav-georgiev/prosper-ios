@@ -191,6 +191,12 @@ struct XrayDrawer: View {
 
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
 
+    /// #2141: iOS 26 puts a sheet's nav bar below the grabber only when the bar was already shown:
+    /// one first shown by a push sat over the grabber until a later layout (the lists' update)
+    /// moved it down. So the root keeps its bar, empty and clear, with the tabs over it. Earlier
+    /// systems hide it: there an empty bar would take the tabs' touches.
+    static let clearBar: Bool = { if #available(iOS 26, *) { true } else { false } }()
+
     var body: some View {
         let tabs = group.shown(meta: session.meta, lists: lists, xray: xray)
         let tab = (picked ?? initial).flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
@@ -210,13 +216,15 @@ struct XrayDrawer: View {
                             .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4)   // 16: clears the grabber (QA R2120)
                             .background(Color(.systemGroupedBackground))
                     }
+                    .ignoresSafeArea(.container, edges: Self.clearBar ? .top : [])
                 } else {
                     Text("Nothing in X-ray for this session yet.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)   // root only: pushed chapter/ref views keep theirs
+            .toolbar(Self.clearBar ? .visible : .hidden, for: .navigationBar)   // pushed views keep theirs
+            .toolbarBackground(.hidden, for: .navigationBar)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
