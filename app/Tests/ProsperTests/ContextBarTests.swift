@@ -151,6 +151,16 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(spy.lists, 1)
     }
 
+    /// #2133: ten 70 pt capsules wrap at a phone width and none leaves it.
+    func testFlowLayoutWrapsWithinWidth() {
+        let f = FlowLayout.frames(Array(repeating: CGSize(width: 70, height: 30), count: 10), width: 375, spacing: 6)
+        XCTAssertEqual(f.count, 10)
+        XCTAssertGreaterThan(Set(f.map(\.minY)).count, 1)
+        XCTAssertLessThanOrEqual(f.map(\.maxX).max() ?? 0, 375)
+        XCTAssertEqual(f[0].origin, .zero)
+        XCTAssertEqual(f.filter { $0.minX == 0 }.count, Set(f.map(\.minY)).count, "each row starts at the leading edge")
+    }
+
     /// Hosted for real: the bar sits between the nav bar and the terminal, and the right-edge
     /// swipe presents the drawer. The bar's button runs the same `TermHandle.openDrawer`; a
     /// unit test can't tap SwiftUI, nor read its accessibility tree without VoiceOver on.

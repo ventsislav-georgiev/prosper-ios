@@ -196,21 +196,19 @@ struct XrayDrawer: View {
         }
     }
 
-    /// #2096: past four tabs the segments would cut their titles: a scrolling row of capsules.
+    /// #2096: past four tabs the segments would cut their titles: capsules wrapping onto further lines (#2133: a scroll hid Questions and Schedules).
     private func capsules(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(tabs, id: \.self) { t in
-                    Button { picked = t } label: {
-                        Text(t.segmentTitle).font(.subheadline.weight(.medium)).fixedSize()
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(Capsule().fill(t == tab ? Color.accentColor : Color.secondary.opacity(0.15)))
-                            .foregroundStyle(t == tab ? Color.white : Color.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(t.title)
-                    .accessibilityAddTraits(t == tab ? .isSelected : [])
+        FlowLayout(spacing: 6) {
+            ForEach(tabs, id: \.self) { t in
+                Button { picked = t } label: {
+                    Text(t.segmentTitle).font(.subheadline.weight(.medium)).fixedSize()
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Capsule().fill(t == tab ? Color.accentColor : Color.secondary.opacity(0.15)))
+                        .foregroundStyle(t == tab ? Color.white : Color.primary)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(t.title)
+                .accessibilityAddTraits(t == tab ? .isSelected : [])
             }
         }
     }
@@ -376,5 +374,32 @@ private struct TightTop: ViewModifier {
         if #available(iOS 17, *) {
             content.listSectionSpacing(.compact).contentMargins(.top, 4, for: .scrollContent)
         } else { content }
+    }
+}
+
+/// #2133: leading-aligned rows of subviews that wrap at the proposed width.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    /// Frames for `sizes` wrapped at `width`; a lone oversized item still takes its own row.
+    static func frames(_ sizes: [CGSize], width: CGFloat, spacing: CGFloat) -> [CGRect] {
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0
+        return sizes.map { s in
+            if x > 0, x + s.width > width { x = 0; y += rowH + spacing; rowH = 0 }
+            defer { x += s.width + spacing; rowH = max(rowH, s.height) }
+            return CGRect(origin: CGPoint(x: x, y: y), size: s)
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let f = Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, width: proposal.width ?? .infinity, spacing: spacing)
+        return CGSize(width: f.map(\.maxX).max() ?? 0, height: f.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let f = Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, width: bounds.width, spacing: spacing)
+        for (v, r) in zip(subviews, f) {
+            v.place(at: CGPoint(x: bounds.minX + r.minX, y: bounds.minY + r.minY), proposal: ProposedViewSize(r.size))
+        }
     }
 }

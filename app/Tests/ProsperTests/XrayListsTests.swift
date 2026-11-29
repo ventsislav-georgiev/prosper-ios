@@ -155,8 +155,14 @@ final class XrayListsTests: XCTestCase {
     private let memoryRow = #"{"memory":{"id":"fast","title":"Fast delivery","note":"","kind":"feedback","scope":null,"updated":"2026-11-20T10:00:00Z","path":"/m/fast.md","session":null,"chapter":"f1a2:0","body":"Line one\n\u001b[1mbold\u001b[0m\tline"}}"#
     private let scheduleRow = #"{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192"}}"#
 
+    func testTaskWithoutIdHasNoIDField() throws {
+        let t = try XCTUnwrap(XrayLists.decode(.tasks, lines([#"{"task":{"title":"T","status":"active"}}"#, #"{"task":{"id":"","title":"U","status":"active"}}"#])))
+        XCTAssertEqual(t.count, 2)
+        for i in t { XCTAssertFalse(i.info?.fields.contains { $0.label == "ID" } ?? true) }
+    }
+
     private func checkDetails(_ task: XrayItem?, _ memory: XrayItem?, _ schedule: XrayItem?, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(task?.info, XrayInfo(fields: [F(label: "Status", value: "in_progress"), F(label: "Note", value: "see CI"),
+        XCTAssertEqual(task?.info, XrayInfo(fields: [F(label: "ID", value: "12"), F(label: "Status", value: "in_progress"), F(label: "Note", value: "see CI"),
                                                      F(label: "Blocked by", value: "9, 10"), F(label: "Created", value: when("2026-11-14T07:01:02Z")),
                                                      F(label: "Updated", value: "not a date")],
                                             chapter: "f1a2:4096"), file: file, line: line)
@@ -197,7 +203,7 @@ final class XrayListsTests: XCTestCase {
         let desc = #""description":"first line\nsecond \u001b[1mbold\u001b[0m\n\nthird","#
         let multi = XrayLists.decode(.tasks, lines([descRow(desc)])).first?.info
         XCTAssertEqual(multi?.body, "first line\nsecond bold\n\nthird")
-        XCTAssertEqual(multi?.fields, [F(label: "Status", value: "in_progress")], "no Note beside a body")
+        XCTAssertEqual(multi?.fields, [F(label: "ID", value: "12"), F(label: "Status", value: "in_progress")], "no Note beside a body")
         let cut = XrayLists.decode(.tasks, lines([descRow(desc + #""cut":true,"#)])).first?.info
         XCTAssertEqual(cut?.body, "first line\nsecond bold\n\nthird\n…")
         let notCut = XrayLists.decode(.tasks, lines([descRow(desc + #""cut":"true","#)])).first?.info
@@ -205,7 +211,7 @@ final class XrayListsTests: XCTestCase {
         for tail in [#""description":null,"#, "", #""description":"   ","#, #""description":"\n\n","#] {
             let i = XrayLists.decode(.tasks, lines([descRow(tail)])).first?.info
             XCTAssertNil(i?.body)
-            XCTAssertEqual(i?.fields, [F(label: "Status", value: "in_progress"), F(label: "Note", value: "first line")])
+            XCTAssertEqual(i?.fields, [F(label: "ID", value: "12"), F(label: "Status", value: "in_progress"), F(label: "Note", value: "first line")])
         }
         var f = XrayFollow()
         _ = f.feed(chunk([#"{"schema":1,"block":"tasks"}"#, #"{"done":true}"#]))

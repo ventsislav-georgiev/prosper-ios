@@ -157,7 +157,7 @@ enum XrayLists {
                 let b = XrayCorpus.block(d, cap: 16_384)
                 body = SessionMeta.isTrue(o["cut"]) ? b + "\n…" : b
             }
-            pairs = [("Status", s("label") ?? s("status")), ("Note", body == nil ? s("note") : nil),
+            pairs = [("ID", s("id")), ("Status", s("label") ?? s("status")), ("Note", body == nil ? s("note") : nil),
                      ("Blocked by", blocked.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }),
                      ("Created", date("created")), ("Updated", date("updated"))]
         case .memory:
