@@ -147,7 +147,17 @@ final class ContextBarTests: XCTestCase {
         let automation = unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
         automation(true)
         defer { automation(false) }
+        // #2188: poll (bounded) until the nav controller exists and its bar is laid out, not a fixed wait.
+        func navController() -> UINavigationController? {
+            host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first
+        }
+        // At least the old 0.5 s (the accessibility tree settles too), then until laid out, at most 5 s.
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let deadline = Date().addingTimeInterval(4.5)
+        while Date() < deadline {
+            if let n = navController(), n.navigationBar.convert(n.navigationBar.bounds, to: nil).maxY > 40 { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
         func find(_ o: NSObject, _ label: String, _ depth: Int = 0) -> NSObject? {
             if o.accessibilityLabel == label, o.isAccessibilityElement { return o }
             guard depth < 40 else { return nil }
@@ -157,7 +167,7 @@ final class ContextBarTests: XCTestCase {
             if let v = o as? UIView { kids += v.subviews }
             return kids.lazy.compactMap { find($0, label, depth + 1) }.first
         }
-        let nav = try XCTUnwrap(host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first)
+        let nav = try XCTUnwrap(navController())
         let navBottom = nav.navigationBar.convert(nav.navigationBar.bounds, to: nil).maxY
         XCTAssertGreaterThan(navBottom, 40, "the nav bar was laid out")
         for label in ["2 agents", "Open questions unavailable", "X-ray"] {
