@@ -207,7 +207,7 @@ struct XrayDrawer: View {
     static let clearBar: Bool = { if #available(iOS 26, *) { true } else { false } }()
 
     var body: some View {
-        let tabs = group.shown(meta: session.meta, lists: lists, xray: xray)
+        let tabs = group.shown(xray: xray)
         let tab = (picked ?? initial).flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
         NavigationStack {
             Group {
@@ -251,7 +251,8 @@ struct XrayDrawer: View {
                 await XrayLists.sessionLists(name: session.name, ops: ops, over: transport, failed: { unavailable = [.agents, .shells] },
                                                  each: { unavailable = []; lists[$0] = $1 })
             } else {
-                await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+                await XrayLists.live(name: session.name, ops: ops, over: transport, failed: { unavailable.insert($0) },
+                                     each: { unavailable.remove($0); lists[$0] = $1 })
             }
         }
     }
@@ -289,8 +290,25 @@ struct XrayDrawer: View {
 
     /// #2175: a failed read says "unavailable", not "No …".
     static func emptyText(tab: XrayTab, unavailable: Bool) -> String? {
-        guard let b = tab.bar else { return nil }
+        guard let b = tab.bar else {   // #2181: a kept tab can be empty
+            switch tab {
+            case .tasks: return "No tasks"
+            case .memory: return "No memory"
+            case .prompts: return "No prompts"
+            case .refs: return "No refs"
+            default: return nil
+            }
+        }
         return unavailable ? b.many.prefix(1).uppercased() + b.many.dropFirst() + " unavailable" : "No \(b.many)"
+    }
+
+    /// #2181: the line of an empty list tab: "Loading…" until a list or a failure arrives, "<Tab> unavailable"
+    /// after a failed read with no list, "No …" for a delivered empty list. Agents and Shells keep #2175's.
+    static func listNote(tab: XrayTab, answered: Bool, unavailable: Bool) -> String? {
+        if tab == .agents || tab == .shells { return emptyText(tab: tab, unavailable: unavailable) }
+        if answered { return emptyText(tab: tab, unavailable: false) }
+        if unavailable { return tab.title + " unavailable" }
+        return "Loading…"
     }
 
     @ViewBuilder private func tabBar(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
@@ -347,7 +365,11 @@ struct XrayDrawer: View {
                !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
                 Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
             }
-            if items.isEmpty { Self.placeholder(tab, unavailable: unavailable.contains(tab)) }
+            if items.isEmpty {
+                // #2181: not answered yet, failed, or answered empty: three different lines
+                Text(verbatim: Self.listNote(tab: tab, answered: lists[tab] != nil, unavailable: unavailable.contains(tab) || (!xray && group != .agents)) ?? "")   // no reads without xray: never "Loading…"
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -358,7 +380,8 @@ struct XrayDrawer: View {
         NavigationLink {
             XrayQuestionView(name: session.name, item: item, transport: transport) {
                 guard let transport else { return }
-                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions]) { lists[$0] = $1 }
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
+                                     each: { unavailable.remove($0); lists[$0] = $1 })
             }
         } label: { XrayRow(item: item) }
         if let qid = item.key, transport != nil {
@@ -383,7 +406,8 @@ struct XrayDrawer: View {
             let r = await XrayLists.answer(argv, over: transport)
             answer?.phase = .done(ok: r.ok, text: r.text)
             if r.ok {   // the follow has no questions: read them again
-                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions]) { lists[$0] = $1 }
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
+                                     each: { unavailable.remove($0); lists[$0] = $1 })
             }
         }
     }

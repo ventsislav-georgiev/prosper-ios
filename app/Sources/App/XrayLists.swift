@@ -93,18 +93,6 @@ enum XrayTab: Int, CaseIterable, Hashable {
         case .schedules: ("--schedules", "schedule")
         }
     }
-
-    /// The tabs with content, in order: PRs when the meta has any, a list when it has a row.
-    /// #2096: Search whenever the host offers xray: its content is what is typed.
-    static func shown(meta: SessionMeta?, lists: [XrayTab: [XrayItem]], xray: Bool = false) -> [XrayTab] {
-        allCases.filter { t in
-            switch t {
-            case .prs: (meta?.openCount ?? 0) > 0 || (meta?.merged ?? 0) > 0
-            case .search: xray
-            default: !(lists[t]?.isEmpty ?? true)
-            }
-        }
-    }
 }
 
 /// #2134: the three drawers the context bar opens, each with its tabs in order.
@@ -119,9 +107,10 @@ enum XrayGroup: Hashable {
         }
     }
 
-    /// Agents and Inbox list their tabs even when empty; X-ray only those with content (`XrayTab.shown`).
-    func shown(meta: SessionMeta?, lists: [XrayTab: [XrayItem]], xray: Bool) -> [XrayTab] {
-        self == .xray ? tabs.filter(XrayTab.shown(meta: meta, lists: lists, xray: xray).contains) : tabs
+    /// #2181: every group lists all its tabs, empty or not, so none blinks in or out on a background
+    /// update; an empty one says so when picked. X-ray's tabs need a host that offers `xray`.
+    func shown(xray: Bool) -> [XrayTab] {
+        self == .xray && !xray ? [] : tabs
     }
 }
 
@@ -133,13 +122,15 @@ enum XrayLists {
     /// the host offered `xray`; a failed read is logged and shows no tab. #2097: only `tabs`
     /// (Prompts reads the corpus, which feeds Refs too).
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
+                     failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let each = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
-        await read(name: name, over: t, tabs: tabs, each: each)
+        await read(name: name, over: t, tabs: tabs, failed: failed, each: each)
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
+                             failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                              each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         await withTaskGroup(of: [(XrayTab, [XrayItem])].self) { g in
             if tabs.contains(.prompts) {
@@ -150,7 +141,10 @@ enum XrayLists {
                     async let r = XrayCorpus.read(t, ["--xray", name, "--refs"] + limit).flatMap(XrayCorpus.lightRefs)
                     if let p = await p, let r = await r { return [(.prompts, p), (.refs, r)] }
                     // #2118: a failed read delivers nothing, so the cached lists stay
-                    guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else { return [] }
+                    guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else {
+                        await failed(.prompts); await failed(.refs)   // #2181
+                        return []
+                    }
                     return [(.prompts, c.chapters), (.refs, c.refs)]
                 }
             }
@@ -159,10 +153,11 @@ enum XrayLists {
                 g.addTask {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
-                        guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); return [] }
+                        guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
                         return [(tab, decode(tab, r.stdout))]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
+                        await failed(tab)
                         return []
                     }
                 }
@@ -185,7 +180,7 @@ enum XrayLists {
     }
 
     /// One row object as its tab shows it; nil without a title. A question's `key` is its qid (#2097).
-    static func item(_ tab: XrayTab, _ o: [String: Any]) -> XrayItem? {
+    static func item(_ tab: XrayTab, _ o: [String: Any], now: Date = Date()) -> XrayItem? {
         func s(_ k: String) -> String? { (o[k] as? String).map(SessionMeta.plain).flatMap { $0.isEmpty ? nil : $0 } }
         let (title, detail): (String?, [String?]) = switch tab {
         case .tasks: (s("title"), [s("label") ?? s("status"), s("note")])
@@ -200,7 +195,8 @@ enum XrayLists {
         let status = o["status"] as? String
         let open = switch tab {
         case .questions: !["done", "dropped", "completed", "deleted"].contains(status ?? "")
-        case .schedules: status == "pending"
+        // #2181: a pending schedule past its `expires` is over, whatever its status says.
+        case .schedules: status == "pending" && !((o["expires"] as? String).flatMap(Self.iso.date(from:)).map { $0 <= now } ?? false)
         default: true
         }
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
@@ -262,7 +258,7 @@ enum XrayLists {
                         options: options, recommended: recommended)
     }
 
-    private static let iso = ISO8601DateFormatter()
+    static let iso = ISO8601DateFormatter()
 
     // MARK: - Live (#2097)
 
@@ -274,11 +270,13 @@ enum XrayLists {
     /// and stand in when the follow is refused; once the follow delivered a tab, a late one-shot
     /// result for it is dropped. Cancelling this task ends the follow (0x34).
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
+                     failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let each = await cached(name, t, Set(XrayTab.allCases), each)
         let byFollow = Followed()
-        async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions])) { tab, items in
+        async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions]),
+                                    failed: { tab in if !byFollow.tabs.contains(tab) { failed(tab) } }) { tab, items in
             if !byFollow.tabs.contains(tab) { each(tab, items) }
         }
         var f = XrayFollow()

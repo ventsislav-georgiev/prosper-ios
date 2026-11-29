@@ -146,11 +146,6 @@ final class XrayCorpusTests: XCTestCase {
 
     func testTabOrderAndGate() {
         XCTAssertEqual(XrayTab.allCases, [.prs, .agents, .shells, .prompts, .tasks, .questions, .memory, .schedules, .refs, .search])
-        let one = [XrayItem(title: "a", detail: "")]
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.refs: one, .prompts: one, .tasks: one]), [.prompts, .tasks, .refs],
-                       "no Search without xray")
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.prompts: []], xray: true), [.search], "Search even with nothing else")
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.refs: one], xray: true), [.refs, .search])
     }
 
     /// #2109: ANSI escape sequences are stripped whole, not just the ESC byte.

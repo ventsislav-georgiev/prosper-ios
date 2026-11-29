@@ -144,7 +144,6 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(Set(f.asked), [["--xray", "api", "--prompts", "--json", "--limit", "500"], ["--xray", "api", "--refs", "--json", "--limit", "500"], ["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
                                       ["--xray", "api", "--memory", "--json"], ["--xray", "api", "--schedules", "--json"]])
         XCTAssertEqual(bare(got[.tasks]), [XrayItem(title: "Fix it", detail: "active")])
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: got), [.tasks], "failed and empty reads show no tab")
     }
 
     /// #2158: the light `--prompts` / `--refs` reads first; the corpus only when either fails.
@@ -364,32 +363,11 @@ final class XrayListsTests: XCTestCase {
         XCTAssertNil(XrayLists.openCount(nil), "not read: missing")
     }
 
-    /// #2134: Agents and Inbox always list their tabs; X-ray filters as before and never shows theirs.
+    /// #2134: every drawer lists all its tabs (see testAllTabsAlwaysListed).
     func testDrawerGroupsTabs() {
-        let one = [XrayItem(title: "a", detail: "")]
-        XCTAssertEqual(XrayGroup.agents.shown(meta: nil, lists: [:], xray: false), [.agents, .shells])
-        XCTAssertEqual(XrayGroup.inbox.shown(meta: nil, lists: [:], xray: false), [.prs, .questions, .schedules])
-        XCTAssertEqual(XrayGroup.xray.shown(meta: nil, lists: [:], xray: false), [])
-        XCTAssertEqual(XrayGroup.xray.shown(meta: nil, lists: [:], xray: true), [.search])
-        let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
-        let all = Dictionary(uniqueKeysWithValues: XrayTab.allCases.map { ($0, one) })
-        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: all, xray: true), [.tasks, .memory, .prompts, .search, .refs], "the operator's priority (#2147)")
-        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: [.memory: one, .tasks: [], .questions: one], xray: false), [.memory])
+        XCTAssertEqual(XrayGroup.agents.shown(xray: false), [.agents, .shells])
+        XCTAssertEqual(XrayGroup.inbox.shown(xray: false), [.prs, .questions, .schedules])
         XCTAssertEqual(Set(XrayGroup.agents.tabs + XrayGroup.inbox.tabs + XrayGroup.xray.tabs), Set(XrayTab.allCases), "every tab has a drawer")
-    }
-
-    func testTabsOnlyWithContentInOrder() {
-        let one = [XrayItem(title: "a", detail: "")]
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [:]), [])
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.schedules: one, .tasks: one, .memory: [], .questions: one]),
-                       [.tasks, .questions, .schedules])
-        let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
-        XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.memory: one, .schedules: one]), [.prs, .memory, .schedules])
-        XCTAssertEqual(XrayTab.shown(meta: SessionMeta(merged: 2), lists: [:]), [.prs], "merged only still shows PRs")
-        // #2082: Agents and Shells right after PRs, each only with rows.
-        XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.agents: [], .shells: []]), [.prs])
-        XCTAssertEqual(XrayTab.shown(meta: prs, lists: [.tasks: one, .shells: one, .agents: one]), [.prs, .agents, .shells, .tasks])
-        XCTAssertEqual(XrayTab.shown(meta: nil, lists: [.shells: one]), [.shells])
     }
 
     // MARK: - Agents and Shells (#2082, README `--ls-json`)
@@ -742,5 +720,51 @@ final class XrayListsTests: XCTestCase {
 
     @MainActor func testDateStaysOneLine() {
         XCTAssertLessThan(rowHeight("Created", "25 Nov 2026 at 12:28"), 35, "side by side, one line")
+    }
+
+    /// #2181: loading, unavailable and empty are three lines.
+    func testListNoteStates() {
+        for (tab, name) in [(XrayTab.tasks, "Tasks"), (.memory, "Memory"), (.prompts, "Prompts"), (.refs, "Refs"),
+                            (.questions, "Questions"), (.schedules, "Schedules")] {
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, answered: false, unavailable: false), "Loading…", name)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, answered: false, unavailable: true), name + " unavailable")
+            XCTAssertTrue(XrayDrawer.listNote(tab: tab, answered: true, unavailable: true)!.hasPrefix("No "), "a delivered list wins")
+        }
+        XCTAssertEqual(XrayDrawer.listNote(tab: .schedules, answered: false, unavailable: true), "Schedules unavailable", "no xray passes unavailable")
+        XCTAssertEqual(XrayDrawer.listNote(tab: .shells, answered: false, unavailable: true), "Running shells unavailable")
+    }
+
+    /// #2181: `failed` fires for the tab whose read exited 1 only.
+    @MainActor func testLoadReportsFailedTab() async {
+        let f = Fake()
+        f.replies["--tasks"] = (Data(#"{"task":{"title":"Fix it"}}"#.utf8), 0)
+        f.replies["--memory"] = (Data(), 1)
+        var failed: [XrayTab] = []
+        await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f, tabs: [.tasks, .memory], failed: { failed.append($0) }) { _, _ in }
+        XCTAssertEqual(failed, [.memory])
+    }
+
+    /// #2181: every tab of a group is listed, empty or not, in order.
+    func testAllTabsAlwaysListed() {
+        XCTAssertEqual(XrayGroup.xray.shown(xray: true), [.tasks, .memory, .prompts, .search, .refs])
+        XCTAssertEqual(XrayGroup.xray.shown(xray: false), [])
+        XCTAssertEqual(XrayGroup.inbox.shown(xray: false), [.prs, .questions, .schedules])
+        XCTAssertEqual(XrayGroup.agents.shown(xray: true), [.agents, .shells])
+        XCTAssertEqual(XrayDrawer.emptyText(tab: .tasks, unavailable: false), "No tasks")
+        XCTAssertEqual(XrayDrawer.emptyText(tab: .memory, unavailable: false), "No memory")
+    }
+
+    /// #2181: a pending schedule past `expires` is not open.
+    func testExpiredScheduleNotOpen() {
+        let now = XrayLists.iso.date(from: "2026-11-29T12:00:00Z")!
+        func open(_ expires: String?) -> Bool? {
+            var o: [String: Any] = ["prompt": "p", "status": "pending"]
+            o["expires"] = expires
+            return XrayLists.item(.schedules, o, now: now)?.open
+        }
+        XCTAssertEqual(open("2026-12-01T00:00:00Z"), true)
+        XCTAssertEqual(open("2026-11-01T00:00:00Z"), false)
+        XCTAssertEqual(open(nil), true)
+        XCTAssertEqual(open("garbage"), true)
     }
 }
