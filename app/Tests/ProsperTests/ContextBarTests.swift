@@ -188,6 +188,31 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(s.barQuestions(polled: 4), 7)
     }
 
+    func testDecodeListSchedules() throws {
+        let rows = try ProsperTransport.decodeList(Data(#"[{"name":"a","schedules":2},{"name":"b"},{"name":"c","schedules":-1},{"name":"d","schedules":"3"},{"name":"e","schedules":1.5},{"name":"g","schedules":0}]"#.utf8))
+        XCTAssertEqual(rows.map(\.schedules), [2, nil, nil, nil, nil, 0])
+    }
+
+    func testBarSchedulesPrecedence() {
+        var s = DchSession(name: "a")
+        XCTAssertEqual(s.barSchedules(polled: 4), 4, "unknown: the poll")
+        s.schedules = 0
+        XCTAssertEqual(s.barSchedules(polled: 4), 0, "0 is known")
+        s.schedules = 7
+        XCTAssertEqual(s.barSchedules(polled: 4), 7)
+    }
+
+    func testInboxTabs() {
+        var s = DchSession(name: "a")
+        XCTAssertEqual(TerminalScreen.inboxTabs(for: s), [.questions, .schedules])
+        s.questions = 0
+        XCTAssertEqual(TerminalScreen.inboxTabs(for: s), [.schedules])
+        s.schedules = 0; s.questions = nil
+        XCTAssertEqual(TerminalScreen.inboxTabs(for: s), [.questions])
+        s.questions = 1
+        XCTAssertEqual(TerminalScreen.inboxTabs(for: s), [])
+    }
+
     /// The bar draws the list's current row, found by name; a row the list lost keeps the one opened.
     func testLiveRowUpdatesTheCounts() {
         let opened = DchSession(name: "a")

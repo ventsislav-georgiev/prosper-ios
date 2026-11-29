@@ -195,6 +195,8 @@ enum SessionRowAction: Hashable {
 extension DchSession {
     /// #2137: the bar's open questions: the list row's count when the Mac sent one, else the polled inbox's.
     func barQuestions(polled: Int?) -> Int? { questions ?? polled }
+    /// #2157: likewise the bar's pending schedules.
+    func barSchedules(polled: Int?) -> Int? { schedules ?? polled }
 
     /// What VoiceOver reads for the row: the title, then only the details shown, in the
     /// order of the Row details toggles. #1532: the model, "high effort", "active 5 minutes ago".

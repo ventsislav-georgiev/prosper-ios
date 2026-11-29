@@ -119,6 +119,7 @@ final class ProsperTransport: SessionTransport {
             r.agent = (o["agent"] as? String).flatMap { $0 == "claude" || $0 == "codex" ? $0 : nil }   // #2155
             r.shells = SessionMeta.count(o["shells"])   // #2081: a whole count >= 0, else nil
             r.questions = SessionMeta.count(o["questions"])   // #2137: same
+            r.schedules = SessionMeta.count(o["schedules"])   // #2157: same
             return r
         }
     }

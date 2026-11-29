@@ -20,6 +20,8 @@ struct DchSession: Identifiable, Hashable {
     var shells: Int? = nil
     /// #2137: open questions, once the Mac's list sends a `questions` count (0 included); nil = unknown, never 0.
     var questions: Int? = nil
+    /// #2157: pending schedules, once the Mac's list sends a `schedules` count (0 included); nil = unknown, never 0.
+    var schedules: Int? = nil
     /// #1502: the session's own title, sent only when it differs from the alias; nil from an older Mac. Searched by the Sidekicks split, never shown.
     var harness: String? = nil
     /// The Mac's cap on it, in UTF-8 bytes (DchListRow.maxHarnessBytes); a longer one is outside data and dropped.

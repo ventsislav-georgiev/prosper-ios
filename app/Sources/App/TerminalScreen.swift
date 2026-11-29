@@ -45,7 +45,7 @@ struct TerminalScreen: View {
         // #2081: the context bar is header, so the terminal starts under it.
         .safeAreaInset(edge: .top, spacing: 0) {
             ContextBar(session: live, questions: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])),
-                       schedules: XrayLists.openCount(inbox[.schedules])) { handle.openDrawer($0, tab: $1) }
+                       schedules: live.barSchedules(polled: XrayLists.openCount(inbox[.schedules]))) { handle.openDrawer($0, tab: $1) }
         }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -101,7 +101,11 @@ struct TerminalScreen: View {
         .task {
             guard ops.contains(.ctl), ops.contains(.xray) else { return }
             while !Task.isCancelled {
-                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions, .schedules]) { inbox[$0] = $1 }
+                // #2157: only the counts the list row doesn't carry; keep looping, a later row can drop a key.
+                let tabs = Self.inboxTabs(for: live)
+                if !tabs.isEmpty {
+                    await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: tabs) { inbox[$0] = $1 }
+                }
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
             }
         }
@@ -117,6 +121,14 @@ struct TerminalScreen: View {
     /// #2086: keeps the row live until cancelled: each list the watch stream pushes while
     /// `watch`; else, or once the Mac refuses or closes the stream (for the rest of the screen),
     /// a list at once, then one per the poll's slowest wait (#2081). A failed list waits a turn.
+    /// #2157: the inbox tabs still worth polling: those whose count the list row doesn't carry.
+    static func inboxTabs(for s: DchSession) -> Set<XrayTab> {
+        var t = Set<XrayTab>()
+        if s.questions == nil { t.insert(.questions) }
+        if s.schedules == nil { t.insert(.schedules) }
+        return t
+    }
+
     @MainActor static func keepLive(_ session: DchSession, over t: SessionTransport, watch: Bool, device: String?,
                          sleep: () async -> Void = {
                              try? await Task.sleep(nanoseconds: UInt64(SessionPoll.slowest(UpdateMode.effective) * 1_000_000_000))
