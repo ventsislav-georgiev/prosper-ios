@@ -126,6 +126,11 @@ enum XrayLists {
         await withTaskGroup(of: [(XrayTab, [XrayItem])].self) { g in
             if tabs.contains(.prompts) {
                 g.addTask {   // #2096: the corpus object feeds Prompts and Refs
+                    // #2158: dch 1.223.0's light reads first (the corpus runs to MBs); an older dch exits 2
+                    let limit = ["--json", "--limit", String(maxRows <= 1000 ? maxRows : 50)]
+                    async let p = XrayCorpus.read(t, ["--xray", name, "--prompts"] + limit).flatMap(XrayCorpus.lightPrompts)
+                    async let r = XrayCorpus.read(t, ["--xray", name, "--refs"] + limit).flatMap(XrayCorpus.lightRefs)
+                    if let p = await p, let r = await r { return [(.prompts, p), (.refs, r)] }
                     // #2118: a failed read delivers nothing, so the cached lists stay
                     guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else { return [] }
                     return [(.prompts, c.chapters), (.refs, c.refs)]

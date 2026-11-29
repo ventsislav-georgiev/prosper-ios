@@ -49,16 +49,43 @@ enum XrayCorpus {
             return XrayItem(title: title, detail: [time(c), str(c, "tools") ?? str(c, "kind")].compactMap { $0 }.joined(separator: " · "),
                             key: anchor)
         }
-        let refs = ((o["refs"] as? [Any]) ?? []).compactMap { r -> XrayItem? in
-            guard let r = r as? [String: Any], let shape = r["shape"] as? String, let text = r["text"] as? String,
-                  let arg = shape == "term" ? r["key"] as? String : text, (1...256).contains(arg.utf8.count),
-                  SessionMeta.plain(arg) == arg, let title = str(r, "text") else { return nil }
-            let n = (r["count"] as? Int).map { SessionMeta.words($0, "mention") }
-            let url = shape == "url" && text.hasPrefix("https://") ? URL(string: text) : nil
-            return XrayItem(title: title, detail: [shape, str(r, "title"), n].compactMap { $0 }.joined(separator: " · "),
-                            key: arg, url: url)
-        }
+        let refs = ((o["refs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(refItem) }
         return (Array(chapters.prefix(XrayLists.maxRows)), Array(refs.prefix(XrayLists.maxRows)))
+    }
+
+    /// One ref of the corpus or of a `--refs` read, keyed by its `--ref` argument: a term by its
+    /// key, any other shape by its text. Only an https url opens. (The light rows have no title.)
+    private static func refItem(_ r: [String: Any]) -> XrayItem? {
+        guard let shape = r["shape"] as? String, let text = r["text"] as? String,
+              let arg = shape == "term" ? r["key"] as? String : text, (1...256).contains(arg.utf8.count),
+              SessionMeta.plain(arg) == arg, let title = str(r, "text") else { return nil }
+        let n = (r["count"] as? Int).map { SessionMeta.words($0, "mention") }
+        let url = shape == "url" && text.hasPrefix("https://") ? URL(string: text) : nil
+        return XrayItem(title: title, detail: [shape, str(r, "title"), n].compactMap { $0 }.joined(separator: " · "),
+                        key: arg, url: url)
+    }
+
+    /// #2158: dch 1.223.0's light reads, `--prompts` / `--refs --json --limit N` JSON lines, newest
+    /// first: a header, one `{"prompt":{…}}` or `{"ref":{…}}` per line, a `{"done":true}` footer.
+    /// nil without the header or the footer (a cut-off read); a line of any other shape is skipped.
+    static func lightPrompts(_ d: Data) -> [XrayItem]? {
+        light(d, block: "prompts", row: "prompt") { p in
+            guard let anchor = p["anchor"] as? String, let text = str(p, "text") else { return nil }
+            let title = SessionMeta.isTrue(p["cut"]) && !text.hasSuffix("…") ? text + "…" : text
+            return XrayItem(title: title, detail: [time(p), str(p, "kind")].compactMap { $0 }.joined(separator: " · "), key: anchor)
+        }
+    }
+    static func lightRefs(_ d: Data) -> [XrayItem]? { light(d, block: "refs", row: "ref", refItem) }
+
+    private static func light(_ d: Data, block: String, row: String, _ item: ([String: Any]) -> XrayItem?) -> [XrayItem]? {
+        var header = false, footer = false, out: [XrayItem] = []
+        for line in d.split(separator: UInt8(ascii: "\n")) {
+            guard let o = object(Data(line)) else { continue }
+            if o["block"] as? String == block { header = true }
+            else if o["done"] as? Bool == true { footer = true }
+            else if out.count < XrayLists.maxRows, let r = o[row] as? [String: Any], let i = item(r) { out.append(i) }
+        }
+        return header && footer ? out : nil
     }
 
     /// One entry of a chapter: who said it, its text (multi-line, capped) and whether it is code.

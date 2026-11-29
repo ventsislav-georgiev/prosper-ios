@@ -136,10 +136,44 @@ final class XrayListsTests: XCTestCase {
         f.replies["--tasks"] = (Data(#"{"task":{"title":"Fix it","status":"active"}}"#.utf8), 0)
         f.replies["--memory"] = (Data(#"{"memory":{"title":"Notes"}}"#.utf8), 1)   // a non-zero exit: no rows
         await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
-        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
+        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--prompts", "--json", "--limit", "500"], ["--xray", "api", "--refs", "--json", "--limit", "500"], ["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
                                       ["--xray", "api", "--memory", "--json"], ["--xray", "api", "--schedules", "--json"]])
         XCTAssertEqual(bare(got[.tasks]), [XrayItem(title: "Fix it", detail: "active")])
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: got), [.tasks], "failed and empty reads show no tab")
+    }
+
+    /// #2158: the light `--prompts` / `--refs` reads first; the corpus only when either fails.
+    @MainActor
+    func testLightReadsThenTheCorpus() async {
+        let prompts = lines([#"{"schema":1,"block":"prompts","session":"api"}"#,
+                             #"{"prompt":{"anchor":"f1:0","i":1,"offset":0,"at":null,"kind":"prompt","text":"Light"}}"#,
+                             #"{"done":true,"count":1,"dropped":0}"#])
+        let refs = lines([#"{"schema":1,"block":"refs","session":"api"}"#,
+                          #"{"ref":{"key":"pull:o/r#1","shape":"pull","text":"o/r#1","count":1}}"#, #"{"done":true,"count":1}"#])
+        let corpus = (Data(#"{"chapters":[{"anchor":"c:0","title":"Corpus"}],"refs":[]}"#.utf8), 0)
+        let f = Fake()
+        f.replies = ["--prompts": (prompts, 0), "--refs": (refs, 0), "--json": corpus]
+        var got: [XrayTab: [XrayItem]] = [:]
+        await XrayLists.load(name: "light", ops: [.ctl, .xray], over: f, tabs: [.prompts]) { got[$0] = $1 }
+        XCTAssertEqual(Set(f.asked), [["--xray", "light", "--prompts", "--json", "--limit", "500"],
+                                      ["--xray", "light", "--refs", "--json", "--limit", "500"]], "no corpus read without a block flag")
+        XCTAssertEqual(got[.prompts]?.map(\.title), ["Light"])
+        XCTAssertEqual(got[.refs]?.map(\.key), ["o/r#1"])
+
+        let g = Fake()
+        g.replies = ["--prompts": (Data("usage".utf8), 2), "--refs": (refs, 0), "--json": corpus]
+        got = [:]
+        await XrayLists.load(name: "old", ops: [.ctl, .xray], over: g, tabs: [.prompts]) { got[$0] = $1 }
+        XCTAssertTrue(g.asked.contains(["--xray", "old", "--json"]), "an older dch's exit 2: the corpus read")
+        XCTAssertEqual(got[.prompts]?.map(\.title), ["Corpus"])
+        XCTAssertEqual(got[.refs], [])
+
+        let h = Fake()
+        h.replies = ["--prompts": (prompts, 0), "--refs": (Data(refs.dropLast(16)), 0)]   // no footer; the corpus fails too
+        got = [:]
+        await XrayLists.load(name: "cut", ops: [.ctl, .xray], over: h, tabs: [.prompts]) { got[$0] = $1 }
+        XCTAssertTrue(h.asked.contains(["--xray", "cut", "--json"]))
+        XCTAssertNil(got[.prompts], "#2118: a failed fallback delivers nothing")
     }
 
     // MARK: - Decoding (shapes from dch's README, "X-ray queries")
@@ -505,7 +539,7 @@ final class XrayListsTests: XCTestCase {
         var got: [XrayTab: [XrayItem]] = [:]
         await XrayLists.live(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
         XCTAssertEqual(f.follows, [["--xray", "api", "--json", "--follow", "--tasks", "--memory", "--schedules"]])
-        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--json"], ["--xray", "api", "--questions", "--json"],
+        XCTAssertEqual(Set(f.asked), [["--xray", "api", "--prompts", "--json", "--limit", "500"], ["--xray", "api", "--refs", "--json", "--limit", "500"], ["--xray", "api", "--json"], ["--xray", "api", "--questions", "--json"],
                                       ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--memory", "--json"],
                                       ["--xray", "api", "--schedules", "--json"]], "refused: the one-shot reads")
         XCTAssertEqual(got[.tasks]?.map(\.title), ["Polled"])
@@ -545,7 +579,7 @@ final class XrayListsTests: XCTestCase {
         try await until { got[.memory] != nil }
         XCTAssertEqual(tasks, [["Polled"], ["Live"]], "the follow's block replaces it")
         f.held = []
-        try await until { f.asked.count == 5 }
+        try await until { f.asked.count == 7 }   // #2158: the two light reads, then the corpus
         try await Task.sleep(nanoseconds: 100_000_000)
         f.stream?.finish()
         await live.value

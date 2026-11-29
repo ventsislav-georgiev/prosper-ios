@@ -40,6 +40,52 @@ final class XrayCorpusTests: XCTestCase {
         XCTAssertNil(XrayCorpus.decode(Data("not json".utf8)))
     }
 
+    /// #2158: dch 1.223.0's `--prompts` / `--refs --json --limit N` light reads.
+    func testDecodeLightPrompts() throws {
+        let at = Date(timeIntervalSince1970: 1_764_000_000).formatted(date: .abbreviated, time: .shortened)
+        let d = lines([
+            #"{"schema":1,"block":"prompts","session":"api","session_id":"0b1f","source":"claude","live":true,"partial":false}"#,
+            #"{"prompt":{"anchor":"f3:400","i":3,"offset":400,"at":1764000000,"kind":"prompt","text":"Newest one\u0007 here","cut":true}}"#,
+            "not json",
+            #"{"prompt":{"anchor":"f3:90","i":2,"offset":90,"at":null,"kind":"prompt","text":"Already cut…","cut":true}}"#,
+            #"{"task":{"title":"unknown shape"}}"#,
+            #"{"prompt":{"i":9,"text":"no anchor"}}"#,
+            #"{"prompt":{"anchor":"f3:0","i":1,"offset":0,"at":null,"kind":"prompt","text":"Oldest"}}"#,
+            #"{"done":true,"count":3,"dropped":0}"#,
+        ])
+        XCTAssertEqual(try XCTUnwrap(XrayCorpus.lightPrompts(d)), [
+            XrayItem(title: "Newest one here…", detail: "\(at) · prompt", key: "f3:400"),
+            XrayItem(title: "Already cut…", detail: "prompt", key: "f3:90"),
+            XrayItem(title: "Oldest", detail: "prompt", key: "f3:0"),
+        ], "newest first as sent; a cut text gets one mark; garbage and bad rows skipped")
+        XCTAssertNil(XrayCorpus.lightPrompts(Data(d.dropLast(37))), "no footer: a cut-off read")
+        XCTAssertNil(XrayCorpus.lightPrompts(lines([#"{"done":true,"count":0}"#])), "no header")
+        XCTAssertNil(XrayCorpus.lightRefs(d), "a prompts header isn't a refs read")
+        XCTAssertEqual(XrayCorpus.lightPrompts(lines([#"{"schema":1,"block":"prompts"}"#, #"{"done":true,"count":0}"#])), [])
+    }
+
+    func testDecodeLightRefs() throws {
+        let d = lines([
+            #"{"schema":1,"block":"refs","session":"api","session_id":"0b1f","source":"claude","live":false,"partial":false}"#,
+            #"{"ref":{"key":"term:shadow mode","shape":"term","text":"shadow mode","count":3,"last_offset":900,"last_at":null}}"#,
+            #"{"ref":{"key":"path:/src/a.swift","shape":"path","text":"/src/a.swift","count":1,"last_offset":500,"last_at":null}}"#,
+            #"{"ref":{"key":"url:https://example.com/x","shape":"url","text":"https://example.com/x","count":2,"last_offset":100,"last_at":null}}"#,
+            #"{"ref":{"key":"url:http://plain.test/","shape":"url","text":"http://plain.test/","count":1}}"#,
+            ##"{"ref":{"key":"issue:#41","shape":"issue","text":"#4\u00071","count":1}}"##,
+            ##"{"ref":{"key":"term:long","shape":"term","text":"long"}}"##.replacingOccurrences(of: "term:long", with: "term:" + String(repeating: "x", count: 300)),
+            "{broken",
+            #"{"done":true,"count":6,"dropped":0}"#,
+        ])
+        XCTAssertEqual(try XCTUnwrap(XrayCorpus.lightRefs(d)), [
+            XrayItem(title: "shadow mode", detail: "term · 3 mentions", key: "term:shadow mode"),
+            XrayItem(title: "/src/a.swift", detail: "path · 1 mention", key: "/src/a.swift"),
+            XrayItem(title: "https://example.com/x", detail: "url · 2 mentions", key: "https://example.com/x",
+                     url: URL(string: "https://example.com/x")),
+            XrayItem(title: "http://plain.test/", detail: "url · 1 mention", key: "http://plain.test/"),
+        ], "a term by its key, the rest by text; only https opens; a control character or a key past 256 bytes skipped")
+        XCTAssertNil(XrayCorpus.lightRefs(Data(d.dropLast(10))), "no footer")
+    }
+
     func testDecodeChapter() throws {
         let long = String(repeating: "y", count: 5000)
         let d = Data(#"""
