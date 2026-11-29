@@ -264,6 +264,12 @@ struct XrayDrawer: View {
                         row(pr)
                     }
                 }
+                // #2160: open_total past the listed PRs (or with none listed): say how many more there are.
+                if meta.openCount > meta.open.count {
+                    let more = meta.openCount - meta.open.count
+                    Text(verbatim: "+\(SessionMeta.count(more)) more open").foregroundStyle(.secondary)
+                        .accessibilityLabel(SessionMeta.words(more, "more open pull request"))
+                }
                 if let m = meta.merged, m > 0 {
                     Text(verbatim: "+\(SessionMeta.count(m)) merged").foregroundStyle(.secondary)
                         .accessibilityLabel(SessionMeta.words(m, "merged pull request"))
