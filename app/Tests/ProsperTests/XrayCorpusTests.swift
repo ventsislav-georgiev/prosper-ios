@@ -40,6 +40,17 @@ final class XrayCorpusTests: XCTestCase {
         XCTAssertNil(XrayCorpus.decode(Data("not json".utf8)))
     }
 
+    /// #2187: a list header's `partial` and the corpus object's `complete`.
+    func testPartialAndComplete() throws {
+        XCTAssertTrue(XrayCorpus.partial(lines([#"{"schema":1,"block":"prompts","partial":true}"#, #"{"done":true}"#])))
+        XCTAssertFalse(XrayCorpus.partial(lines([#"{"schema":1,"block":"prompts","partial":false}"#, #"{"done":true}"#])))
+        XCTAssertFalse(XrayCorpus.partial(lines([#"{"schema":1,"block":"prompts"}"#, #"{"done":true}"#])), "older dch: whole")
+        XCTAssertFalse(XrayCorpus.partial(Data()))
+        XCTAssertFalse(try XCTUnwrap(XrayCorpus.decode(Data(#"{"complete":false,"why":"cap"}"#.utf8))).complete)
+        XCTAssertTrue(try XCTUnwrap(XrayCorpus.decode(Data(#"{"complete":true}"#.utf8))).complete)
+        XCTAssertTrue(try XCTUnwrap(XrayCorpus.decode(Data("{}".utf8))).complete, "no key: whole")
+    }
+
     /// #2158: dch 1.223.0's `--prompts` / `--refs --json --limit N` light reads.
     func testDecodeLightPrompts() throws {
         let at = Date(timeIntervalSince1970: 1_764_000_000).formatted(date: .abbreviated, time: .shortened)

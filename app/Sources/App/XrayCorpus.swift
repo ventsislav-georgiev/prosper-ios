@@ -41,7 +41,7 @@ enum XrayCorpus {
 
     /// `--xray <n> --json`: the chapters newest first (keyed by anchor) and the refs (keyed by
     /// their `--ref` argument: a term by its key, any other shape by its text, README "Refs").
-    static func decode(_ d: Data) -> (chapters: [XrayItem], refs: [XrayItem])? {
+    static func decode(_ d: Data) -> (chapters: [XrayItem], refs: [XrayItem], complete: Bool)? {
         guard let o = object(d) else { return nil }
         let chapters = ((o["chapters"] as? [Any]) ?? []).reversed().compactMap { c -> XrayItem? in
             guard let c = c as? [String: Any], let anchor = c["anchor"] as? String,
@@ -50,7 +50,7 @@ enum XrayCorpus {
                             key: anchor)
         }
         let refs = ((o["refs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(refItem) }
-        return (Array(chapters.prefix(XrayLists.maxRows)), Array(refs.prefix(XrayLists.maxRows)))
+        return (Array(chapters.prefix(XrayLists.maxRows)), Array(refs.prefix(XrayLists.maxRows)), o["complete"] as? Bool != false)   // #2187: no key: whole
     }
 
     /// One ref of the corpus or of a `--refs` read, keyed by its `--ref` argument: a term by its
@@ -76,6 +76,15 @@ enum XrayCorpus {
         }
     }
     static func lightRefs(_ d: Data) -> [XrayItem]? { light(d, block: "refs", row: "ref", refItem) }
+
+    /// #2187: a one-shot list read's header says `partial: true` (dch #783: capped, rows may be missing).
+    /// No header or no key (an older dch): whole.
+    static func partial(_ d: Data) -> Bool {
+        for line in d.split(separator: UInt8(ascii: "\n")) {
+            if let o = object(Data(line)), o["block"] != nil { return o["partial"] as? Bool == true }
+        }
+        return false
+    }
 
     private static func light(_ d: Data, block: String, row: String, _ item: ([String: Any]) -> XrayItem?) -> [XrayItem]? {
         var header = false, footer = false, out: [XrayItem] = []

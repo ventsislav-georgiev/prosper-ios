@@ -743,6 +743,83 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(XrayDrawer.listNote(tab: .prs, rows: true, final: true, unavailable: false), XrayDrawer.ListNote.none)
     }
 
+    /// #2187: the matrix: partial never reads "No …"; not final is a spinner, final-partial is cut.
+    func testListNotePartialMatrix() {
+        for tab in [XrayTab.tasks, .memory, .prompts, .refs, .questions, .schedules] {
+            let n = tab.title
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: false, unavailable: false, partial: true), .loading, n)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: true, final: false, unavailable: false, partial: true), .updating, n)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: true, final: true, unavailable: false, partial: true), .cut, n)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: true, final: true, unavailable: false, partial: false), XrayDrawer.ListNote.none, n)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: false, partial: true), .text(n + " incomplete"), n)
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: true, partial: true), .text(n + " unavailable"), n)
+        }
+        XCTAssertEqual(XrayDrawer.listNote(tab: .tasks, rows: false, final: true, unavailable: false, partial: false), .text("No tasks"))
+    }
+
+    /// #2187: partial:true block delivers rows, doesn't settle; reset + partial:false settles; partial again un-settles;
+    /// no key (old dch) settles; once the follow is over a partial tab is final but cut.
+    @MainActor
+    func testPartialBlocksSettleOnlyWhenWhole() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        var got: [XrayTab: [XrayItem]] = [:]
+        var settled = Set<XrayTab>(), cut = Set<XrayTab>()
+        let live = Task { await XrayLists.live(name: "part", ops: [.ctl, .xray], over: f, settled: { t, fin, p in
+            if fin { settled.insert(t) } else { settled.remove(t) }
+            if p { cut.insert(t) } else { cut.remove(t) }
+        }) { got[$0] = $1 } }
+        try await until { f.stream != nil }
+        f.stream?.yield(chunk([#"{"schema":1,"block":"tasks","source":"claude","partial":true}"#, #"{"task":{"id":"1","title":"Early"}}"#, #"{"done":true}"#]))
+        try await until { got[.tasks]?.map(\.title) == ["Early"] }
+        XCTAssertFalse(settled.contains(.tasks), "partial:true: rows shown, not final")
+        XCTAssertTrue(cut.contains(.tasks))
+        f.stream?.yield(chunk([#"{"schema":1,"reset":{"why":"full"}}"#, #"{"schema":1,"block":"tasks","source":"claude","partial":false}"#,
+                               #"{"task":{"id":"1","title":"Early"}}"#, #"{"task":{"id":"2","title":"Late"}}"#, #"{"done":true}"#]))
+        try await until { settled.contains(.tasks) }
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Early", "Late"])
+        XCTAssertFalse(cut.contains(.tasks))
+        f.stream?.yield(chunk([#"{"schema":1,"block":"tasks","source":"claude","partial":true}"#, #"{"task":{"id":"1","title":"Early"}}"#, #"{"done":true}"#]))
+        try await until { !settled.contains(.tasks) }
+        XCTAssertTrue(cut.contains(.tasks), "a partial block after a whole one un-settles")
+        f.stream?.yield(chunk([#"{"schema":1,"block":"memory","source":"claude"}"#, #"{"memory":{"id":"m","title":"Mem"}}"#, #"{"done":true}"#]))
+        try await until { settled.contains(.memory) }
+        XCTAssertFalse(cut.contains(.memory), "no partial key (older dch): whole")
+        f.stream?.finish()
+        await live.value
+        XCTAssertTrue(settled.contains(.tasks) && cut.contains(.tasks), "follow over: final but cut")
+    }
+
+    /// #2187: a partial one-shot Questions answer is final (nothing more comes), cut; a partial followed tab waits for the follow.
+    @MainActor
+    func testPartialOneShotIsFinalButCut() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        f.replies["--questions"] = (Data("{\"schema\":1,\"block\":\"questions\",\"partial\":true}\n{\"question\":{\"id\":\"OQ-1\",\"title\":\"Ship?\"}}\n".utf8), 0)
+        f.replies["--tasks"] = (Data("{\"schema\":1,\"block\":\"tasks\",\"partial\":true}\n{\"task\":{\"title\":\"Polled\"}}\n".utf8), 0)
+        var settled = Set<XrayTab>(), cut = Set<XrayTab>()
+        let live = Task { await XrayLists.live(name: "once", ops: [.ctl, .xray], over: f, settled: { t, fin, p in
+            if fin { settled.insert(t) }
+            if p { cut.insert(t) }
+        }) { _, _ in } }
+        try await until { settled.contains(.questions) && f.stream != nil }
+        XCTAssertTrue(cut.contains(.questions))
+        XCTAssertFalse(settled.contains(.tasks), "a partial one-shot never settles a followed tab")
+        f.stream?.finish()
+        await live.value
+        XCTAssertTrue(settled.contains(.tasks) && cut.contains(.tasks), "follow ended: final but cut")
+    }
+
+    /// #2187: a followed tab whose block header `partial` is read.
+    func testFollowTracksPartialPerTab() {
+        var f = XrayFollow()
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks","partial":true}"#, #"{"done":true}"#, #"{"schema":1,"block":"memory","partial":false}"#, #"{"done":true}"#]))
+        XCTAssertTrue(f.isPartial(.tasks))
+        XCTAssertFalse(f.isPartial(.memory))
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks"}"#, #"{"done":true}"#]))
+        XCTAssertFalse(f.isPartial(.tasks), "a header without the key is whole")
+    }
+
     /// #2184: a followed tab isn't final at its one-shot answer while the follow runs; its block settles it.
     @MainActor
     func testFollowedTabSettlesAtItsBlock() async throws {
@@ -752,7 +829,7 @@ final class XrayListsTests: XCTestCase {
         f.replies["--questions"] = (Data(#"{"question":{"id":"OQ-1","title":"Ship?"}}"#.utf8), 0)
         var got: [XrayTab: [XrayItem]] = [:]
         var settled = Set<XrayTab>()
-        let live = Task { await XrayLists.live(name: "settle", ops: [.ctl, .xray], over: f, settled: { settled.insert($0) }) { got[$0] = $1 } }
+        let live = Task { await XrayLists.live(name: "settle", ops: [.ctl, .xray], over: f, settled: { t, f, _ in if f { settled.insert(t) } else { settled.remove(t) } }) { got[$0] = $1 } }
         try await until { got[.tasks] != nil && settled.contains(.questions) && f.stream != nil }
         XCTAssertEqual(got[.tasks]?.map(\.title), ["Polled"])
         XCTAssertFalse(settled.contains(.tasks), "the one-shot answered; the follow's block is still to come")
@@ -776,7 +853,7 @@ final class XrayListsTests: XCTestCase {
         f.replies["--memory"] = (Data(), 1)
         var settled = Set<XrayTab>()
         var failed = Set<XrayTab>()
-        await XrayLists.live(name: "refused", ops: [.ctl, .xray], over: f, failed: { failed.insert($0) }, settled: { settled.insert($0) }) { _, _ in }
+        await XrayLists.live(name: "refused", ops: [.ctl, .xray], over: f, failed: { failed.insert($0) }, settled: { t, f, _ in if f { settled.insert(t) } else { settled.remove(t) } }) { _, _ in }
         XCTAssertEqual(settled, [.tasks, .memory, .schedules, .prompts, .refs, .questions], "every tab answered: all final")
         XCTAssertTrue(failed.contains(.memory))
     }

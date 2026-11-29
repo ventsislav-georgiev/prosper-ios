@@ -123,31 +123,34 @@ enum XrayLists {
     /// (Prompts reads the corpus, which feeds Refs too).
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
-                     settled: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
-        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0) }, each: { shown($0, $1); settled($0) })
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, each: { shown($0, $1); settled($0, true, $2) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
                              failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
-                             each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
-        await withTaskGroup(of: [(XrayTab, [XrayItem])].self) { g in
+                             each: @escaping @MainActor (XrayTab, [XrayItem], _ partial: Bool) -> Void) async {
+        await withTaskGroup(of: [(XrayTab, [XrayItem], Bool)].self) { g in
             if tabs.contains(.prompts) {
                 g.addTask {   // #2096: the corpus object feeds Prompts and Refs
                     // #2158: dch 1.223.0's light reads first (the corpus runs to MBs); an older dch exits 2
                     let limit = ["--json", "--limit", String(maxRows <= 1000 ? maxRows : 50)]
-                    async let p = XrayCorpus.read(t, ["--xray", name, "--prompts"] + limit).flatMap(XrayCorpus.lightPrompts)
-                    async let r = XrayCorpus.read(t, ["--xray", name, "--refs"] + limit).flatMap(XrayCorpus.lightRefs)
-                    if let p = await p, let r = await r { return [(.prompts, p), (.refs, r)] }
+                    async let p = XrayCorpus.read(t, ["--xray", name, "--prompts"] + limit)
+                    async let r = XrayCorpus.read(t, ["--xray", name, "--refs"] + limit)
+                    // #2187: each header's `partial` (a capped read) goes out with its list
+                    if let pd = await p, let rd = await r, let p = XrayCorpus.lightPrompts(pd), let r = XrayCorpus.lightRefs(rd) {
+                        return [(.prompts, p, XrayCorpus.partial(pd)), (.refs, r, XrayCorpus.partial(rd))]
+                    }
                     // #2118: a failed read delivers nothing, so the cached lists stay
                     guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else {
                         await failed(.prompts); await failed(.refs)   // #2181
                         return []
                     }
-                    return [(.prompts, c.chapters), (.refs, c.refs)]
+                    return [(.prompts, c.chapters, !c.complete), (.refs, c.refs, !c.complete)]   // #2187: `complete` false: cut
                 }
             }
             for tab in XrayTab.allCases where tabs.contains(tab) {
@@ -156,7 +159,7 @@ enum XrayLists {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
                         guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
-                        return [(tab, decode(tab, r.stdout))]
+                        return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout))]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
                         await failed(tab)
@@ -164,7 +167,7 @@ enum XrayLists {
                     }
                 }
             }
-            for await got in g { for (tab, items) in got { await each(tab, items) } }
+            for await got in g { for (tab, items, partial) in got { await each(tab, items, partial) } }
         }
     }
 
@@ -275,10 +278,14 @@ enum XrayLists {
     /// at their read's answer (list or failure); Tasks, Memory and Schedules at the follow's block (README:
     /// every requested block comes whole, header to `done`, after every snapshot, `source: "none"` when
     /// the session has no corpus), or at their one-shot answer once the follow ended, failed or was
-    /// refused (a dch before the stream exits 2). A later dch completeness marker settles here too.
+    /// refused (a dch before the stream exits 2).
+    /// #2187: dch's `partial` (#783): a block or read whose header says `partial: true` delivers its rows
+    /// but doesn't settle (`settled(tab, false, true)`); a later whole block does, and a partial block
+    /// after a settled one un-settles. Once the follow is over a still-partial tab is final but cut
+    /// (`settled(tab, true, true)`). No `partial` key (an older dch): whole.
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
-                     settled: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let each = await cached(name, t, Set(XrayTab.allCases), each)
@@ -287,27 +294,32 @@ enum XrayLists {
                                     failed: { tab in
             guard !s.tabs.contains(tab) else { return }
             failed(tab)
-            if s.answered(tab) { settled(tab) }
-        }) { tab, items in
+            if s.answered(tab, partial: false) { settled(tab, true, false) }
+        }) { tab, items, partial in
             guard !s.tabs.contains(tab) else { return }
             each(tab, items)
-            if s.answered(tab) { settled(tab) }
+            if s.answered(tab, partial: partial) { settled(tab, true, partial) }
         }
         var f = XrayFollow()
         do {
             for try await chunk in t.ctlStream(argv: ["--xray", name, "--json", "--follow", "--tasks", "--memory", "--schedules"]) {
                 for tab in f.feed(chunk) {
                     let items = f.items(tab)
-                    await MainActor.run { s.tabs.insert(tab); each(tab, items); settled(tab) }
+                    let partial = f.isPartial(tab)
+                    await MainActor.run { s.tabs.insert(tab); each(tab, items); settled(tab, !partial, partial) }
                 }
             }
         } catch {
             log.error("xray follow failed: \(error, privacy: .public)")
         }
         // #2184: the follow is over: a followed tab it never delivered rests on its one-shot answer.
+        let done = f
         await MainActor.run {
             s.ended = true
-            for tab in followed where s.once.contains(tab) && !s.tabs.contains(tab) { settled(tab) }
+            for tab in followed {
+                if s.tabs.contains(tab) { if done.isPartial(tab) { settled(tab, true, true) } }   // #2187: final but cut
+                else if let p = s.once[tab] { settled(tab, true, p) }
+            }
         }
         await once
     }
@@ -316,13 +328,13 @@ enum XrayLists {
     /// one-shot read answered, and whether the follow is over.
     @MainActor private final class Followed {
         var tabs = Set<XrayTab>()
-        var once = Set<XrayTab>()
+        var once: [XrayTab: Bool] = [:]   // #2187: and whether that answer was partial
         var ended = false
         nonisolated init() {}
 
         /// #2184: notes a one-shot answer; true when it settles the tab (the follow doesn't carry it or is over).
-        func answered(_ tab: XrayTab) -> Bool {
-            once.insert(tab)
+        func answered(_ tab: XrayTab, partial: Bool) -> Bool {
+            once[tab] = partial
             return !XrayLists.followed.contains(tab) || ended
         }
     }
@@ -485,6 +497,7 @@ struct XrayAnswer: Equatable {
 struct XrayFollow {
     private var rows: [XrayTab: [[String: Any]]] = [:]
     private var open: XrayTab?
+    private var partial = Set<XrayTab>()   // #2187: the tabs whose last block header said `partial: true`
     private var line = Data()
     private var skipping = false
     /// A first block arrived: the stream carries the lists.
@@ -508,6 +521,9 @@ struct XrayFollow {
         return changed.filter { $0 != open }
     }
 
+    /// #2187: the tab's last block was `partial: true`: rows may be missing.
+    func isPartial(_ tab: XrayTab) -> Bool { partial.contains(tab) }
+
     func items(_ tab: XrayTab) -> [XrayItem] {
         Array((rows[tab] ?? []).lazy.compactMap { XrayLists.item(tab, $0) }.prefix(XrayLists.maxRows))
     }
@@ -516,7 +532,10 @@ struct XrayFollow {
         guard let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
         if let block = o["block"] as? String {
             open = XrayLists.followed.first { $0.kind?.key == Self.key(block) }
-            if let open { rows[open] = []; started = true }
+            if let open {
+                rows[open] = []; started = true
+                if o["partial"] as? Bool == true { partial.insert(open) } else { partial.remove(open) }   // #2187
+            }
             return open
         }
         if o["done"] != nil {
