@@ -1,22 +1,26 @@
 import SwiftUI
 
-/// #2081: one count the session screen's context bar draws: a glyph and a number.
+/// #2081: one count the session screen's context bar draws: a glyph and a number. #2134: each is a
+/// button opening its drawer on its tab; nil `n` is data missing ("–"); zero or missing is disabled.
 struct ContextCount: Hashable {
-    enum Glyph: Hashable { case robot, symbol(String) }
-    let glyph: Glyph
-    let n: Int
-    let spoken: String   // "2 subagents running"
+    let n: Int?
+    let spoken: String   // "2 agents"
+    let group: XrayGroup
+    let tab: XrayTab
+    var enabled: Bool { (n ?? 0) > 0 }
 }
 
 extension DchSession {
-    /// #2081: subagents, running shells, open PRs, in that order; a zero is left out.
-    var contextCounts: [ContextCount] {
-        let prs = meta?.open.count ?? 0
-        return [
-            ContextCount(glyph: .robot, n: agents, spoken: "\(SessionMeta.words(agents, "subagent")) running"),
-            ContextCount(glyph: .symbol("apple.terminal"), n: shells ?? 0, spoken: "\(SessionMeta.count(shells ?? 0)) running \(shells == 1 ? "shell" : "shells")"),
-            ContextCount(glyph: .symbol("arrow.triangle.pull"), n: prs, spoken: SessionMeta.words(prs, "open pull request")),
-        ].filter { $0.n > 0 }
+    /// #2134: subagents, shells, open PRs, open questions, pending schedules, in that order, always all five.
+    func contextCounts(questions: Int? = nil, schedules: Int? = nil) -> [ContextCount] {
+        let counts: [(XrayGroup, XrayTab, Int?)] = [(.agents, .agents, agents), (.agents, .shells, shells),
+                                                   (.inbox, .prs, meta?.open.count), (.inbox, .questions, questions), (.inbox, .schedules, schedules)]
+        return counts.compactMap { group, tab, n in
+            guard let b = tab.bar else { return nil }
+            let spoken = n.map { $0 == 0 ? "No \(b.many)" : "\(SessionMeta.count($0)) \($0 == 1 ? b.one : b.many)" }
+                ?? b.many.prefix(1).uppercased() + b.many.dropFirst() + " unavailable"
+            return ContextCount(n: n, spoken: spoken, group: group, tab: tab)
+        }
     }
 
     /// #2098: the model and effort when they differ from the Mac's default ("opus · high"); nil when neither.
@@ -25,10 +29,10 @@ extension DchSession {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// #2081: what VoiceOver reads for the whole bar. #2098: the model and effort sit before "X-ray".
-    var contextAccessibility: String {
+    /// #2134: what VoiceOver reads for the model text.
+    var contextModelSpoken: String? {
         let mine = [model.map { "model \($0)" }, effort.map { "\($0) effort" }].compactMap { $0 }
-        return (contextCounts.map(\.spoken) + [mine.isEmpty ? nil : mine.joined(separator: ", ")].compactMap { $0 } + ["X-ray"]).joined(separator: ", ")
+        return mine.isEmpty ? nil : mine.joined(separator: ", ")
     }
 
     /// #2081: the list's current row for this session; this one when the list no longer has it.
@@ -37,7 +41,7 @@ extension DchSession {
     }
 }
 
-/// #2098: the X-ray chevron's frame in the bar, read by the layout test.
+/// #2098: the X-ray button's frame in the bar, read by the layout test.
 struct XrayFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
@@ -49,68 +53,135 @@ struct ModelFrameKey: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
-/// #2081: the second header row under the session's nav bar: the counts on the left, the X-ray chevron
-/// at the right edge. The whole row is one button that opens the drawer.
+/// #2081: the second header row under the session's nav bar. #2134: a button per count, grouped as the
+/// drawers they open ([subagents shells] | [PRs questions schedules]), the model text, and 🩻 at the
+/// right edge for the X-ray drawer.
 struct ContextBar: View {
     let session: DchSession
-    let open: () -> Void
+    var questions: Int? = nil
+    var schedules: Int? = nil
+    let open: (XrayGroup, XrayTab?) -> Void
 
     var body: some View {
-        Button(action: open) {
-            HStack(spacing: 12) {
-                ForEach(session.contextCounts, id: \.self) { c in
-                    HStack(spacing: 3) {
-                        switch c.glyph {
-                        case .robot: RobotGlyph().foregroundStyle(SessionRow.agentsPurple)
-                        case .symbol(let s): Image(systemName: s).imageScale(.small)
-                        }
-                        Text(verbatim: SessionMeta.count(c.n))
-                    }
-                    .fixedSize()
+        let counts = session.contextCounts(questions: questions, schedules: schedules)
+        HStack(spacing: 0) {
+            // A gap between the buttons of a group, a divider between groups.
+            HStack(spacing: Self.gap) { ForEach(counts.prefix(2), id: \.self, content: button) }
+            groupDivider
+            HStack(spacing: Self.gap) { ForEach(counts.dropFirst(2), id: \.self, content: button) }
+            groupDivider
+            // #2098: the buttons are fixed-size, so this and the Spacer are the only flexible views;
+            // the text takes what the buttons leave and truncates first.
+            if let m = session.contextModelText {
+                let text = Text(verbatim: m).truncationMode(.tail)
+                    .padding(.leading, 4)
+                    .accessibilityLabel(session.contextModelSpoken ?? m)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
+                    })
+                // Whole, else cut while 28 pt are left, else gone rather than a lone "…".
+                ViewThatFits(in: .horizontal) {
+                    text
+                    text.frame(minWidth: 0, idealWidth: 28, alignment: .leading)
+                    Color.clear.frame(width: 0)
                 }
-                // #2098: the counts and the button are fixed-size, so this and the Spacer are the
-                // only flexible views; the text takes what the counts and button leave and truncates first.
-                if let m = session.contextModelText {
-                    Text(verbatim: m).truncationMode(.tail)
-                        .background(GeometryReader { g in
-                            Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
-                        })
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.down").imageScale(.medium).fontWeight(.semibold)
-                .fixedSize()
-                .foregroundStyle(.tint)
-                .background(GeometryReader { g in
-                    Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
-                })
             }
-            .coordinateSpace(name: "contextBar")
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 32)
-            .contentShape(Rectangle())
+            Spacer(minLength: 4)
+            Button { Self.tap(); open(.xray, nil) } label: { Text(verbatim: "🩻") }
+            .buttonStyle(KeyCap())
+            .fixedSize()
+            .accessibilityLabel("X-ray")
+            .background(GeometryReader { g in
+                Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
+            })
         }
-        .buttonStyle(.plain)
-        // #2115: the element is set before the background: `.bar` runs up under the nav bar, and an
+        .coordinateSpace(name: "contextBar")
+        .font(.footnote.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
+        // #2115: accessibility is set before the background: `.bar` runs up under the nav bar, and an
         // element taken after it spanned the nav bar (0,0,402,148) and covered the back button.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(session.contextAccessibility)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { open() }
+        .accessibilityElement(children: .contain)
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
+    }
+
+    /// Disabled ink: grey at 0.35, in the color itself (a `.saturation`/`.opacity` on the stack left the
+    /// secondary count undimmed, and a compositing group dropped it).
+    private static let dim = Color.gray.opacity(0.35)
+
+    private var groupDivider: some View { Divider().frame(height: 14).padding(.horizontal, 3) }
+
+    static let height: CGFloat = 40   // #2134: touch-sized
+    private static let gap: CGFloat = 2   // 4 overflowed 320 pt with two-digit counts
+
+    /// #2134: one warm generator, as the keyboard toolbar's (`ShortcutBar.tap`).
+    @MainActor private static let haptics = UIImpactFeedbackGenerator(style: .light)
+
+    @MainActor private static func tap() {
+        haptics.impactOccurred(intensity: 0.7)
+        haptics.prepare()
+    }
+
+    /// #2134: the keyboard toolbar's keycap (`KeyCapButton`, `ShortcutBar.shade`): a 32 pt surface cap at
+    /// least 44 pt wide with a hairline and a crisp bottom shadow; pressed, the fill lifts, the cap sinks
+    /// and the shadow deepens. Disabled: half the fill, no shadow. The hit area is the full bar height.
+    private struct KeyCap: ButtonStyle {
+        @Environment(\.isEnabled) private var enabled
+
+        func makeBody(configuration c: Configuration) -> some View {
+            typealias S = TerminalKeyboard.Style
+            let r = RoundedRectangle(cornerRadius: S.radius, style: .continuous)
+            return c.label
+                .fixedSize()
+                .padding(.horizontal, 4)
+                .frame(minWidth: 44, minHeight: 32)
+                .background(
+                    r.fill(Color(uiColor: c.isPressed ? S.surfacePressed : S.surface).opacity(enabled ? 1 : 0.5))
+                        .overlay(r.strokeBorder(Color(uiColor: S.hairline), lineWidth: 1))
+                        .shadow(color: .black.opacity(enabled ? c.isPressed ? 1 : 0.35 : 0), radius: 0, y: 1)
+                )
+                .scaleEffect(c.isPressed ? 0.92 : 1)
+                .animation(.easeOut(duration: c.isPressed ? 0.05 : 0.13), value: c.isPressed)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+    }
+
+    /// #2134: always drawn at the same place; dimmed and not tappable at zero or with no data.
+    private func button(_ c: ContextCount) -> some View {
+        let attention = c.tab == .questions && c.enabled   // questions wait on the operator
+        let bar = c.tab.bar
+        return Button { Self.tap(); open(c.group, c.tab) } label: {
+            HStack(spacing: 3) {
+                Group {
+                    if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
+                }
+                .foregroundStyle(c.enabled ? bar?.ink ?? .secondary : Self.dim)
+                Text(verbatim: c.n.map(SessionMeta.count) ?? "–")
+                    .foregroundStyle(attention ? Color.orange : c.enabled ? Color.secondary : Self.dim)
+                    .fontWeight(attention ? .semibold : nil)
+            }
+        }
+        .buttonStyle(KeyCap())
+        .disabled(!c.enabled)
+        .accessibilityLabel(c.spoken)
+        .accessibilityHint(bar?.hint ?? "")
     }
 }
 
 /// #2081: the session's drawer. Only tabs with data show (#2083): the open PRs, then the X-ray
 /// lists read once as it opens when the host offers `xray`; a segmented picker with two or more.
 /// #2097: Tasks, Memory and Schedules stay live while it is open; a question can be answered.
+/// #2134: one of three drawers (`group`), opened on `initial` (else its first tab).
 struct XrayDrawer: View {
     let session: DchSession
     var transport: SessionTransport?
     var ops: Set<SessionVerb> = []
+    var group = XrayGroup.xray
+    var initial: XrayTab? = nil
     @State private var lists: [XrayTab: [XrayItem]] = [:]
     @State private var picked: XrayTab?
     @State private var query = ""
@@ -122,8 +193,8 @@ struct XrayDrawer: View {
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
 
     var body: some View {
-        let tabs = XrayTab.shown(meta: session.meta, lists: lists, xray: xray)
-        let tab = picked.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
+        let tabs = group.shown(meta: session.meta, lists: lists, xray: xray)
+        let tab = (picked ?? initial).flatMap { tabs.contains($0) ? $0 : nil } ?? tabs.first
         NavigationStack {
             Group {
                 if let tab {
@@ -141,7 +212,7 @@ struct XrayDrawer: View {
                             .background(Color(.systemGroupedBackground))
                     }
                 } else {
-                    Text("No pull requests open in this session.")
+                    Text("Nothing in X-ray for this session yet.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -160,14 +231,16 @@ struct XrayDrawer: View {
         }
         .task {
             guard let transport else { return }
-            async let agents: Void = XrayLists.sessionLists(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }   // #2082
-            await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
-            await agents
+            if group == .agents {   // #2082
+                await XrayLists.sessionLists(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+            } else {
+                await XrayLists.live(name: session.name, ops: ops, over: transport) { lists[$0] = $1 }
+            }
         }
     }
 
     @ViewBuilder private var prSection: some View {
-        if let meta = session.meta {
+        if let meta = session.meta, !meta.open.isEmpty || (meta.merged ?? 0) > 0 {
             Section {
                 ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
                     if let url = pr.url {
@@ -181,7 +254,14 @@ struct XrayDrawer: View {
                         .accessibilityLabel(SessionMeta.words(m, "merged pull request"))
                 }
             }
+        } else {
+            Self.placeholder(.prs)
         }
+    }
+
+    /// #2134: an empty Agents or Inbox tab still shows, with a line saying so.
+    @ViewBuilder private static func placeholder(_ tab: XrayTab) -> some View {
+        if let b = tab.bar { Text(verbatim: "No \(b.many)").foregroundStyle(.secondary) }
     }
 
     @ViewBuilder private func tabBar(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
@@ -231,6 +311,7 @@ struct XrayDrawer: View {
                !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
                 Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
             }
+            if (lists[tab] ?? []).isEmpty { Self.placeholder(tab) }
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import OSLog
 
 /// #2083: one row of an X-ray list: its text and a secondary detail, both plain and capped.
@@ -11,6 +12,8 @@ struct XrayItem: Hashable {
     var url: URL? = nil
     /// #2119: what a Tasks, Memory or Schedules row's detail view shows.
     var info: XrayInfo? = nil
+    /// #2134: a question still open or a schedule still active (the bar counts these); true for the rest.
+    var open = true
 }
 
 /// #2119: one row's details: labelled fields (no empty ones), a full text, and the chapter it
@@ -42,6 +45,20 @@ enum XrayTab: Int, CaseIterable, Hashable {
         }
     }
 
+    /// #2134: the context bar's button for this tab, as the Mac draws it: glyph (nil: the robot), ink,
+    /// its count's noun (one, many; "No <many>" is the empty tab's line too) and hint. One table: a
+    /// change is one edit here.
+    var bar: (symbol: String?, ink: Color, one: String, many: String, hint: String)? {
+        switch self {
+        case .agents: (nil, SessionRow.agentsPurple, "agent", "agents", "Show subagents")
+        case .shells: ("terminal", .primary, "running shell", "running shells", "Show shells")
+        case .prs: ("arrow.triangle.pull", .blue, "open pull request", "open pull requests", "Show pull requests")
+        case .questions: ("questionmark.bubble", .orange, "open question", "open questions", "Show questions")
+        case .schedules: ("clock", .secondary, "pending schedule", "pending schedules", "Show schedules")
+        case .prompts, .tasks, .memory, .refs, .search: nil
+        }
+    }
+
     /// The picker's short label: five 71 pt segments cut "Pull requests" (#2102).
     var segmentTitle: String { self == .prs ? "PRs" : title }
 
@@ -66,6 +83,24 @@ enum XrayTab: Int, CaseIterable, Hashable {
             default: !(lists[t]?.isEmpty ?? true)
             }
         }
+    }
+}
+
+/// #2134: the three drawers the context bar opens, each with its tabs in order.
+enum XrayGroup: Hashable {
+    case agents, inbox, xray
+
+    var tabs: [XrayTab] {
+        switch self {
+        case .agents: [.agents, .shells]
+        case .inbox: [.prs, .questions, .schedules]
+        case .xray: [.prompts, .refs, .search, .tasks, .memory]   // dch's order
+        }
+    }
+
+    /// Agents and Inbox list their tabs even when empty; X-ray only those with content (`XrayTab.shown`).
+    func shown(meta: SessionMeta?, lists: [XrayTab: [XrayItem]], xray: Bool) -> [XrayTab] {
+        self == .xray ? tabs.filter(XrayTab.shown(meta: meta, lists: lists, xray: xray).contains) : tabs
     }
 }
 
@@ -134,11 +169,22 @@ enum XrayLists {
         case .prs, .agents, .shells, .prompts, .refs, .search: (nil, [])
         }
         guard let title else { return nil }
+        // #2134: README "X-ray queries": a question is open until done or dropped; a schedule counts
+        // while pending (fired, deleted, expired and ended ones are over).
+        let status = o["status"] as? String
+        let open = switch tab {
+        case .questions: !["done", "dropped", "completed", "deleted"].contains(status ?? "")
+        case .schedules: status == "pending"
+        default: true
+        }
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
                         key: tab == .questions ? o["id"] as? String : nil,
                         url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
-                        info: info(tab, o, title: title))
+                        info: info(tab, o, title: title), open: open)
     }
+
+    /// #2134: the bar's count of open questions or pending schedules; nil when the list wasn't read.
+    static func openCount(_ items: [XrayItem]?) -> Int? { items.map { $0.filter(\.open).count } }
 
     /// #2119: the detail view's fields, in the order shown; nil for Questions and the corpus tabs.
     static func info(_ tab: XrayTab, _ o: [String: Any], title: String) -> XrayInfo? {

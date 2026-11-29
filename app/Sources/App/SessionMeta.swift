@@ -411,7 +411,7 @@ struct SessionRow: View {
 
     static func shellsCapsule(_ n: Int) -> some View {
         HStack(spacing: 3) {
-            Image(systemName: "apple.terminal").imageScale(.small)
+            Image(systemName: "terminal").imageScale(.small)
             Text(verbatim: SessionMeta.count(n))
         }
         .font(.caption2.monospaced().weight(.medium))

@@ -11,46 +11,52 @@ final class ContextBarTests: XCTestCase {
         SessionMeta(open: (0..<n).map { .init(url: nil, repo: "o/r", num: $0 + 1, title: "") })
     }
 
-    func testCountsWordsAndZerosHidden() {
+    /// #2134: all five counts, always, in order; zero or missing is disabled, never left out.
+    func testCountsAlwaysShownDisabledAtZeroOrMissing() {
         var s = DchSession(name: "a")
-        XCTAssertEqual(s.contextCounts, [])
-        XCTAssertEqual(s.contextAccessibility, "X-ray", "all zero: the button alone")
+        var c = s.contextCounts()
+        XCTAssertEqual(c.map(\.tab), [.agents, .shells, .prs, .questions, .schedules])
+        XCTAssertEqual(c.map(\.group), [.agents, .agents, .inbox, .inbox, .inbox])
+        XCTAssertEqual(c.map(\.n), [0, nil, nil, nil, nil])
+        XCTAssertEqual(c.map(\.enabled), [false, false, false, false, false])
+        XCTAssertEqual(c.map(\.spoken), ["No agents", "Running shells unavailable", "Open pull requests unavailable",
+                                         "Open questions unavailable", "Pending schedules unavailable"])
 
         s.agents = 2; s.shells = 1; s.meta = prs(3)
-        XCTAssertEqual(s.contextCounts.map(\.n), [2, 1, 3])
-        XCTAssertEqual(s.contextAccessibility, "2 subagents running, 1 running shell, 3 open pull requests, X-ray")
+        c = s.contextCounts(questions: 1, schedules: 0)
+        XCTAssertEqual(c.map(\.n), [2, 1, 3, 1, 0])
+        XCTAssertEqual(c.map(\.enabled), [true, true, true, true, false])
+        XCTAssertEqual(c.map(\.spoken), ["2 agents", "1 running shell", "3 open pull requests", "1 open question",
+                                         "No pending schedules"])
 
-        s.agents = 1; s.shells = 2; s.meta = prs(1)
-        XCTAssertEqual(s.contextAccessibility, "1 subagent running, 2 running shells, 1 open pull request, X-ray")
-
-        s.agents = 0; s.shells = 0; s.meta = SessionMeta(merged: 4)
-        XCTAssertEqual(s.contextCounts, [], "zero subagents, zero shells and merged-only PRs show nothing")
-
-        s.shells = nil; s.agents = 5
-        XCTAssertEqual(s.contextAccessibility, "5 subagents running, X-ray")
+        s.agents = 1; s.shells = 0; s.meta = SessionMeta(merged: 4)
+        c = s.contextCounts(questions: 0, schedules: 2)
+        XCTAssertEqual(c.map(\.enabled), [true, false, false, false, true], "merged-only PRs: nothing open")
+        XCTAssertEqual(c.map(\.spoken), ["1 agent", "No running shells", "No open pull requests", "No open questions",
+                                         "2 pending schedules"])
     }
 
-    /// #2098: model and effort after the counts; nil when both are absent.
+    /// #2098: model and effort text; nil when both are absent.
     func testModelAndEffortText() {
         var s = DchSession(name: "a")
         XCTAssertNil(s.contextModelText)
-        XCTAssertEqual(s.contextAccessibility, "X-ray")
+        XCTAssertNil(s.contextModelSpoken)
         s.model = "opus"; s.effort = "high"; s.agents = 2
         XCTAssertEqual(s.contextModelText, "opus · high")
-        XCTAssertEqual(s.contextAccessibility, "2 subagents running, model opus, high effort, X-ray")
+        XCTAssertEqual(s.contextModelSpoken, "model opus, high effort")
         s.effort = nil
         XCTAssertEqual(s.contextModelText, "opus")
-        XCTAssertEqual(s.contextAccessibility, "2 subagents running, model opus, X-ray")
+        XCTAssertEqual(s.contextModelSpoken, "model opus")
         s.model = nil; s.effort = "high"
         XCTAssertEqual(s.contextModelText, "high effort")
-        XCTAssertEqual(s.contextAccessibility, "2 subagents running, high effort, X-ray")
+        XCTAssertEqual(s.contextModelSpoken, "high effort")
     }
 
     /// #2098: hosts the bar in a UIHostingController at `width`; the bar reports the X-ray label's
     /// and the model text's frames through preference keys (SwiftUI frames can't be read from UIKit).
     @MainActor private func frames(_ s: DchSession, width: CGFloat) -> (xray: CGRect, model: CGRect) {
         var f = (xray: CGRect.zero, model: CGRect.zero)
-        let root = ContextBar(session: s, open: {})
+        let root = ContextBar(session: s, questions: 66, schedules: 55, open: { _, _ in })
             .onPreferenceChange(XrayFrameKey.self) { f.xray = $0 }
             .onPreferenceChange(ModelFrameKey.self) { f.model = $0 }
         let host = UIHostingController(rootView: root)
@@ -62,16 +68,16 @@ final class ContextBarTests: XCTestCase {
         return f
     }
 
-    /// #2098: at 320 pt with 3 big counts and a long model name, X-ray is wholly inside the bar and the
-    /// model text is cut below its ideal width.
+    /// #2098: at 320 pt with big counts and a long model name, X-ray is wholly inside the bar at its
+    /// right edge (#2134) and the model text is cut below its ideal width.
     @MainActor func testXrayStaysVisibleAtNarrowWidth() {
         var s = DchSession(name: "a")
         s.agents = 88; s.shells = 99; s.meta = prs(77)
         s.model = "claude-opus-4-7-with-a-very-long-name-indeed"; s.effort = "xhigh"
         let f = frames(s, width: 320), ideal = frames(s, width: 2000).model.width
-        XCTAssertGreaterThan(f.xray.width, 5, "the chevron was measured")
-        XCTAssertLessThanOrEqual(f.xray.maxX, 320 - 16 + 0.5, "inside the bar's trailing padding")
-        XCTAssertGreaterThanOrEqual(f.xray.minX, 0)
+        XCTAssertGreaterThanOrEqual(f.xray.width, 44, "the button was measured, a full hit target")
+        XCTAssertEqual(f.xray.maxX, 320 - 2 * 8, accuracy: 0.5, "at the right edge of the row inside the bar's 8 pt paddings")
+        XCTAssertGreaterThanOrEqual(f.xray.minX, f.model.maxX, "after the model text")
         XCTAssertLessThan(f.model.width, ideal - 1, "the model text truncates")
     }
 
@@ -84,9 +90,9 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(f.model.width, ideal, accuracy: 0.5, "no truncation")
     }
 
-    /// #2115: under an inline nav bar, the bar's one accessibility element covers the 32 pt bar only,
+    /// #2115: under an inline nav bar, the bar's accessibility elements lie in the 40 pt bar only,
     /// not the `.bar` material that runs up under the nav bar (QA saw (0,0,402,148)), so the
-    /// back button stays its own target.
+    /// back button stays its own target. #2134: one element per button.
     @MainActor func testAccessibilityFrameIsTheBarOnly() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
@@ -94,7 +100,7 @@ final class ContextBarTests: XCTestCase {
         var s = DchSession(name: "t"); s.agents = 2
         let host = UIHostingController(rootView: NavigationStack {
             Color.clear
-                .safeAreaInset(edge: .top, spacing: 0) { ContextBar(session: s, open: {}) }
+                .safeAreaInset(edge: .top, spacing: 0) { ContextBar(session: s, open: { _, _ in }) }
                 .navigationTitle("t").navigationBarTitleDisplayMode(.inline)
         })
         window.rootViewController = host
@@ -107,22 +113,24 @@ final class ContextBarTests: XCTestCase {
         automation(true)
         defer { automation(false) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        func find(_ o: NSObject, _ depth: Int = 0) -> NSObject? {
-            if (o.accessibilityLabel ?? "").hasSuffix("X-ray"), o.isAccessibilityElement { return o }
+        func find(_ o: NSObject, _ label: String, _ depth: Int = 0) -> NSObject? {
+            if o.accessibilityLabel == label, o.isAccessibilityElement { return o }
             guard depth < 40 else { return nil }
             var kids = (o.accessibilityElements as? [NSObject]) ?? []
             let n = o.accessibilityElementCount()
             if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
             if let v = o as? UIView { kids += v.subviews }
-            return kids.lazy.compactMap { find($0, depth + 1) }.first
+            return kids.lazy.compactMap { find($0, label, depth + 1) }.first
         }
-        let el = try XCTUnwrap(find(host.view), "the bar's element was found")
         let nav = try XCTUnwrap(host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first)
         let navBottom = nav.navigationBar.convert(nav.navigationBar.bounds, to: nil).maxY
-        let f = el.accessibilityFrame
         XCTAssertGreaterThan(navBottom, 40, "the nav bar was laid out")
-        XCTAssertEqual(f.height, 32, accuracy: 4, "the element is the 32 pt bar: \(f)")
-        XCTAssertGreaterThanOrEqual(f.minY, navBottom - 0.5, "the element starts under the nav bar: \(f)")
+        for label in ["2 agents", "Open questions unavailable", "X-ray"] {
+            let f = try XCTUnwrap(find(host.view, label), "\(label): its own element").accessibilityFrame
+            XCTAssertLessThanOrEqual(f.height, ContextBar.height + 0.5, "\(label) is within the bar: \(f)")
+            XCTAssertGreaterThanOrEqual(f.minY, navBottom - 0.5, "\(label) starts under the nav bar: \(f)")
+            XCTAssertLessThanOrEqual(f.maxY, navBottom + ContextBar.height + 0.5, "\(label) ends with the bar: \(f)")
+        }
     }
 
     func testDecodeListShells() throws {
@@ -134,10 +142,9 @@ final class ContextBarTests: XCTestCase {
     func testLiveRowUpdatesTheCounts() {
         let opened = DchSession(name: "a")
         var now = DchSession(name: "a"); now.agents = 3; now.meta = prs(2)
-        XCTAssertEqual(opened.live(in: [DchSession(name: "b"), now]).contextAccessibility,
-                       "3 subagents running, 2 open pull requests, X-ray")
+        XCTAssertEqual(opened.live(in: [DchSession(name: "b"), now]).contextCounts().map(\.n), [3, nil, 2, nil, nil])
         XCTAssertEqual(opened.live(in: [DchSession(name: "b")]), opened)
-        XCTAssertEqual(ContextBar(session: opened.live(in: [now]), open: {}).session.agents, 3)
+        XCTAssertEqual(ContextBar(session: opened.live(in: [now]), open: { _, _ in }).session.agents, 3)
     }
 
     /// The screen's own refresh (the list's poll ends on the push) takes the row from a fresh list.
@@ -147,7 +154,7 @@ final class ContextBarTests: XCTestCase {
         spy.list = [DchSession(name: "x"), row]
         let got = await TerminalScreen.liveRow(DchSession(name: "t"), over: spy)
         XCTAssertEqual(got?.agents, 3)
-        XCTAssertEqual(got?.contextAccessibility, "3 subagents running, X-ray")
+        XCTAssertEqual(got?.contextCounts().first?.spoken, "3 agents")
         XCTAssertEqual(spy.lists, 1)
     }
 
@@ -191,7 +198,7 @@ final class ContextBarTests: XCTestCase {
             vc as? TerminalHostVC ?? vc.children.lazy.compactMap(find).first
         }
         let vc = try XCTUnwrap(find(host))
-        // The terminal sits under the bar: its top is ~32 pt below the nav bar's bottom.
+        // The terminal sits under the bar: its top is ~40 pt below the nav bar's bottom.
         let nav = try XCTUnwrap(host.children.first as? UINavigationController ?? host.children.lazy.compactMap { $0.navigationController }.first)
         let top = vc.view.convert(vc.view.bounds, to: window).minY
         XCTAssertGreaterThanOrEqual(top - nav.navigationBar.frame.maxY, 30, "the terminal is under the context bar")

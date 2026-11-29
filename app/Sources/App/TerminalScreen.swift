@@ -16,6 +16,8 @@ struct TerminalScreen: View {
     /// #2081: the session's current row (counts for the context bar), seeded from the list's and
     /// kept fresh here: the list's own poll ends while a session is pushed.
     @State private var live: DchSession
+    /// #2134: the bar's Questions and Schedules lists, read while the screen shows.
+    @State private var inbox: [XrayTab: [XrayItem]] = [:]
     @StateObject private var conn: SessionConnection
     @StateObject private var handle = TermHandle()
     @State private var editingShortcuts = false
@@ -41,7 +43,10 @@ struct TerminalScreen: View {
             statusChip
         }
         // #2081: the context bar is header, so the terminal starts under it.
-        .safeAreaInset(edge: .top, spacing: 0) { ContextBar(session: live) { handle.openDrawer() } }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            ContextBar(session: live, questions: XrayLists.openCount(inbox[.questions]),
+                       schedules: XrayLists.openCount(inbox[.schedules])) { handle.openDrawer($0, tab: $1) }
+        }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -64,7 +69,7 @@ struct TerminalScreen: View {
             }
         }
         .sheet(isPresented: $handle.drawerShown, onDismiss: { handle.drawerClosed() }) {
-            XrayDrawer(session: live, transport: transport, ops: ops)
+            XrayDrawer(session: live, transport: transport, ops: ops, group: handle.group, initial: handle.tab)
         }
         .sheet(isPresented: $editingShortcuts, onDismiss: { handle.vc?.reloadShortcuts() }) {
             ShortcutEditor()
@@ -91,6 +96,14 @@ struct TerminalScreen: View {
         .task {
             await Self.keepLive(session, over: transport, watch: SessionWatch.wanted(ops, UpdateMode.effective),
                                 device: SessionWatch.device) { live = $0 }
+        }
+        // #2134: the bar's open questions and active schedules, every 15 s into the drawer's cache.
+        .task {
+            guard ops.contains(.ctl), ops.contains(.xray) else { return }
+            while !Task.isCancelled {
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions, .schedules]) { inbox[$0] = $1 }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
         }
         // #2081: opening the drawer lists at once, so its PRs are fresh with the stream on too.
         .task(id: handle.drawerShown) {
@@ -161,10 +174,15 @@ final class TermHandle: ObservableObject {
     @Published var keyboardShown = false
     /// #2081: the X-ray drawer; the keyboard goes down while it shows and comes back after.
     @Published var drawerShown = false
+    /// #2134: which drawer and tab it opens on; the edge swipe opens X-ray.
+    private(set) var group = XrayGroup.xray
+    private(set) var tab: XrayTab?
     private var keyboardBeforeDrawer = false
 
-    func openDrawer() {
+    func openDrawer(_ group: XrayGroup = .xray, tab: XrayTab? = nil) {
         guard !drawerShown else { return }
+        self.group = group
+        self.tab = tab
         keyboardBeforeDrawer = keyboardShown
         if keyboardShown { vc?.toggleKeyboard() }
         drawerShown = true

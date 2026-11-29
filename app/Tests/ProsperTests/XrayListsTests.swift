@@ -287,6 +287,50 @@ final class XrayListsTests: XCTestCase {
 
     // MARK: - Tabs
 
+    /// #2134: the bar's counts: questions not done or dropped, schedules still pending; junk rows don't count.
+    func testOpenQuestionsAndActiveSchedulesCount() {
+        let q = XrayLists.decode(.questions, lines([
+            #"{"schema":1,"session":"api","source":"command","title":"dch questions","partial":false}"#,
+            #"{"question":{"id":"OQ-3","title":"Ship?","status":"pending","label":"OPEN"}}"#,
+            #"{"question":{"id":"OQ-4","title":"Rename?","status":"active"}}"#,
+            #"{"question":{"id":"OQ-5","title":"Old","status":"done"}}"#,
+            #"{"question":{"id":"OQ-6","title":"Gone","status":"dropped"}}"#,
+            #"{"question":{"id":"OQ-7","title":"No status"}}"#,
+            #"{"question":{"id":"OQ-8","status":"pending"}}"#,
+            #"{"question":"flat"}"#, "not json {",
+            #"{"done":true,"count":6,"dropped":0}"#,
+        ]))
+        XCTAssertEqual(XrayLists.openCount(q), 3)
+        let s = XrayLists.decode(.schedules, lines([
+            #"{"schedule":{"id":"a","status":"pending","recurring":true,"human":"every 10 minutes","prompt":"check"}}"#,
+            #"{"schedule":{"id":"b","status":"pending","recurring":false,"human":"in 20m"}}"#,
+            #"{"schedule":{"id":"c","status":"fired","recurring":false,"prompt":"once"}}"#,
+            #"{"schedule":{"id":"d","status":"expired","recurring":true,"prompt":"old"}}"#,
+            #"{"schedule":{"id":"e","status":"deleted","prompt":"x"}}"#,
+            #"{"schedule":{"id":"f","status":"ended","prompt":"y"}}"#,
+            #"{"schedule":{"id":"g","status":7,"prompt":"z"}}"#,
+            #"{"schedule":{"status":"pending"}}"#, "{",
+        ]))
+        XCTAssertEqual(s.count, 7, "the drawer still lists the ended ones")
+        XCTAssertEqual(XrayLists.openCount(s), 2)
+        XCTAssertEqual(XrayLists.openCount([]), 0)
+        XCTAssertNil(XrayLists.openCount(nil), "not read: missing")
+    }
+
+    /// #2134: Agents and Inbox always list their tabs; X-ray filters as before and never shows theirs.
+    func testDrawerGroupsTabs() {
+        let one = [XrayItem(title: "a", detail: "")]
+        XCTAssertEqual(XrayGroup.agents.shown(meta: nil, lists: [:], xray: false), [.agents, .shells])
+        XCTAssertEqual(XrayGroup.inbox.shown(meta: nil, lists: [:], xray: false), [.prs, .questions, .schedules])
+        XCTAssertEqual(XrayGroup.xray.shown(meta: nil, lists: [:], xray: false), [])
+        XCTAssertEqual(XrayGroup.xray.shown(meta: nil, lists: [:], xray: true), [.search])
+        let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
+        let all = Dictionary(uniqueKeysWithValues: XrayTab.allCases.map { ($0, one) })
+        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: all, xray: true), [.prompts, .refs, .search, .tasks, .memory], "dch's order")
+        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: [.memory: one, .tasks: [], .questions: one], xray: false), [.memory])
+        XCTAssertEqual(Set(XrayGroup.agents.tabs + XrayGroup.inbox.tabs + XrayGroup.xray.tabs), Set(XrayTab.allCases), "every tab has a drawer")
+    }
+
     func testTabsOnlyWithContentInOrder() {
         let one = [XrayItem(title: "a", detail: "")]
         XCTAssertEqual(XrayTab.shown(meta: nil, lists: [:]), [])
