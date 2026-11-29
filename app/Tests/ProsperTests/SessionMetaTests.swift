@@ -313,11 +313,13 @@ final class SessionMetaTests: XCTestCase {
         let states: [String?] = SessionStateStyle.allCases.map(\.rawValue) + [nil]
         for t in [DynamicTypeSize.large, .xxxLarge, .accessibility1, .accessibility5] {
             var titleX: Set<CGFloat> = []
-            for st in states {
-                let mark = SessionRow.mark(SessionStateStyle(st))
+            // #2155: an agent's mark keeps the same column: Claude's ✻, Codex's </> fitted to ✻'s box.
+            let rows: [(String?, String?)] = states.map { ($0, nil) } + [("idle", "claude"), ("working", "codex"), ("done", "codex")]
+            for (st, agent) in rows {
+                let mark = agent == nil ? SessionRow.mark(SessionStateStyle(st)) : SessionRow.claudeRest
                 let glyph = UIHostingController(rootView: Text(verbatim: mark).font(.subheadline.bold())
                     .environment(\.dynamicTypeSize, t)).sizeThatFits(in: CGSize(width: 1000, height: 1000)).width
-                let host = UIHostingController(rootView: SessionRow(session: DchSession(name: "a", alias: "Docs", state: st))
+                let host = UIHostingController(rootView: SessionRow(session: DchSession(name: "a", alias: "Docs", state: st, agent: agent))
                     .environment(\.dynamicTypeSize, t).defaultAppStorage(store))
                 let size = host.sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude))
                 let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: size.height))

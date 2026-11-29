@@ -300,7 +300,8 @@ struct SessionRow: View {
         @ViewBuilder private func draw(_ frame: Int) -> some View {
             switch SessionRow.mark(state: style, agent: agent, frame: frame, reduceMotion: reduceMotion) {
             case .text(let t): Text(verbatim: t)
-            case .symbol(let n): Image(systemName: n).font(.caption2.bold()).imageScale(.small)   // #2155: within the text marks' column
+            // #2155: sized to ✻'s box at every text size, so Codex's </> never widens the column.
+            case .symbol(let n): Text(verbatim: SessionRow.claudeRest).hidden().overlay(Image(systemName: n).resizable().scaledToFit())
             }
         }
     }
