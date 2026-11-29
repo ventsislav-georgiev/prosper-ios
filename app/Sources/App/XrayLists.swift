@@ -306,9 +306,10 @@ enum XrayLists {
     static func agent(_ o: [String: Any], now: Date) -> XrayItem? {
         guard let title = str(o, "description") ?? str(o, "type") else { return nil }
         let state = str(o, "state")
-        let word = state.map { ["running": "Running", "done": "Done", "failed": "Failed"][$0] ?? $0 }
+        let word = state.map { ["running": "Running", "background": "Background", "done": "Done", "failed": "Failed"][$0] ?? $0 }
         let started = epoch(o, "started"), ended = epoch(o, "ended")
-        let end = state == "running" || ended == nil ? now.timeIntervalSince1970 : ended!
+        let end = state == "running" || state == "background" || ended == nil  // #2152: background is live too
+             ? now.timeIntervalSince1970 : ended!
         let pairs: [(String, String?)] = [("Type", str(o, "type")), ("State", word), ("Started", when(started)),
                                           ("Ended", when(ended)), ("Agent id", str(o, "id"))]
         return XrayItem(title: title, detail: [str(o, "type"), word, started.map { elapsed(end - $0) }].compactMap { $0 }.joined(separator: " · "),

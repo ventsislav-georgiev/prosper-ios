@@ -401,6 +401,14 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(other.shells.map(\.title), ["sleep 9"])
     }
 
+    func testBackgroundSubagentIsLiveAndTicks() throws {
+        let n = now.timeIntervalSince1970
+        let item = try XCTUnwrap(XrayLists.agent(["type": "worker", "state": "background", "started": n - 120, "ended": n - 60], now: now))
+        XCTAssertTrue(item.detail.contains("Background"))
+        XCTAssertTrue(item.detail.contains("2m"), item.detail)
+        XCTAssertFalse(item.detail.contains("1m"), item.detail)
+    }
+
     func testMissingOrWrongTypedListsAreEmpty() throws {
         let d = Data(#"[{"name":"api","shells":"no","subagents":[{"id":7,"type":"Explore","description":["x"],"started":"soon","state":3}]},{"name":"old"}]"#.utf8)
         let api = try XCTUnwrap(XrayLists.sessionLists(d, name: "api", now: now))
