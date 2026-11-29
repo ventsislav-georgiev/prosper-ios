@@ -333,7 +333,7 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(XrayGroup.xray.shown(meta: nil, lists: [:], xray: true), [.search])
         let prs = SessionMeta(open: [.init(url: nil, repo: "o/r", num: 1, title: "")])
         let all = Dictionary(uniqueKeysWithValues: XrayTab.allCases.map { ($0, one) })
-        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: all, xray: true), [.prompts, .refs, .search, .tasks, .memory], "dch's order")
+        XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: all, xray: true), [.tasks, .memory, .prompts, .search, .refs], "the operator's priority (#2147)")
         XCTAssertEqual(XrayGroup.xray.shown(meta: prs, lists: [.memory: one, .tasks: [], .questions: one], xray: false), [.memory])
         XCTAssertEqual(Set(XrayGroup.agents.tabs + XrayGroup.inbox.tabs + XrayGroup.xray.tabs), Set(XrayTab.allCases), "every tab has a drawer")
     }

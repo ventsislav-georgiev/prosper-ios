@@ -9,14 +9,16 @@ struct ContextCount: Hashable {
     let tab: XrayTab
     var enabled: Bool { (n ?? 0) > 0 }
     /// #2140: the number drawn; none at zero or missing (the glyph alone, disabled).
+    /// #2147: "99+" draws one font step smaller so the plus clears the pill's end.
+    var compact: Bool { text?.count == 3 }
     var text: String? { enabled ? n.map { $0 > 99 ? "99+" : "\($0)" } : nil }
 }
 
 extension DchSession {
-    /// #2134: subagents, shells, open PRs, open questions, pending schedules, in that order, always all five.
+    /// #2134: open PRs, open questions, pending schedules, subagents, shells (#2147: the operator's priority), always all five.
     func contextCounts(questions: Int? = nil, schedules: Int? = nil) -> [ContextCount] {
-        let counts: [(XrayGroup, XrayTab, Int?)] = [(.agents, .agents, agents), (.agents, .shells, shells),
-                                                   (.inbox, .prs, meta?.open.count), (.inbox, .questions, questions), (.inbox, .schedules, schedules)]
+        let counts: [(XrayGroup, XrayTab, Int?)] = [(.inbox, .prs, meta?.open.count), (.inbox, .questions, questions), (.inbox, .schedules, schedules),
+                                                   (.agents, .agents, agents), (.agents, .shells, shells)]
         return counts.compactMap { group, tab, n in
             guard let b = tab.bar else { return nil }
             let spoken = n.map { $0 == 0 ? "No \(b.many)" : "\(SessionMeta.count($0)) \($0 == 1 ? b.one : b.many)" }
@@ -155,7 +157,7 @@ struct ContextBar: View {
         return Button { Self.tap(); open(c.group, c.tab) } label: {
             HStack(spacing: 4) {
                 if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
-                if let t = c.text { Text(verbatim: t).fontWeight(.semibold) }
+                if let t = c.text { Text(verbatim: t).font((c.compact ? Font.caption : .footnote).monospacedDigit()).fontWeight(.semibold) }
             }
             .foregroundStyle(c.enabled ? ink : Color.secondary.opacity(0.35))
         }

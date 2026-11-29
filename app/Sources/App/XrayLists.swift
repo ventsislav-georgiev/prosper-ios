@@ -97,7 +97,7 @@ enum XrayGroup: Hashable {
         switch self {
         case .agents: [.agents, .shells]
         case .inbox: [.prs, .questions, .schedules]
-        case .xray: [.prompts, .refs, .search, .tasks, .memory]   // dch's order
+        case .xray: [.tasks, .memory, .prompts, .search, .refs]   // the operator's priority (#2147)
         }
     }
 

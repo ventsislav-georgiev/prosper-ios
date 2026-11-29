@@ -15,27 +15,27 @@ final class ContextBarTests: XCTestCase {
     func testCountsAlwaysShownDisabledAtZeroOrMissing() {
         var s = DchSession(name: "a")
         var c = s.contextCounts()
-        XCTAssertEqual(c.map(\.tab), [.agents, .shells, .prs, .questions, .schedules])
-        XCTAssertEqual(c.map(\.group), [.agents, .agents, .inbox, .inbox, .inbox])
-        XCTAssertEqual(c.map(\.n), [0, nil, nil, nil, nil])
+        XCTAssertEqual(c.map(\.tab), [.prs, .questions, .schedules, .agents, .shells])
+        XCTAssertEqual(c.map(\.group), [.inbox, .inbox, .inbox, .agents, .agents])
+        XCTAssertEqual(c.map(\.n), [nil, nil, nil, 0, nil])
         XCTAssertEqual(c.map(\.enabled), [false, false, false, false, false])
         XCTAssertEqual(c.map(\.text), [nil, nil, nil, nil, nil], "#2140: disabled slots draw the glyph alone, no 0 or –")
-        XCTAssertEqual(c.map(\.spoken), ["No agents", "Running shells unavailable", "Open pull requests unavailable",
-                                         "Open questions unavailable", "Pending schedules unavailable"])
+        XCTAssertEqual(c.map(\.spoken), ["Open pull requests unavailable", "Open questions unavailable", "Pending schedules unavailable",
+                                         "No agents", "Running shells unavailable"])
 
         s.agents = 2; s.shells = 1; s.meta = prs(3)
         c = s.contextCounts(questions: 1, schedules: 0)
-        XCTAssertEqual(c.map(\.n), [2, 1, 3, 1, 0])
-        XCTAssertEqual(c.map(\.enabled), [true, true, true, true, false])
-        XCTAssertEqual(c.map(\.text), ["2", "1", "3", "1", nil], "enabled slots draw their count")
-        XCTAssertEqual(c.map(\.spoken), ["2 agents", "1 running shell", "3 open pull requests", "1 open question",
-                                         "No pending schedules"])
+        XCTAssertEqual(c.map(\.n), [3, 1, 0, 2, 1])
+        XCTAssertEqual(c.map(\.enabled), [true, true, false, true, true])
+        XCTAssertEqual(c.map(\.text), ["3", "1", nil, "2", "1"], "enabled slots draw their count")
+        XCTAssertEqual(c.map(\.spoken), ["3 open pull requests", "1 open question", "No pending schedules",
+                                         "2 agents", "1 running shell"])
 
         s.agents = 1; s.shells = 0; s.meta = SessionMeta(merged: 4)
         c = s.contextCounts(questions: 0, schedules: 2)
-        XCTAssertEqual(c.map(\.enabled), [true, false, false, false, true], "merged-only PRs: nothing open")
-        XCTAssertEqual(c.map(\.spoken), ["1 agent", "No running shells", "No open pull requests", "No open questions",
-                                         "2 pending schedules"])
+        XCTAssertEqual(c.map(\.enabled), [false, false, true, true, false], "merged-only PRs: nothing open")
+        XCTAssertEqual(c.map(\.spoken), ["No open pull requests", "No open questions", "2 pending schedules",
+                                         "1 agent", "No running shells"])
     }
 
     /// #2098: model and effort text; nil when both are absent.
@@ -108,6 +108,8 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(f.slots[0].minX, 8, accuracy: 0.5)
         XCTAssertLessThanOrEqual(f.slots[4].maxX + 4, f.xray.minX)
         XCTAssertEqual(ContextCount(n: 120, spoken: "", group: .agents, tab: .agents).text, "99+")
+        XCTAssertTrue(ContextCount(n: 120, spoken: "", group: .agents, tab: .agents).compact)
+        XCTAssertFalse(ContextCount(n: 12, spoken: "", group: .agents, tab: .agents).compact)
         XCTAssertEqual(ContextCount(n: 99, spoken: "", group: .agents, tab: .agents).text, "99")
     }
 
@@ -173,7 +175,7 @@ final class ContextBarTests: XCTestCase {
     func testLiveRowUpdatesTheCounts() {
         let opened = DchSession(name: "a")
         var now = DchSession(name: "a"); now.agents = 3; now.meta = prs(2)
-        XCTAssertEqual(opened.live(in: [DchSession(name: "b"), now]).contextCounts().map(\.n), [3, nil, 2, nil, nil])
+        XCTAssertEqual(opened.live(in: [DchSession(name: "b"), now]).contextCounts().map(\.n), [2, nil, nil, 3, nil])
         XCTAssertEqual(opened.live(in: [DchSession(name: "b")]), opened)
         XCTAssertEqual(ContextBar(session: opened.live(in: [now]), open: { _, _ in }).session.agents, 3)
     }
@@ -185,7 +187,7 @@ final class ContextBarTests: XCTestCase {
         spy.list = [DchSession(name: "x"), row]
         let got = await TerminalScreen.liveRow(DchSession(name: "t"), over: spy)
         XCTAssertEqual(got?.agents, 3)
-        XCTAssertEqual(got?.contextCounts().first?.spoken, "3 agents")
+        XCTAssertEqual(got?.contextCounts().first { $0.tab == .agents }?.spoken, "3 agents")
         XCTAssertEqual(spy.lists, 1)
     }
 
