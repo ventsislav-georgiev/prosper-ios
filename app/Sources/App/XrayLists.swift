@@ -17,6 +17,9 @@ struct XrayItem: Hashable {
 
     /// #2139: open rows first, the rest after them; each keeps its order.
     static func openFirst(_ items: [XrayItem]) -> [XrayItem] { items.filter(\.open) + items.filter { !$0.open } }
+
+    /// #2179: Schedules lists only the pending rows (fired, deleted, expired, ended ones are dropped); other tabs as sent.
+    static func shown(_ tab: XrayTab, _ items: [XrayItem]) -> [XrayItem] { tab == .schedules ? items.filter(\.open) : items }
 }
 
 /// #2119: one row's details: labelled fields (no empty ones), a full text, and the chapter it

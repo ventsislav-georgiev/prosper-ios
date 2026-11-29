@@ -10,6 +10,11 @@ final class XrayListsTests: XCTestCase {
             c = XrayItem(title: "c", detail: "", open: false), d = XrayItem(title: "d", detail: "")
         XCTAssertEqual(XrayItem.openFirst([a, b, c, d]).map(\.title), ["b", "d", "a", "c"])
         XCTAssertEqual(XrayItem.openFirst([]), [])
+        // #2179: Schedules keeps pending rows only; Questions keep answered ones.
+        let p = XrayItem(title: "p", detail: "", open: true), f = XrayItem(title: "f", detail: "", open: false)
+        XCTAssertEqual(XrayItem.shown(.schedules, [f, p, f]).map(\.title), ["p"])
+        XCTAssertEqual(XrayItem.shown(.schedules, [f, f]), [])
+        XCTAssertEqual(XrayItem.shown(.questions, [f, p]).map(\.title), ["f", "p"])
     }
 
     private var listeners: [NWListener] = []

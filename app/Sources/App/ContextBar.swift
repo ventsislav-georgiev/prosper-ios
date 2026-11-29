@@ -326,8 +326,8 @@ struct XrayDrawer: View {
     private func listSection(_ tab: XrayTab) -> some View {
         Section {
             // #2139: the bar counts open rows only: those first, the rest dimmed, the placeholder above them.
-            let items = XrayItem.openFirst(lists[tab] ?? [])
-            if (tab == .questions || tab == .schedules), !items.isEmpty, !items[0].open { Self.placeholder(tab) }
+            let items = XrayItem.openFirst(XrayItem.shown(tab, lists[tab] ?? []))
+            if tab == .questions, !items.isEmpty, !items[0].open { Self.placeholder(tab) }
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 Group {
                     if tab == .questions {
@@ -347,7 +347,7 @@ struct XrayDrawer: View {
                !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
                 Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
             }
-            if (lists[tab] ?? []).isEmpty { Self.placeholder(tab, unavailable: unavailable.contains(tab)) }
+            if items.isEmpty { Self.placeholder(tab, unavailable: unavailable.contains(tab)) }
         }
     }
 
