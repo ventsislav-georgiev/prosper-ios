@@ -14,6 +14,9 @@ struct XrayItem: Hashable {
     var info: XrayInfo? = nil
     /// #2134: a question still open or a schedule still active (the bar counts these); true for the rest.
     var open = true
+
+    /// #2139: open rows first, the rest after them; each keeps its order.
+    static func openFirst(_ items: [XrayItem]) -> [XrayItem] { items.filter(\.open) + items.filter { !$0.open } }
 }
 
 /// #2119: one row's details: labelled fields (no empty ones), a full text, and the chapter it

@@ -127,6 +127,7 @@ final class ContextBarTests: XCTestCase {
         XCTAssertGreaterThan(navBottom, 40, "the nav bar was laid out")
         for label in ["2 agents", "Open questions unavailable", "X-ray"] {
             let f = try XCTUnwrap(find(host.view, label), "\(label): its own element").accessibilityFrame
+            if label == "X-ray" { XCTAssertEqual(f.height, ContextBar.height, accuracy: 0.5, "the full bar height is the hit area: \(f)") }
             XCTAssertLessThanOrEqual(f.height, ContextBar.height + 0.5, "\(label) is within the bar: \(f)")
             XCTAssertGreaterThanOrEqual(f.minY, navBottom - 0.5, "\(label) starts under the nav bar: \(f)")
             XCTAssertLessThanOrEqual(f.maxY, navBottom + ContextBar.height + 0.5, "\(label) ends with the bar: \(f)")

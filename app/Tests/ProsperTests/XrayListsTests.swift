@@ -5,6 +5,13 @@ import SwiftUI
 
 /// #2083: the ctl client (0x30 → 0x31… 0x33), the `xray` gate and the drawer's four list tabs.
 final class XrayListsTests: XCTestCase {
+    func testOpenFirstKeepsOrderWithinGroups() {
+        let a = XrayItem(title: "a", detail: "", open: false), b = XrayItem(title: "b", detail: ""),
+            c = XrayItem(title: "c", detail: "", open: false), d = XrayItem(title: "d", detail: "")
+        XCTAssertEqual(XrayItem.openFirst([a, b, c, d]).map(\.title), ["b", "d", "a", "c"])
+        XCTAssertEqual(XrayItem.openFirst([]), [])
+    }
+
     private var listeners: [NWListener] = []
 
     override func tearDown() {

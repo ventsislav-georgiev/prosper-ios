@@ -69,7 +69,7 @@ struct ContextBar: View {
             HStack(spacing: Self.gap) { ForEach(counts.prefix(2), id: \.self, content: button) }
             groupDivider
             HStack(spacing: Self.gap) { ForEach(counts.dropFirst(2), id: \.self, content: button) }
-            groupDivider
+            if session.contextModelText != nil { groupDivider }   // none before empty space
             // #2098: the buttons are fixed-size, so this and the Spacer are the only flexible views;
             // the text takes what the buttons leave and truncates first.
             if let m = session.contextModelText {
@@ -89,7 +89,7 @@ struct ContextBar: View {
             Spacer(minLength: 4)
             Button { Self.tap(); open(.xray, nil) } label: { Text(verbatim: "🩻") }
             .buttonStyle(KeyCap())
-            .fixedSize()
+            .fixedSize(horizontal: true, vertical: false)   // the full bar height stays the hit area
             .accessibilityLabel("X-ray")
             .background(GeometryReader { g in
                 Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
@@ -291,20 +291,27 @@ struct XrayDrawer: View {
                 .accessibilityAddTraits(t == tab ? .isSelected : [])
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func listSection(_ tab: XrayTab) -> some View {
         Section {
-            ForEach(Array((lists[tab] ?? []).enumerated()), id: \.offset) { _, item in
-                if tab == .questions {
-                    question(item)
-                } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
-                    NavigationLink {
-                        XrayDetailView(name: session.name, item: item, transport: transport)
-                    } label: { XrayRow(item: item) }
-                } else {
-                    link(tab == .refs ? .refs : .prompts, item)
+            // #2139: the bar counts open rows only: those first, the rest dimmed, the placeholder above them.
+            let items = XrayItem.openFirst(lists[tab] ?? [])
+            if (tab == .questions || tab == .schedules), !items.isEmpty, !items[0].open { Self.placeholder(tab) }
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Group {
+                    if tab == .questions {
+                        question(item)
+                    } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
+                        NavigationLink {
+                            XrayDetailView(name: session.name, item: item, transport: transport)
+                        } label: { XrayRow(item: item) }
+                    } else {
+                        link(tab == .refs ? .refs : .prompts, item)
+                    }
                 }
+                .opacity(item.open ? 1 : 0.5)
             }
             // The answered question left the list on its reread: its result stays here.
             if tab == .questions, let a = answer, case .done(let ok, let text) = a.phase,
