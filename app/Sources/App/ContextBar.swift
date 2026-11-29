@@ -131,8 +131,8 @@ struct ContextBar: View {
         haptics.prepare()
     }
 
-    /// #2140: a 28 pt capsule filling a `width` slot, in the ink at 15% (25% pressed, scaled to 0.94);
-    /// disabled, no capsule, the label centred. The hit area is the slot and the full bar height, never drawn.
+    /// #2140, #2154: a 30 pt toolbar-style key filling a `width` slot (surface, 1 pt border, radius 8), live with the ink at 12%
+    /// (22% pressed, scaled to 0.94); disabled, the key with a 50% border and the label centred. The hit area is the slot and the full bar height, never drawn.
     private struct Pill: ButtonStyle {
         let ink: Color
         let width: CGFloat
@@ -141,8 +141,15 @@ struct ContextBar: View {
         func makeBody(configuration c: Configuration) -> some View {
             c.label
                 .fixedSize()
-                .frame(width: width, height: 28)
-                .background(Capsule().fill(ink.opacity(enabled ? c.isPressed ? 0.25 : 0.15 : 0)))
+                .frame(width: width, height: 30)
+                .background {
+                    // #2154: the toolbar's key: its surface, 1 pt border and radius; a live slot adds an ink tint.
+                    let key = RoundedRectangle(cornerRadius: TerminalKeyboard.Style.radius, style: .continuous)
+                    let bar = TerminalKeyboard.Style.bar
+                    key.fill(Color(bar.surface))
+                        .overlay(key.fill(ink.opacity(enabled ? c.isPressed ? 0.22 : 0.12 : 0)))
+                        .overlay(key.strokeBorder(Color(bar.border).opacity(enabled ? 1 : 0.5), lineWidth: 1))
+                }
                 .scaleEffect(c.isPressed ? 0.94 : 1)
                 .animation(.easeOut(duration: c.isPressed ? 0.05 : 0.13), value: c.isPressed)
                 .frame(maxHeight: .infinity)
@@ -159,7 +166,8 @@ struct ContextBar: View {
                 if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
                 if let t = c.text { Text(verbatim: t).font((c.compact ? Font.caption : .footnote).monospacedDigit()).fontWeight(.semibold) }
             }
-            .foregroundStyle(c.enabled ? ink : Color.secondary.opacity(0.35))
+            // #2154: the key's surface follows the Toolbar theme, so the glyph does too (the system scheme can disagree).
+            .foregroundStyle(c.enabled ? (c.tab == .shells ? Color(TerminalKeyboard.Style.bar.icon) : ink) : Color(TerminalKeyboard.Style.bar.icon).opacity(0.35))
         }
         .buttonStyle(Pill(ink: c.tab == .shells ? .secondary : ink, width: slot))   // shells: ink is .primary, a grey button at 15%; its glyph stays .primary
         .background(GeometryReader { g in
