@@ -353,6 +353,13 @@ final class SessionMetaTests: XCTestCase {
         XCTAssertEqual(s.rowAccessibility(with { $0.agents = false }),
                        "Docs, Working, 75 merged pull requests, 1 open pull request")
         XCTAssertEqual(DchSession(name: "a", alias: nil, agents: 1).rowAccessibility(RowDetails()), "a, 1 agent")
+        var sh = DchSession(name: "a", alias: nil, agents: 1)
+        XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent")
+        sh.shells = 0
+        XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent")
+        sh.shells = 2
+        XCTAssertEqual(sh.rowAccessibility(RowDetails()), "a, 1 agent, 2 running shells")
+        XCTAssertEqual(sh.rowAccessibility(RowDetails(agents: false)), "a")
     }
 
     /// #1518: each toggle hides its piece and frees its room; all off leaves the title (and
