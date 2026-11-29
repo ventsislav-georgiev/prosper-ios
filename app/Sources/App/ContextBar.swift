@@ -191,6 +191,7 @@ struct XrayDrawer: View {
     var initial: XrayTab? = nil
     @State private var lists: [XrayTab: [XrayItem]] = [:]
     @State private var unavailable: Set<XrayTab> = []   // #2175: Agents/Shells whose --ls-json read failed
+    @State private var settled: Set<XrayTab> = []   // #2184: tabs whose list is final for this opening
     @State private var picked: XrayTab?
     @State private var query = ""
     @State private var hits: [XrayItem]?
@@ -249,9 +250,11 @@ struct XrayDrawer: View {
             guard let transport else { return }
             if group == .agents {   // #2082
                 await XrayLists.sessionLists(name: session.name, ops: ops, over: transport, failed: { unavailable = [.agents, .shells] },
+                                                 settled: { settled.formUnion([.agents, .shells]) },
                                                  each: { unavailable = []; lists[$0] = $1 })
             } else {
                 await XrayLists.live(name: session.name, ops: ops, over: transport, failed: { unavailable.insert($0) },
+                                     settled: { settled.insert($0) },
                                      each: { unavailable.remove($0); lists[$0] = $1 })
             }
         }
@@ -279,6 +282,9 @@ struct XrayDrawer: View {
                 }
             }
         } else {
+            // #2184 shortcut: PRs come with the list row the drawer was opened from, and a nil meta also
+            // means a host without the kit, so "not arrived yet" can't be told apart: always final.
+            // Upgrade when the list row says whether its meta was read.
             Self.placeholder(.prs)
         }
     }
@@ -302,13 +308,35 @@ struct XrayDrawer: View {
         return unavailable ? b.many.prefix(1).uppercased() + b.many.dropFirst() + " unavailable" : "No \(b.many)"
     }
 
-    /// #2181: the line of an empty list tab: "Loading…" until a list or a failure arrives, "<Tab> unavailable"
-    /// after a failed read with no list, "No …" for a delivered empty list. Agents and Shells keep #2175's.
-    static func listNote(tab: XrayTab, answered: Bool, unavailable: Bool) -> String? {
-        if tab == .agents || tab == .shells { return emptyText(tab: tab, unavailable: unavailable) }
-        if answered { return emptyText(tab: tab, unavailable: false) }
-        if unavailable { return tab.title + " unavailable" }
-        return "Loading…"
+    /// #2184: what a list tab shows besides its rows.
+    enum ListNote: Equatable {
+        case loading    // a spinner and "Reading…": nothing to show yet
+        case updating   // rows shown (cache, a one-shot read) with a small spinner and "Updating…" above them
+        case text(String)
+        case none
+    }
+
+    /// #2181/#2184: a tab not final shows a spinner: "Reading…" without rows, "Updating…" over them (a
+    /// cached or early list is never presented as complete). Final: its rows, "<Tab> unavailable" after
+    /// a failed read (Agents and Shells keep #2175's wording), else "No …".
+    static func listNote(tab: XrayTab, rows: Bool, final: Bool, unavailable: Bool) -> ListNote {
+        if !final { return rows ? .updating : .loading }
+        if rows { return .none }
+        if unavailable { return .text(tab == .agents || tab == .shells ? emptyText(tab: tab, unavailable: true)! : tab.title + " unavailable") }
+        return emptyText(tab: tab, unavailable: false).map(ListNote.text) ?? .none
+    }
+
+    @ViewBuilder private static func noteView(_ note: ListNote) -> some View {
+        switch note {
+        case .loading:
+            HStack(spacing: 8) { ProgressView(); Text("Reading…") }.foregroundStyle(.secondary)
+        case .updating:
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Updating…") }.font(.footnote).foregroundStyle(.secondary)
+        case .text(let t):
+            Text(verbatim: t).foregroundStyle(.secondary)
+        case .none:
+            EmptyView()
+        }
     }
 
     @ViewBuilder private func tabBar(_ tabs: [XrayTab], _ tab: XrayTab) -> some View {
@@ -345,7 +373,12 @@ struct XrayDrawer: View {
         Section {
             // #2139: the bar counts open rows only: those first, the rest dimmed, the placeholder above them.
             let items = XrayItem.openFirst(XrayItem.shown(tab, lists[tab] ?? []))
-            if tab == .questions, !items.isEmpty, !items[0].open { Self.placeholder(tab) }
+            // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
+            let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
+            let note = Self.listNote(tab: tab, rows: !items.isEmpty, final: noReads || settled.contains(tab),
+                                     unavailable: noReads || unavailable.contains(tab))
+            if note == .updating { Self.noteView(note) }
+            if tab == .questions, note == .none, !items[0].open { Self.placeholder(tab) }
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 Group {
                     if tab == .questions {
@@ -365,11 +398,7 @@ struct XrayDrawer: View {
                !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
                 Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
             }
-            if items.isEmpty {
-                // #2181: not answered yet, failed, or answered empty: three different lines
-                Text(verbatim: Self.listNote(tab: tab, answered: lists[tab] != nil, unavailable: unavailable.contains(tab) || (!xray && group != .agents)) ?? "")   // no reads without xray: never "Loading…"
-                    .foregroundStyle(.secondary)
-            }
+            if items.isEmpty { Self.noteView(note) }   // #2181/#2184: loading, failed, or answered empty
         }
     }
 

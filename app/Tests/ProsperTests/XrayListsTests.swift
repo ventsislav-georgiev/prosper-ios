@@ -722,16 +722,76 @@ final class XrayListsTests: XCTestCase {
         XCTAssertLessThan(rowHeight("Created", "25 Nov 2026 at 12:28"), 35, "side by side, one line")
     }
 
-    /// #2181: loading, unavailable and empty are three lines.
+    /// #2181/#2184: not final is a spinner (Reading… or Updating… over rows); final is the rows, unavailable or empty.
     func testListNoteStates() {
         for (tab, name) in [(XrayTab.tasks, "Tasks"), (.memory, "Memory"), (.prompts, "Prompts"), (.refs, "Refs"),
-                            (.questions, "Questions"), (.schedules, "Schedules")] {
-            XCTAssertEqual(XrayDrawer.listNote(tab: tab, answered: false, unavailable: false), "Loading…", name)
-            XCTAssertEqual(XrayDrawer.listNote(tab: tab, answered: false, unavailable: true), name + " unavailable")
-            XCTAssertTrue(XrayDrawer.listNote(tab: tab, answered: true, unavailable: true)!.hasPrefix("No "), "a delivered list wins")
+                            (.questions, "Questions"), (.schedules, "Schedules"), (.agents, "Agents"), (.shells, "Shells")] {
+            for u in [false, true] {
+                XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: false, unavailable: u), .loading, name)
+                XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: true, final: false, unavailable: u), .updating, "\(name): a cached or early list isn't complete")
+                XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: true, final: true, unavailable: u), XrayDrawer.ListNote.none, name)
+            }
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: false), .text(XrayDrawer.emptyText(tab: tab, unavailable: false)!), name)
         }
-        XCTAssertEqual(XrayDrawer.listNote(tab: .schedules, answered: false, unavailable: true), "Schedules unavailable", "no xray passes unavailable")
-        XCTAssertEqual(XrayDrawer.listNote(tab: .shells, answered: false, unavailable: true), "Running shells unavailable")
+        XCTAssertEqual(XrayDrawer.listNote(tab: .tasks, rows: false, final: true, unavailable: false), .text("No tasks"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .schedules, rows: false, final: true, unavailable: true), .text("Schedules unavailable"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .questions, rows: false, final: true, unavailable: true), .text("Questions unavailable"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .agents, rows: false, final: true, unavailable: false), .text("No agents"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .agents, rows: false, final: true, unavailable: true), .text("Agents unavailable"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .shells, rows: false, final: true, unavailable: true), .text("Running shells unavailable"))
+        XCTAssertEqual(XrayDrawer.listNote(tab: .prs, rows: false, final: true, unavailable: false), .text("No open pull requests"), "PRs: final with the row's meta")
+        XCTAssertEqual(XrayDrawer.listNote(tab: .prs, rows: true, final: true, unavailable: false), XrayDrawer.ListNote.none)
+    }
+
+    /// #2184: a followed tab isn't final at its one-shot answer while the follow runs; its block settles it.
+    @MainActor
+    func testFollowedTabSettlesAtItsBlock() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        f.replies["--questions"] = (Data(#"{"question":{"id":"OQ-1","title":"Ship?"}}"#.utf8), 0)
+        var got: [XrayTab: [XrayItem]] = [:]
+        var settled = Set<XrayTab>()
+        let live = Task { await XrayLists.live(name: "settle", ops: [.ctl, .xray], over: f, settled: { settled.insert($0) }) { got[$0] = $1 } }
+        try await until { got[.tasks] != nil && settled.contains(.questions) && f.stream != nil }
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Polled"])
+        XCTAssertFalse(settled.contains(.tasks), "the one-shot answered; the follow's block is still to come")
+        XCTAssertTrue(settled.contains(.questions), "Questions settles at its read")
+        f.stream?.yield(chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#]))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(settled.contains(.tasks), "a block without its done line doesn't settle")
+        f.stream?.yield(chunk([#"{"done":true}"#]))
+        try await until { settled.contains(.tasks) }
+        XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"])
+        XCTAssertFalse(settled.contains(.memory), "its block hasn't come")
+        live.cancel()
+        await live.value
+    }
+
+    /// #2184: a refused or failed follow leaves the one-shot answers final, a failed one included.
+    @MainActor
+    func testFailedFollowSettlesAtTheOneShot() async {
+        let f = Fake()   // follow nil: refused
+        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        f.replies["--memory"] = (Data(), 1)
+        var settled = Set<XrayTab>()
+        var failed = Set<XrayTab>()
+        await XrayLists.live(name: "refused", ops: [.ctl, .xray], over: f, failed: { failed.insert($0) }, settled: { settled.insert($0) }) { _, _ in }
+        XCTAssertEqual(settled, [.tasks, .memory, .schedules, .prompts, .refs, .questions], "every tab answered: all final")
+        XCTAssertTrue(failed.contains(.memory))
+    }
+
+    /// #2184: Agents and Shells settle at the first --ls-json answer, a failed one too; the cache doesn't.
+    @MainActor
+    func testSessionListsSettleAtTheFirstAnswer() async throws {
+        let f = Fake()
+        var settles = 0
+        let poll = Task { await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f, every: 0.02, settled: { settles += 1 }) { _, _ in } }
+        try await until { settles > 0 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        poll.cancel()
+        await poll.value
+        XCTAssertEqual(settles, 1, "once, at the first (failed) read")
     }
 
     /// #2181: `failed` fires for the tab whose read exited 1 only.

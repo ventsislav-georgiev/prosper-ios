@@ -123,10 +123,12 @@ enum XrayLists {
     /// (Prompts reads the corpus, which feeds Refs too).
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     settled: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        let each = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
-        await read(name: name, over: t, tabs: tabs, failed: failed, each: each)
+        let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
+        // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0) }, each: { shown($0, $1); settled($0) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
@@ -269,32 +271,61 @@ enum XrayLists {
     /// stream"). #2118: their one-shot reads run alongside, so they show before the snapshot ends
     /// and stand in when the follow is refused; once the follow delivered a tab, a late one-shot
     /// result for it is dropped. Cancelling this task ends the follow (0x34).
+    /// #2184: `settled` tells when a tab's list is final for this opening: Prompts, Refs and Questions
+    /// at their read's answer (list or failure); Tasks, Memory and Schedules at the follow's block (README:
+    /// every requested block comes whole, header to `done`, after every snapshot, `source: "none"` when
+    /// the session has no corpus), or at their one-shot answer once the follow ended, failed or was
+    /// refused (a dch before the stream exits 2). A later dch completeness marker settles here too.
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     settled: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let each = await cached(name, t, Set(XrayTab.allCases), each)
-        let byFollow = Followed()
+        let s = Followed()
         async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions]),
-                                    failed: { tab in if !byFollow.tabs.contains(tab) { failed(tab) } }) { tab, items in
-            if !byFollow.tabs.contains(tab) { each(tab, items) }
+                                    failed: { tab in
+            guard !s.tabs.contains(tab) else { return }
+            failed(tab)
+            if s.answered(tab) { settled(tab) }
+        }) { tab, items in
+            guard !s.tabs.contains(tab) else { return }
+            each(tab, items)
+            if s.answered(tab) { settled(tab) }
         }
         var f = XrayFollow()
         do {
             for try await chunk in t.ctlStream(argv: ["--xray", name, "--json", "--follow", "--tasks", "--memory", "--schedules"]) {
                 for tab in f.feed(chunk) {
                     let items = f.items(tab)
-                    await MainActor.run { byFollow.tabs.insert(tab); each(tab, items) }
+                    await MainActor.run { s.tabs.insert(tab); each(tab, items); settled(tab) }
                 }
             }
         } catch {
             log.error("xray follow failed: \(error, privacy: .public)")
         }
+        // #2184: the follow is over: a followed tab it never delivered rests on its one-shot answer.
+        await MainActor.run {
+            s.ended = true
+            for tab in followed where s.once.contains(tab) && !s.tabs.contains(tab) { settled(tab) }
+        }
         await once
     }
 
-    /// #2118: the tabs the follow has delivered (main actor, like `each`).
-    @MainActor private final class Followed { var tabs = Set<XrayTab>(); nonisolated init() {} }
+    /// #2118: the tabs the follow has delivered (main actor, like `each`). #2184: and the ones a
+    /// one-shot read answered, and whether the follow is over.
+    @MainActor private final class Followed {
+        var tabs = Set<XrayTab>()
+        var once = Set<XrayTab>()
+        var ended = false
+        nonisolated init() {}
+
+        /// #2184: notes a one-shot answer; true when it settles the tab (the follow doesn't carry it or is over).
+        func answered(_ tab: XrayTab) -> Bool {
+            once.insert(tab)
+            return !XrayLists.followed.contains(tab) || ended
+        }
+    }
 
     // MARK: - Agents and Shells (#2082)
 
@@ -303,10 +334,12 @@ enum XrayLists {
     /// until cancelled. Only over ctl; a failed read keeps the lists shown.
     static func sessionLists(name: String, ops: Set<SessionVerb>, over t: SessionTransport, every: TimeInterval = 5,
                              failed: @escaping @MainActor () -> Void = {},
+                             settled: @escaping @MainActor () -> Void = {},
                              each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl) else { return }
         let each = await cached(name, t, [.agents, .shells], each)
         var ok = false   // #2175: `failed` only until a read succeeds; then the last good lists stay
+        var told = false   // #2184: the first answer (list or failure) settles both tabs; the cache doesn't
         while !Task.isCancelled {
             if let d = await XrayCorpus.read(t, ["--ls-json"]), let got = sessionLists(d, name: name) {
                 ok = true
@@ -315,6 +348,7 @@ enum XrayLists {
             } else if !ok {
                 await failed()
             }
+            if !told, !Task.isCancelled { told = true; await settled() }
             try? await Task.sleep(nanoseconds: UInt64(every * 1e9))
         }
     }
