@@ -232,7 +232,7 @@ final class XrayListsTests: XCTestCase {
         XCTAssertFalse(XrayDetailView.showsTitle(multi), "a multi-line prompt: its title has spaces where the body has newlines")
         XCTAssertTrue(XrayDetailView.showsTitle(try XCTUnwrap(XrayLists.decode(.schedules, lines([scheduleRow])).first)), "short schedule: no body")
         XCTAssertTrue(XrayDetailView.showsTitle(try XCTUnwrap(XrayLists.decode(.memory, lines([memoryRow])).first)), "memory title is a name")
-        XCTAssertNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "questions keep their flow")
+        XCTAssertNotNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "#2178: questions have details")
     }
 
     // dch 1.211.0: "description" follows "note"; "cut" follows it when the 16 KB cap hit.
@@ -291,7 +291,8 @@ final class XrayListsTests: XCTestCase {
             #"{"question":{"id":"OQ-4","title":42}}"#,
             #"{"done":true,"count":1,"dropped":0}"#,
         ])
-        XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN", key: "OQ-3")])
+        XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN", key: "OQ-3",
+                                                                    info: XrayInfo(fields: [F(label: "ID", value: "OQ-3"), F(label: "Status", value: "OPEN"), F(label: "Note", value: "asked in review")]))])
     }
 
     func testDecodeMemory() {
@@ -681,6 +682,42 @@ final class XrayListsTests: XCTestCase {
         let no = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(no.ok, false)
         XCTAssertEqual(no.text, "Not answered: not_open: answered elsewhere")
+    }
+
+    // MARK: #2178 question details
+
+    func testQuestionDecodeOpenAndAnswered() throws {
+        let open = #"{"question":{"id":"OQ-9","title":"Which way?","status":"pending","label":"OPEN","note":"first part","created":"2026-11-14T07:01:02Z","updated":"2026-11-15T07:01:02Z","options":["A","  B ","","C\u0007"],"recommended":"B","asker":"api"}}"#
+        let done = #"{"question":{"id":"OQ-8","title":"Done one","status":"done","label":"ANSWERED","note":"Go with A","created":"2026-11-14T07:01:02Z","updated":"2026-11-15T07:01:02Z","options":["A"],"asker":"api"}}"#
+        let got = XrayLists.decode(.questions, lines([open, done]))
+        XCTAssertEqual(got[0].info, XrayInfo(fields: [F(label: "ID", value: "OQ-9"), F(label: "Status", value: "OPEN"), F(label: "Asked by", value: "api"),
+                                                      F(label: "Asked", value: when("2026-11-14T07:01:02Z")), F(label: "Note", value: "first part")],
+                                             options: ["A", "B", "C"], recommended: "B"))
+        XCTAssertEqual(got[1].info, XrayInfo(fields: [F(label: "ID", value: "OQ-8"), F(label: "Status", value: "ANSWERED"), F(label: "Asked by", value: "api"),
+                                                      F(label: "Asked", value: when("2026-11-14T07:01:02Z")), F(label: "Answered", value: when("2026-11-15T07:01:02Z")),
+                                                      F(label: "Ruling", value: "Go with A")], options: ["A"]))
+        let body = XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-1","title":"T","status":"pending","label":"OPEN","note":"n","description":"Whole body","cut":true}}"#]))
+        XCTAssertEqual(body[0].info?.body, "Whole body\n…")
+        XCTAssertFalse(body[0].info?.fields.contains { $0.label == "Note" } ?? true)
+    }
+
+    func testSuggestionOrder() {
+        typealias S = XrayInfo.Suggestion
+        XCTAssertEqual(XrayInfo.suggestions(options: ["A", "B", "C"], recommended: " B "),
+                       [S(text: "B", recommended: true), S(text: "A", recommended: false), S(text: "C", recommended: false)])
+        XCTAssertEqual(XrayInfo.suggestions(options: ["A", "B"], recommended: "Neither"),
+                       [S(text: "Neither", recommended: true), S(text: "A", recommended: false), S(text: "B", recommended: false)])
+        XCTAssertEqual(XrayInfo.suggestions(options: ["A", "B"], recommended: nil),
+                       [S(text: "A", recommended: false), S(text: "B", recommended: false)])
+    }
+
+    func testSendableRefusesControlCharacters() {
+        func ok(_ s: String) -> Bool { XrayAnswer(qid: "OQ-1", text: s).sendable }
+        XCTAssertTrue(ok("a\nb\tc"))
+        XCTAssertFalse(ok("a\rb"))
+        XCTAssertFalse(ok("a\u{0085}b"))
+        XCTAssertFalse(ok("a\u{7f}"))
+        XCTAssertFalse(ok("a\u{1b}"))
     }
 
     // MARK: #2126 field rows never truncate

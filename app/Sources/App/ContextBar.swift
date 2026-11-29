@@ -354,24 +354,16 @@ struct XrayDrawer: View {
     /// #2097: a question row; Answer opens a field under it, Send asks before anything goes out,
     /// and the result stays under the row.
     @ViewBuilder private func question(_ item: XrayItem) -> some View {
-        XrayRow(item: item)
+        // #2178: a tap opens the details with the suggested answers.
+        NavigationLink {
+            XrayQuestionView(name: session.name, item: item, transport: transport) {
+                guard let transport else { return }
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions]) { lists[$0] = $1 }
+            }
+        } label: { XrayRow(item: item) }
         if let qid = item.key, transport != nil {
             if let a = answer, a.qid == qid {
-                switch a.phase {
-                case .editing, .confirming:
-                    TextField("Answer", text: Binding(get: { answer?.text ?? "" }, set: { answer?.text = $0 }), axis: .vertical)
-                        .lineLimit(1...6)
-                    HStack {
-                        Button("Cancel", role: .cancel) { answer = nil }
-                        Spacer()
-                        Button("Send…") { answer?.review() }.disabled(!a.sendable)
-                    }
-                    .buttonStyle(.borderless)
-                case .sending:
-                    ProgressView()
-                case .done(let ok, let text):
-                    Text(verbatim: text).foregroundStyle(ok ? Color.secondary : Color.red)
-                }
+                XrayAnswerEditor(answer: $answer)
             } else {
                 Button("Answer") { answer = XrayAnswer(qid: qid) }
             }

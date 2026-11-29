@@ -26,6 +26,21 @@ struct XrayInfo: Hashable {
     var fields: [Field] = []
     var body: String? = nil
     var chapter: String? = nil
+    /// #2178: a question's suggested answers and the one dch recommends.
+    var options: [String] = []
+    var recommended: String? = nil
+
+    struct Suggestion: Hashable { let text: String; let recommended: Bool }
+
+    /// #2178: the suggested answers, the recommended first. A recommendation equal to an option
+    /// (trimmed) moves that option up; any other shows as its own first row.
+    static func suggestions(options: [String], recommended: String?) -> [Suggestion] {
+        func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let r = recommended.map(trim), !r.isEmpty else { return options.map { Suggestion(text: $0, recommended: false) } }
+        let first = options.first { trim($0) == r } ?? r
+        return [Suggestion(text: first, recommended: true)] + options.filter { trim($0) != r }.map { Suggestion(text: $0, recommended: false) }
+    }
+    var suggestions: [Suggestion] { Self.suggestions(options: options, recommended: recommended) }
 }
 
 /// #2083: the drawer's tabs, in their order. Pull requests come from the list's meta; the rest
@@ -202,15 +217,27 @@ enum XrayLists {
         }
         let pairs: [(String, String?)]
         var body: String?
+        var options: [String] = []
+        var recommended: String?
         switch tab {
-        case .tasks:
-            let blocked = (o["blocked_by"] as? [Any])?.compactMap { $0 as? String }.map(SessionMeta.plain).filter { !$0.isEmpty }
+        case .tasks, .questions:
             // dch 1.211.0: the whole description (up to 16 KB; "cut" when longer). The note is its
             // first line, so it shows only without a body. An older dch sends no description.
             if let d = o["description"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {   // whitespace only: no body
                 let b = XrayCorpus.block(d, cap: 16_384)
                 body = SessionMeta.isTrue(o["cut"]) ? b + "\n…" : b
             }
+            if tab == .questions {
+                // #2178: an answered question's note is its ruling.
+                let answered = ["done", "dropped", "completed", "deleted"].contains(o["status"] as? String ?? "")
+                pairs = [("ID", s("id")), ("Status", s("label") ?? s("status")), ("Asked by", s("asker")), ("Asked", date("created")),
+                         ("Answered", answered ? date("updated") : nil),
+                         (answered ? "Ruling" : "Note", answered || body == nil ? s("note") : nil)]
+                options = (o["options"] as? [Any])?.compactMap { ($0 as? String).map { SessionMeta.plain($0).trimmingCharacters(in: .whitespaces) } }.filter { !$0.isEmpty } ?? []
+                recommended = s("recommended")
+                break
+            }
+            let blocked = (o["blocked_by"] as? [Any])?.compactMap { $0 as? String }.map(SessionMeta.plain).filter { !$0.isEmpty }
             pairs = [("ID", s("id")), ("Status", s("label") ?? s("status")), ("Note", body == nil ? s("note") : nil),
                      ("Blocked by", blocked.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }),
                      ("Created", date("created")), ("Updated", date("updated"))]
@@ -223,12 +250,13 @@ enum XrayLists {
                      ("Fires", (o["fires"] as? Int).map { SessionMeta.count($0) }), ("Created", date("created"))]
             // The title holds the first 200 characters: a longer prompt shows whole.
             body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title ? nil : $0 }
-        case .prs, .agents, .shells, .prompts, .questions, .refs, .search:
+        case .prs, .agents, .shells, .prompts, .refs, .search:
             return nil
         }
         return XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } },
                         body: body.flatMap { $0.isEmpty ? nil : $0 },
-                        chapter: (o["chapter"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+                        chapter: (o["chapter"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                        options: options, recommended: recommended)
     }
 
     private static let iso = ISO8601DateFormatter()
@@ -400,7 +428,12 @@ struct XrayAnswer: Equatable {
 
     /// dch's rule: 1 to 4000 bytes, not only blanks (the host checks the rest again).
     var sendable: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 4000
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 4000 && !hasControl
+    }
+
+    /// #2178: the Mac and dch reject any control character but LF and tab ("bad answer").
+    var hasControl: Bool {
+        text.unicodeScalars.contains { ($0.value < 0x20 && $0 != "\n" && $0 != "\t") || $0.value == 0x7f || (0x80...0x9f).contains($0.value) }
     }
 
     mutating func review() { if phase == .editing, sendable { phase = .confirming } }

@@ -322,3 +322,115 @@ struct XrayDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
+/// #2178: the answer field of a question (row or detail view): edit, Send… (confirmed by the
+/// owner's dialog), the sending spinner and the result; says why Send… is off for control characters.
+struct XrayAnswerEditor: View {
+    @Binding var answer: XrayAnswer?
+
+    var body: some View {
+        if let a = answer {
+            switch a.phase {
+            case .editing, .confirming:
+                TextField("Answer", text: Binding(get: { answer?.text ?? "" }, set: { answer?.text = $0 }), axis: .vertical)
+                    .lineLimit(1...6)
+                if a.hasControl {
+                    Text("Remove control characters").font(.footnote).foregroundStyle(.red)
+                }
+                HStack {
+                    Button("Cancel", role: .cancel) { answer = nil }
+                    Spacer()
+                    Button("Send…") { answer?.review() }.disabled(!a.sendable)
+                }
+                .buttonStyle(.borderless)
+            case .sending:
+                ProgressView()
+            case .done(let ok, let text):
+                Text(verbatim: text).foregroundStyle(ok ? Color.secondary : Color.red)
+            }
+        }
+    }
+}
+
+/// #2178: a question's details: title, fields, text, suggested answers (the recommended first) and,
+/// while open with a transport, the answer field; a suggestion fills it, Send… still asks first.
+struct XrayQuestionView: View {
+    let name: String
+    let item: XrayItem
+    let transport: SessionTransport?
+    let reload: () async -> Void
+    @State private var answer: XrayAnswer?
+    @Environment(\.openURL) private var openURL
+
+    private var confirming: Binding<Bool> {
+        Binding(get: { answer?.phase == .confirming },
+                set: { if !$0, answer?.phase == .confirming { answer?.phase = .editing } })
+    }
+
+    private func send(_ argv: [String]) {
+        guard let transport else { return }
+        answer?.phase = .sending
+        Task {
+            let r = await XrayLists.answer(argv, over: transport)
+            answer?.phase = .done(ok: r.ok, text: r.text)
+            if r.ok { await reload() }
+        }
+    }
+
+    private func fill(_ text: String) {
+        guard let qid = item.key else { return }
+        switch answer?.phase {
+        case .sending, .confirming: return
+        default: answer = XrayAnswer(qid: qid, text: text)
+        }
+    }
+
+    var body: some View {
+        let info = item.info
+        let canAnswer = item.open && item.key != nil && transport != nil
+        List {
+            Section { Text(verbatim: item.title).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            if let fields = info?.fields, !fields.isEmpty {
+                Section { ForEach(fields, id: \.self) { XrayFieldRow(field: $0) } }
+            }
+            if let body = info?.body {
+                Section { Text(verbatim: body).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            }
+            if let s = info?.suggestions, !s.isEmpty {
+                Section("Suggested answers") {
+                    ForEach(s, id: \.self) { sug in
+                        let row = HStack(alignment: .firstTextBaseline) {
+                            Text(verbatim: sug.text).frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if sug.recommended { Text("Recommended").font(.caption.weight(.semibold)).foregroundStyle(.green) }
+                        }
+                        let label = sug.recommended ? "Recommended: \(sug.text)" : sug.text
+                        if canAnswer {
+                            Button { fill(sug.text) } label: { row }.buttonStyle(.plain).accessibilityLabel(label)
+                        } else {
+                            row.accessibilityElement(children: .combine).accessibilityLabel(label)
+                        }
+                    }
+                }
+            }
+            if canAnswer, let qid = item.key {
+                Section {
+                    if answer != nil {
+                        XrayAnswerEditor(answer: $answer)
+                    } else {
+                        Button("Answer") { answer = XrayAnswer(qid: qid) }
+                    }
+                }
+            }
+            if let url = item.url { Button("Open link") { openURL(url) } }
+        }
+        .navigationTitle(Text(verbatim: String(item.title.prefix(40))))
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Send this answer to \(name)?", isPresented: confirming, titleVisibility: .visible) {
+            if let argv = answer?.argv(name: name) { Button("Send") { send(argv) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(verbatim: answer?.text ?? "")
+        }
+    }
+}
