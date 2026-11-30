@@ -14,12 +14,64 @@ struct XrayItem: Hashable {
     var info: XrayInfo? = nil
     /// #2134: a question still open or a schedule still active (the bar counts these); true for the rest.
     var open = true
-
-    /// #2139: open rows first, the rest after them; each keeps its order.
-    static func openFirst(_ items: [XrayItem]) -> [XrayItem] { items.filter(\.open) + items.filter { !$0.open } }
+    /// #2242: a task's status as dch sends it (pending, active, done, dropped), for its group; nil off Tasks.
+    var status: String? = nil
+    /// #2242: the Tasks list's name, its header's `title` (a tasks_command's "<name> ledger"), on each task row.
+    var list: String? = nil
 
     /// #2179: Schedules lists only the pending rows (fired, deleted, expired, ended ones are dropped); other tabs as sent.
     static func shown(_ tab: XrayTab, _ items: [XrayItem]) -> [XrayItem] { tab == .schedules ? items.filter(\.open) : items }
+
+    /// #2242: one group of a list tab. `title` nil: no header, its rows always shown. `folds`: the
+    /// header is a disclosure, open at first when `defaultOpen` (Questions' "Open" header never folds).
+    struct Group: Equatable {
+        let title: String?
+        let count: Int
+        let defaultOpen: Bool
+        let folds: Bool
+        let items: [XrayItem]
+    }
+
+    /// #2242 (the Mac's #2227/#2230/#2232/#2240): Questions: "Open", then "Answered" (folded);
+    /// Tasks: "In progress" (open), "Pending", "Done", "Dropped" (folded), by dch's status, any other
+    /// word in Pending as dch's README says. Empty groups go. A lone group whose count is the tab's
+    /// (open questions; all tasks) has no header. Other tabs: one headerless group.
+    static func groups(_ tab: XrayTab, _ items: [XrayItem]) -> [Group] {
+        let rows = shown(tab, items)
+        let parts: [(String, Bool, Bool, [XrayItem])]
+        let tabCount: Int
+        switch tab {
+        case .questions:
+            let open = rows.filter(\.open)
+            parts = [("Open", true, false, open), ("Answered", false, true, rows.filter { !$0.open })]
+            tabCount = open.count
+        case .tasks:
+            func of(_ words: Set<String>) -> [XrayItem] { rows.filter { words.contains($0.status ?? "") } }
+            let known: Set<String> = ["active", "in_progress", "done", "completed", "dropped", "deleted"]
+            parts = [("In progress", true, true, of(["active", "in_progress"])),
+                     ("Pending", false, true, rows.filter { !known.contains($0.status ?? "") }),
+                     ("Done", false, true, of(["done", "completed"])), ("Dropped", false, true, of(["dropped", "deleted"]))]
+            tabCount = rows.count
+        default:
+            return rows.isEmpty ? [] : [Group(title: nil, count: rows.count, defaultOpen: true, folds: false, items: rows)]
+        }
+        let full = parts.filter { !$0.3.isEmpty }
+        if full.count == 1, full[0].3.count == tabCount {
+            return [Group(title: nil, count: tabCount, defaultOpen: true, folds: false, items: full[0].3)]
+        }
+        return full.map { Group(title: $0.0, count: $0.3.count, defaultOpen: $0.1, folds: $0.2, items: $0.3) }
+    }
+
+    /// #2242 (#2227): a Tasks header title "<name> ledger" reads as a "Ledger" label and the name;
+    /// any other title is the label alone; nil without one.
+    static func heading(_ title: String?) -> (label: String, name: String?)? {
+        guard let t = title?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return nil }
+        if t.lowercased().hasSuffix(" ledger") {
+            let name = t.dropLast(7).trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { return ("Ledger", name) }
+        }
+        return (t, nil)
+    }
 }
 
 /// #2119: one row's details: labelled fields (no empty ones), a full text, and the chapter it
@@ -181,6 +233,12 @@ enum XrayLists {
                   let item = item(tab, o) else { continue }
             out.append(item)
         }
+        // #2242: the header's `title` names the Tasks list; each row carries it.
+        if tab == .tasks, let first = stdout.split(separator: UInt8(ascii: "\n")).first,
+           let h = (try? JSONSerialization.jsonObject(with: Data(first))) as? [String: Any], h["schema"] != nil,
+           let title = h["title"] as? String {
+            for i in out.indices { out[i].list = SessionMeta.plain(title) }
+        }
         return out
     }
 
@@ -207,7 +265,7 @@ enum XrayLists {
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
                         key: tab == .questions ? o["id"] as? String : nil,
                         url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
-                        info: info(tab, o, title: title), open: open)
+                        info: info(tab, o, title: title), open: open, status: tab == .tasks ? status : nil)
     }
 
     /// #2134: the bar's count of open questions or pending schedules; nil when the list wasn't read.
@@ -498,6 +556,7 @@ struct XrayFollow {
     private var rows: [XrayTab: [[String: Any]]] = [:]
     private var open: XrayTab?
     private var partial = Set<XrayTab>()   // #2187: the tabs whose last block header said `partial: true`
+    private var titles: [XrayTab: String] = [:]   // #2242: each block header's `title`
     private var line = Data()
     private var skipping = false
     /// A first block arrived: the stream carries the lists.
@@ -525,7 +584,8 @@ struct XrayFollow {
     func isPartial(_ tab: XrayTab) -> Bool { partial.contains(tab) }
 
     func items(_ tab: XrayTab) -> [XrayItem] {
-        Array((rows[tab] ?? []).lazy.compactMap { XrayLists.item(tab, $0) }.prefix(XrayLists.maxRows))
+        let list = tab == .tasks ? titles[tab].map(SessionMeta.plain) : nil   // #2242
+        return Array((rows[tab] ?? []).lazy.compactMap { XrayLists.item(tab, $0) }.prefix(XrayLists.maxRows)).map { var i = $0; i.list = list; return i }
     }
 
     private mutating func apply(_ line: Data) -> XrayTab? {
@@ -535,6 +595,7 @@ struct XrayFollow {
             if let open {
                 rows[open] = []; started = true
                 if o["partial"] as? Bool == true { partial.insert(open) } else { partial.remove(open) }   // #2187
+                titles[open] = o["title"] as? String
             }
             return open
         }

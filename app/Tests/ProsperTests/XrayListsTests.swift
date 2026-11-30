@@ -5,16 +5,73 @@ import SwiftUI
 
 /// #2083: the ctl client (0x30 → 0x31… 0x33), the `xray` gate and the drawer's four list tabs.
 final class XrayListsTests: XCTestCase {
-    func testOpenFirstKeepsOrderWithinGroups() {
-        let a = XrayItem(title: "a", detail: "", open: false), b = XrayItem(title: "b", detail: ""),
-            c = XrayItem(title: "c", detail: "", open: false), d = XrayItem(title: "d", detail: "")
-        XCTAssertEqual(XrayItem.openFirst([a, b, c, d]).map(\.title), ["b", "d", "a", "c"])
-        XCTAssertEqual(XrayItem.openFirst([]), [])
+    func testShownSchedulesPendingOnly() {
         // #2179: Schedules keeps pending rows only; Questions keep answered ones.
         let p = XrayItem(title: "p", detail: "", open: true), f = XrayItem(title: "f", detail: "", open: false)
         XCTAssertEqual(XrayItem.shown(.schedules, [f, p, f]).map(\.title), ["p"])
         XCTAssertEqual(XrayItem.shown(.schedules, [f, f]), [])
         XCTAssertEqual(XrayItem.shown(.questions, [f, p]).map(\.title), ["f", "p"])
+    }
+
+    /// #2242: Questions: open (headerless when alone), then "Answered" folded; each keeps its order.
+    func testQuestionGroups() {
+        let a = XrayItem(title: "a", detail: "", open: false), b = XrayItem(title: "b", detail: ""),
+            c = XrayItem(title: "c", detail: "", open: false), d = XrayItem(title: "d", detail: "")
+        let g = XrayItem.groups(.questions, [a, b, c, d])
+        XCTAssertEqual(g.map(\.title), ["Open", "Answered"])
+        XCTAssertEqual(g.map(\.count), [2, 2])
+        XCTAssertEqual(g.map(\.defaultOpen), [true, false])
+        XCTAssertEqual(g.map(\.folds), [false, true], "Answered is the disclosure; Open is a plain header")
+        XCTAssertEqual(g.map { $0.items.map(\.title) }, [["b", "d"], ["a", "c"]])
+        let lone = XrayItem.groups(.questions, [b, d])
+        XCTAssertEqual(lone, [XrayItem.Group(title: nil, count: 2, defaultOpen: true, folds: false, items: [b, d])], "lone open group: the tab's count, no header")
+        let answered = XrayItem.groups(.questions, [a, c])
+        XCTAssertEqual(answered.map(\.title), ["Answered"], "0 open: the answered group's count isn't the tab's, so it keeps its header")
+        XCTAssertEqual(answered.first?.defaultOpen, false)
+        XCTAssertEqual(XrayItem.groups(.questions, []), [])
+    }
+
+    /// #2242 (#2240): Tasks by status: In progress open, Pending/Done/Dropped folded, in that order; unknown words are Pending.
+    func testTaskGroups() {
+        func t(_ title: String, _ status: String?) -> XrayItem { XrayItem(title: title, detail: "", status: status) }
+        let rows = [t("d1", "done"), t("p1", "pending"), t("a1", "active"), t("x1", "dropped"), t("p2", "PARKED"),
+                    t("a2", "in_progress"), t("d2", "completed"), t("x2", "deleted"), t("p3", nil)]
+        let g = XrayItem.groups(.tasks, rows)
+        XCTAssertEqual(g.map(\.title), ["In progress", "Pending", "Done", "Dropped"])
+        XCTAssertEqual(g.map(\.count), [2, 3, 2, 2])
+        XCTAssertEqual(g.map(\.defaultOpen), [true, false, false, false])
+        XCTAssertEqual(g.map(\.folds), [true, true, true, true])
+        XCTAssertEqual(g.map { $0.items.map(\.title) }, [["a1", "a2"], ["p1", "p2", "p3"], ["d1", "d2"], ["x1", "x2"]])
+        // A lone group holds the tab's count: no header, always open, whichever status.
+        for s in ["pending", "done", "active"] {
+            let lone = XrayItem.groups(.tasks, [t("a", s), t("b", s)])
+            XCTAssertEqual(lone.map(\.title), [nil]); XCTAssertEqual(lone.first?.defaultOpen, true); XCTAssertEqual(lone.first?.folds, false)
+        }
+        XCTAssertEqual(XrayItem.groups(.tasks, [t("a", "active"), t("b", "done")]).map(\.title), ["In progress", "Done"], "empty groups go")
+        // Other tabs: one headerless group; Schedules keeps pending rows only.
+        let m = XrayItem(title: "m", detail: "")
+        XCTAssertEqual(XrayItem.groups(.memory, [m]).map(\.title), [nil])
+        XCTAssertEqual(XrayItem.groups(.schedules, [XrayItem(title: "f", detail: "", open: false)]), [])
+    }
+
+    /// #2242 (#2227): the Tasks header's `title` reaches the rows (read and follow); "<name> ledger" reads as "Ledger" + name.
+    func testTasksListTitle() {
+        let d = lines([#"{"schema":1,"block":"tasks","source":"command","title":"dch ledger","partial":false}"#,
+                       #"{"task":{"id":"1","title":"T","status":"PARKED"}}"#, #"{"done":true}"#])
+        XCTAssertEqual(XrayLists.decode(.tasks, d).first?.list, "dch ledger")
+        XCTAssertEqual(XrayLists.decode(.tasks, d).first?.status, "PARKED")
+        XCTAssertNil(XrayLists.decode(.tasks, lines([#"{"schema":1,"block":"tasks","title":null}"#, #"{"task":{"title":"T"}}"#])).first?.list)
+        var f = XrayFollow()
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks","title":"dch ledger"}"#, #"{"task":{"id":"1","title":"T"}}"#, #"{"done":true}"#]))
+        XCTAssertEqual(f.items(.tasks).first?.list, "dch ledger")
+        _ = f.feed(chunk([#"{"schema":1,"block":"tasks","title":null}"#, #"{"task":{"id":"1","title":"T"}}"#, #"{"done":true}"#]))
+        XCTAssertNil(f.items(.tasks).first?.list, "a later block without a title clears it")
+        XCTAssertEqual(XrayItem.heading("dch ledger")?.label, "Ledger")
+        XCTAssertEqual(XrayItem.heading("dch ledger")?.name, "dch")
+        XCTAssertEqual(XrayItem.heading("GitHub issues")?.label, "GitHub issues")
+        XCTAssertNil(XrayItem.heading("GitHub issues")?.name)
+        XCTAssertNil(XrayItem.heading(" ledger")?.name)
+        XCTAssertNil(XrayItem.heading(nil)); XCTAssertNil(XrayItem.heading("  "))
     }
 
     private var listeners: [NWListener] = []

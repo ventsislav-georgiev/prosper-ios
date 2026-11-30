@@ -198,6 +198,7 @@ struct XrayDrawer: View {
     @State private var hits: [XrayItem]?
     @State private var searchFailed = false
     @State private var answer: XrayAnswer?
+    @State private var folds: [String: Bool] = [:]   // #2242: "<tab>/<group>" opened or shut this drawer run; never stored
     @Environment(\.openURL) private var openURL
 
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
@@ -379,18 +380,40 @@ struct XrayDrawer: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func listSection(_ tab: XrayTab) -> some View {
-        Section {
-            // #2139: the bar counts open rows only: those first, the rest dimmed, the placeholder above them.
-            let items = XrayItem.openFirst(XrayItem.shown(tab, lists[tab] ?? []))
-            // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
-            let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
-            let note = Self.listNote(tab: tab, rows: !items.isEmpty, final: noReads || settled.contains(tab),
-                                     unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab))
-            if note == .updating { Self.noteView(note) }
-            if tab == .questions, note == .none || note == .cut, !items[0].open { Self.placeholder(tab) }
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                Group {
+    /// #2242 (#2227): Tasks named by its header ("<name> ledger") shows "Ledger" and the name over its rows.
+    @ViewBuilder private func listSection(_ tab: XrayTab) -> some View {
+        if tab == .tasks, let h = XrayItem.heading(lists[tab]?.first?.list) {
+            Section { listRows(tab) } header: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: h.label).font(.caption).foregroundStyle(.secondary)
+                    if let name = h.name { Text(verbatim: name).font(.subheadline.weight(.medium)).foregroundStyle(.primary) }
+                }
+                .textCase(nil)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel([h.label, h.name].compactMap { $0 }.joined(separator: ", "))
+            }
+        } else {
+            Section { listRows(tab) }
+        }
+    }
+
+    @ViewBuilder private func listRows(_ tab: XrayTab) -> some View {
+        // #2242: grouped as the Mac's drawer: Questions open then Answered, Tasks by status (XrayItem.groups).
+        let groups = XrayItem.groups(tab, lists[tab] ?? [])
+        // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
+        let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
+        let note = Self.listNote(tab: tab, rows: !groups.isEmpty, final: noReads || settled.contains(tab),
+                                 unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab))
+        if note == .updating { Self.noteView(note) }
+        // #2139: no open question: the placeholder above the answered ones.
+        if tab == .questions, note == .none || note == .cut, let g = groups.first, g.items.first?.open == false { Self.placeholder(tab) }
+        ForEach(groups, id: \.title) { g in
+            let key = "\(tab.rawValue)/\(g.title ?? "")"
+            let shown = !g.folds || (folds[key] ?? g.defaultOpen)
+            if let title = g.title { groupHeader(title, count: g.count, folds: g.folds, open: shown) { folds[key] = !shown } }
+            if shown {
+                // Answered, Done and Dropped rows sit under their own header now: no longer dimmed.
+                ForEach(Array(g.items.enumerated()), id: \.offset) { _, item in
                     if tab == .questions {
                         question(item)
                     } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
@@ -401,14 +424,32 @@ struct XrayDrawer: View {
                         link(tab == .refs ? .refs : .prompts, item)
                     }
                 }
-                .opacity(item.open ? 1 : 0.5)
             }
-            // The answered question left the list on its reread: its result stays here.
-            if tab == .questions, let a = answer, case .done(let ok, let text) = a.phase,
-               !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
-                Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
-            }
-            if items.isEmpty || note == .cut { Self.noteView(note) }   // #2181/#2184: loading, failed, or answered empty
+        }
+        // The answered question left the list on its reread: its result stays here.
+        if tab == .questions, let a = answer, case .done(let ok, let text) = a.phase,
+           !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
+            Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
+        }
+        if groups.isEmpty || note == .cut { Self.noteView(note) }   // #2181/#2184: loading, failed, or answered empty
+    }
+
+    /// #2242: "<Title> <n>" over a group; a folding one is a button with a chevron and its state for VoiceOver.
+    @ViewBuilder private func groupHeader(_ title: String, count: Int, folds: Bool, open: Bool, toggle: @escaping () -> Void) -> some View {
+        let label = HStack(spacing: 6) {
+            if folds { Image(systemName: "chevron.right").imageScale(.small).rotationEffect(.degrees(open ? 90 : 0)) }
+            Text(verbatim: "\(title) \(SessionMeta.count(count))")
+            Spacer(minLength: 0)
+        }
+        .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+        if folds {
+            Button { withAnimation(.easeInOut(duration: 0.2)) { toggle() } } label: { label.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(title), \(count)")
+                .accessibilityValue(open ? "Expanded" : "Collapsed")
+                .accessibilityHint(open ? "Collapses the group" : "Expands the group")
+        } else {
+            label.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
         }
     }
 
