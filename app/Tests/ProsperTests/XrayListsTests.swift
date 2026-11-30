@@ -96,6 +96,10 @@ final class XrayListsTests: XCTestCase {
     func testFilterFooter() {
         XCTAssertEqual(XrayItem.filterFooter("a", shown: 3, total: 40), "3 of 40")
         XCTAssertEqual(XrayItem.filterFooter("a", shown: 0, total: 40), "0 of 40")
+        XCTAssertNil(XrayItem.filterFooter("a", shown: 0, total: 0))
+        XCTAssertEqual(XrayDrawer.prEmpty(meta: nil), "Pull requests unavailable")
+        var m = SessionMeta(); m.knownEmpty = true
+        XCTAssertEqual(XrayDrawer.prEmpty(meta: m), "No open pull requests")
         XCTAssertNil(XrayItem.filterFooter("", shown: 40, total: 40))
         XCTAssertNil(XrayItem.filterFooter("  ", shown: 40, total: 40))
     }
@@ -106,7 +110,7 @@ final class XrayListsTests: XCTestCase {
         let none = XrayDrawer.ListNote.text("No matches")
         XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .none, filtering: true, rows: true, matches: false), none)
         XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .updating, filtering: true, rows: true, matches: false), none)
-        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("No tasks"), filtering: true, rows: false, matches: false), none)
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("No tasks"), filtering: true, rows: false, matches: false), .text("No tasks"))   // #2257: empty tab keeps its note
         XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .loading, filtering: true, rows: false, matches: false), .loading)
         XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("Tasks unavailable"), filtering: true, rows: false, matches: false), .text("Tasks unavailable"))
         XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("No tasks"), filtering: false, rows: false, matches: false), .text("No tasks"))

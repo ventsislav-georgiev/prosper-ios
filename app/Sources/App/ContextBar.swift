@@ -292,11 +292,13 @@ struct XrayDrawer: View {
                 }
             }
         } else {
-            // #2184 shortcut: PRs come with the list row the drawer was opened from, and a nil meta also
-            // means a host without the kit, so "not arrived yet" can't be told apart: always final.
-            // Upgrade when the list row says whether its meta was read.
-            Self.placeholder(.prs)
+            // #2257: a nil meta is unknown (#2184), only a known-empty one says none.
+            Text(verbatim: Self.prEmpty(meta: session.meta)).foregroundStyle(.secondary)
         }
+    }
+
+    static func prEmpty(meta: SessionMeta?) -> String {
+        meta?.knownEmpty == true ? "No open pull requests" : "Pull requests unavailable"
     }
 
     /// #2134: an empty Agents or Inbox tab still shows, with a line saying so.
@@ -463,8 +465,7 @@ struct XrayDrawer: View {
     /// in place of the rows' notes or the tab's empty text; a spinner, "unavailable" or "incomplete" stays.
     static func filterNote(tab: XrayTab, note: ListNote, filtering: Bool, rows: Bool, matches: Bool) -> ListNote {
         guard filtering, !matches else { return note }
-        let empty = emptyText(tab: tab, unavailable: false).map(ListNote.text)
-        return rows || note == empty ? .text("No matches") : note
+        return rows ? .text("No matches") : note
     }
 
     /// #2253: the filter over a list tab (the Mac's): a field with a clear button, as the Search tab's field.
@@ -518,7 +519,7 @@ struct XrayDrawer: View {
         if let qid = item.key, transport != nil {
             if let a = answer, a.qid == qid {
                 XrayAnswerEditor(answer: $answer)
-            } else {
+            } else if item.open {   // #2257: answered and dropped rows have nothing to answer
                 Button("Answer") { answer = XrayAnswer(qid: qid) }
             }
         }

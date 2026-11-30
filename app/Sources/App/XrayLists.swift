@@ -94,9 +94,9 @@ struct XrayItem: Hashable {
         }
     }
 
-    /// #2253: the list footer while a filter is typed, "<shown> of <total>"; nil without a filter.
+    /// #2253: the list footer while a filter is typed, "<shown> of <total>"; nil without a filter or without rows (#2257).
     static func filterFooter(_ filter: String, shown: Int, total: Int) -> String? {
-        filterText(filter) == nil ? nil : "\(SessionMeta.count(shown)) of \(SessionMeta.count(total))"
+        filterText(filter) == nil || total == 0 ? nil : "\(SessionMeta.count(shown)) of \(SessionMeta.count(total))"
     }
 
     /// #2242 (#2227): a Tasks header title "<name> ledger" reads as a "Ledger" label and the name;
