@@ -33,6 +33,11 @@ struct TerminalScreen: View {
         _conn = StateObject(wrappedValue: SessionConnection(transport: transport, session: session, pastesImages: pastesImages))
     }
 
+    /// #2197: the one decision: claude and codex sessions only; a shell gets no bar and no drawer.
+    /// Follows the live row both ways, as the Mac does (a shell that starts claude gains the bar).
+    static func offersXray(_ s: DchSession?) -> Bool { s?.isAgent == true }
+    private var xray: Bool { Self.offersXray(live) }
+
     var body: some View {
         ZStack(alignment: .top) {
             TerminalHost(conn: conn, handle: handle)
@@ -44,8 +49,10 @@ struct TerminalScreen: View {
         }
         // #2081: the context bar is header, so the terminal starts under it.
         .safeAreaInset(edge: .top, spacing: 0) {
-            ContextBar(session: live, questions: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])),
-                       schedules: live.barSchedules(polled: XrayLists.openCount(inbox[.schedules]))) { handle.openDrawer($0, tab: $1) }
+            if xray {
+                ContextBar(session: live, questions: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])),
+                           schedules: live.barSchedules(polled: XrayLists.openCount(inbox[.schedules]))) { handle.openDrawer($0, tab: $1) }
+            }
         }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -98,8 +105,8 @@ struct TerminalScreen: View {
                                 device: SessionWatch.device) { live = $0 }
         }
         // #2134: the bar's open questions and active schedules, every 15 s into the drawer's cache.
-        .task {
-            guard ops.contains(.ctl), ops.contains(.xray) else { return }
+        .task(id: xray) {
+            guard xray, ops.contains(.ctl), ops.contains(.xray) else { return }
             while !Task.isCancelled {
                 // #2157: only the counts the list row doesn't carry; keep looping, a later row can drop a key.
                 let tabs = Self.inboxTabs(for: live)
@@ -113,6 +120,11 @@ struct TerminalScreen: View {
         .task(id: handle.drawerShown) {
             guard handle.drawerShown, let row = await Self.liveRow(session, over: transport), !Task.isCancelled else { return }
             live = row
+        }
+        .onAppear { handle.offersXray = xray }
+        .onChange(of: xray) { on in
+            handle.offersXray = on
+            if !on { handle.drawerShown = false }
         }
         .onAppear { conn.deliver(ShareInbox.take(for: session.name)) }   // Share › Prosper (#610)
         .onDisappear { conn.close() }
@@ -191,8 +203,11 @@ final class TermHandle: ObservableObject {
     private(set) var tab: XrayTab?
     private var keyboardBeforeDrawer = false
 
+    /// #2197: false for shells: no path opens the drawer. Set by the screen.
+    var offersXray = false
+
     func openDrawer(_ group: XrayGroup = .xray, tab: XrayTab? = nil) {
-        guard !drawerShown else { return }
+        guard offersXray, !drawerShown else { return }
         self.group = group
         self.tab = tab
         keyboardBeforeDrawer = keyboardShown

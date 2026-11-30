@@ -15,6 +15,10 @@ struct DchSession: Identifiable, Hashable {
     var agents: Int = 0
     /// #2155: the session's agent, "claude" or "codex" (the Mac list row's `agent`); nil = shell, unknown, or an older Mac.
     var agent: String? = nil
+    /// #2197: older hosts send no `agent`; a non-empty `claude_session_id` then means Claude (the Mac's AgentKind.of).
+    var claudeSessionId: String? = nil
+    /// #2197: claude or codex, not a shell.
+    var isAgent: Bool { agent == "claude" || agent == "codex" || !(claudeSessionId ?? "").isEmpty }
     var meta: SessionMeta? = nil     // PRs and tasks; nil draws the row as before
     /// #2081: running shells, once the Mac's list sends a `shells` count; nil until then, so none show.
     var shells: Int? = nil

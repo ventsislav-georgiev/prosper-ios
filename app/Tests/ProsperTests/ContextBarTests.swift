@@ -264,14 +264,36 @@ final class ContextBarTests: XCTestCase {
         XCTAssertTrue(XrayTab.allCases.allSatisfy { $0.segmentTitle.count <= 9 })
     }
 
+    /// #2197: claude and codex only; nil and anything unexpected get no bar and no drawer.
+    func testXrayOfferedForAgentSessionsOnly() {
+        func s(_ a: String?) -> DchSession { var x = DchSession(name: "t"); x.agent = a; return x }
+        XCTAssertTrue(TerminalScreen.offersXray(s("claude")))
+        XCTAssertTrue(TerminalScreen.offersXray(s("codex")))
+        XCTAssertFalse(TerminalScreen.offersXray(s(nil)))
+        XCTAssertFalse(TerminalScreen.offersXray(s("bash")))
+        XCTAssertFalse(TerminalScreen.offersXray(nil))
+        var o = s(nil); o.claudeSessionId = "abc"
+        XCTAssertTrue(TerminalScreen.offersXray(o), "older host: a claude session id means Claude")
+        o.claudeSessionId = ""
+        XCTAssertFalse(TerminalScreen.offersXray(o))
+        let rows = try? ProsperTransport.decodeList(Data(#"[{"name":"a","claude_session_id":"x"},{"name":"b","claude_session_id":""}]"#.utf8))
+        XCTAssertEqual(rows?.map { TerminalScreen.offersXray($0) }, [true, false])
+        let h = TermHandle()
+        h.openDrawer()
+        XCTAssertFalse(h.drawerShown, "a shell's handle never opens the drawer")
+        h.offersXray = true
+        h.openDrawer()
+        XCTAssertTrue(h.drawerShown)
+    }
+
     func testBarAndEdgeSwipeOpenTheDrawer() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        var live = DchSession(name: "t"); live.agents = 2
+        var live = DchSession(name: "t"); live.agents = 2; live.agent = "claude"
         let spy = SpyTransport()
         let host = UIHostingController(rootView: NavigationStack {
-            TerminalScreen(transport: spy, session: DchSession(name: "t"), live: live)
+            TerminalScreen(transport: spy, session: live, live: live)
         })
         window.rootViewController = host
         window.makeKeyAndVisible()
