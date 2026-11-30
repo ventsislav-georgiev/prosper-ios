@@ -771,7 +771,8 @@ final class KeyboardToolbarTests: XCTestCase {
         let (window, bar, kb) = try shown(at: .large)
         let control = try XCTUnwrap(Self.pasteControls(try XCTUnwrap(bar.toolbar)).first)
         // The control learns its size from the system a runloop turn after it's shown.
-        let deadline = Date() + 2
+        // #2190: 10 s cap, not 2: a loaded full suite (memory pressure) once took longer; the poll ends as soon as it's sized.
+        let deadline = Date() + 10
         while control.intrinsicContentSize.height == 0, Date() < deadline { RunLoop.main.run(until: Date() + 0.05) }
         window.layoutIfNeeded()
         XCTAssertGreaterThan(control.intrinsicContentSize.height, 0)
