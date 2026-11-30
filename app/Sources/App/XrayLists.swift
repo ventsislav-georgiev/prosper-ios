@@ -392,7 +392,9 @@ enum XrayLists {
             // The title holds the first 200 characters: a longer prompt shows whole.
             // #2252: "cut" marks a prompt past dch's cap; it keeps its body and ends with "…".
             let cut = SessionMeta.isTrue(o["cut"])
-            body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title && !cut ? nil : $0 }.map { cut ? $0 + "\n…" : $0 }
+            // #2252 QA: dch sends up to 8 KiB, so the corpus' 4000 cap would cut a whole prompt; one "…" at most.
+            body = (o["prompt"] as? String).map { XrayCorpus.block($0, cap: 16_384) }.flatMap { $0 == title && !cut ? nil : $0 }
+                .map { cut && !$0.hasSuffix("\n…") ? $0 + "\n…" : $0 }
         case .prs, .agents, .shells, .prompts, .refs, .search:
             return nil
         }

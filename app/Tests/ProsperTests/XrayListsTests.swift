@@ -366,6 +366,12 @@ final class XrayListsTests: XCTestCase {
         func field(_ i: XrayInfo, _ l: String) -> String? { i.fields.first { $0.label == l }?.value }
         XCTAssertEqual(try row(#","cut":true"#).body, "go\n…", "cut keeps the body even when the title equals it")
         XCTAssertNil(try row("").body)
+        let long = (1...60).map { "line \($0) " + String(repeating: "x", count: 90) }.joined(separator: "\n")
+        let whole = try XCTUnwrap(XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"w","prompt":"\#(long.replacingOccurrences(of: "\n", with: "\\n"))"}}"#])).first?.info?.body)
+        XCTAssertEqual(whole, long, "a 5.8 K prompt under dch's 8 KiB cap shows whole, newlines kept, no …")
+        let huge = String(repeating: "y", count: 20_000)
+        let capped = try XCTUnwrap(XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"h","prompt":"\#(huge)","cut":true}}"#])).first?.info?.body)
+        XCTAssertTrue(capped.hasSuffix("y\n…"), "one … even when both caps hit")
         XCTAssertEqual(field(try row(#","jitter_s":1800"#), "Schedule"), "Every day at 12:37 PM · runs about 30 min later")
         XCTAssertEqual(field(try row(#","jitter_s":5400"#), "Schedule"), "Every day at 12:37 PM · runs about 1 h 30 min later")
         XCTAssertEqual(field(try row(#","jitter_s":30"#), "Schedule"), "Every day at 12:37 PM")
