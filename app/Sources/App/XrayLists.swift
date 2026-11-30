@@ -18,6 +18,8 @@ struct XrayItem: Hashable {
     var status: String? = nil
     /// #2242: the Tasks list's name, its header's `title` (a tasks_command's "<name> ledger"), on each task row.
     var list: String? = nil
+    /// #2255: a question's `updated ?? created`, to sort "Answered" newest first; nil off Questions.
+    var sortDate: Date? = nil
 
     /// #2179: Schedules lists only the pending rows (fired, deleted, expired, ended ones are dropped); other tabs as sent.
     static func shown(_ tab: XrayTab, _ items: [XrayItem]) -> [XrayItem] { tab == .schedules ? items.filter(\.open) : items }
@@ -43,7 +45,14 @@ struct XrayItem: Hashable {
         switch tab {
         case .questions:
             let open = rows.filter(\.open)
-            parts = [("Open", true, false, open), ("Answered", false, true, rows.filter { !$0.open })]
+            // #2255 (the Mac's questionGroups): Answered = done/completed, newest first, undated last in order;
+            // Dropped = dropped/deleted, plain header, only when any.
+            // Every closed question that is not dropped is Answered, so no status word ever loses a row.
+            let dropped: Set<String> = ["dropped", "deleted"]
+            let answered = rows.filter { !$0.open && !dropped.contains($0.status ?? "") }
+            let dated = answered.filter { $0.sortDate != nil }.sorted { $0.sortDate! > $1.sortDate! }
+            parts = [("Open", true, false, open), ("Answered", false, true, dated + answered.filter { $0.sortDate == nil }),
+                     ("Dropped", false, false, rows.filter { !$0.open && dropped.contains($0.status ?? "") })]
             tabCount = open.count
         case .tasks:
             func of(_ words: Set<String>) -> [XrayItem] { rows.filter { words.contains($0.status ?? "") } }
@@ -328,7 +337,8 @@ enum XrayLists {
         return XrayItem(title: title, detail: detail.compactMap { $0 }.joined(separator: " · "),
                         key: tab == .questions ? o["id"] as? String : nil,
                         url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
-                        info: info(tab, o, title: title), open: open, status: tab == .tasks ? status : nil)
+                        info: info(tab, o, title: title), open: open, status: tab == .tasks || tab == .questions ? status : nil,
+                        sortDate: tab == .questions ? (s("updated") ?? s("created")).flatMap(Self.iso.date(from:)) : nil)
     }
 
     /// #2134: the bar's count of open questions or pending schedules; nil when the list wasn't read.

@@ -14,9 +14,20 @@ final class XrayListsTests: XCTestCase {
     }
 
     /// #2242: Questions: open (headerless when alone), then "Answered" folded; each keeps its order.
+    func testQuestionGroupsDropped() {
+        let d1 = Date(timeIntervalSince1970: 100), d2 = Date(timeIntervalSince1970: 200)
+        func q(_ t: String, _ st: String, _ d: Date? = nil) -> XrayItem { XrayItem(title: t, detail: "", open: st == "pending", status: st, sortDate: d) }
+        let g = XrayItem.groups(.questions, [q("o", "pending"), q("n", "done"), q("old", "done", d1), q("new", "completed", d2), q("x", "dropped"), q("y", "deleted")])
+        XCTAssertEqual(g.map(\.title), ["Open", "Answered", "Dropped"])
+        XCTAssertEqual(g.map { $0.items.map(\.title) }, [["o"], ["new", "old", "n"], ["x", "y"]], "newest first, undated last")
+        XCTAssertEqual(g.map(\.folds), [false, true, false], "Dropped doesn't fold")
+        XCTAssertEqual(XrayItem.groups(.questions, [q("o", "pending"), q("n", "done")]).map(\.title), ["Open", "Answered"], "no Dropped when none")
+        XCTAssertEqual(XrayItem.groups(.questions, [q("x", "dropped")]).map(\.title), ["Dropped"], "a lone Dropped keeps its header")
+    }
+
     func testQuestionGroups() {
-        let a = XrayItem(title: "a", detail: "", open: false), b = XrayItem(title: "b", detail: ""),
-            c = XrayItem(title: "c", detail: "", open: false), d = XrayItem(title: "d", detail: "")
+        let a = XrayItem(title: "a", detail: "", open: false, status: "done"), b = XrayItem(title: "b", detail: ""),
+            c = XrayItem(title: "c", detail: "", open: false, status: "done"), d = XrayItem(title: "d", detail: "")
         let g = XrayItem.groups(.questions, [a, b, c, d])
         XCTAssertEqual(g.map(\.title), ["Open", "Answered"])
         XCTAssertEqual(g.map(\.count), [2, 2])
@@ -417,7 +428,7 @@ final class XrayListsTests: XCTestCase {
             #"{"done":true,"count":1,"dropped":0}"#,
         ])
         XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN", key: "OQ-3",
-                                                                    info: XrayInfo(fields: [F(label: "ID", value: "OQ-3"), F(label: "Status", value: "OPEN"), F(label: "Note", value: "asked in review")]))])
+                                                                    info: XrayInfo(fields: [F(label: "ID", value: "OQ-3"), F(label: "Status", value: "OPEN"), F(label: "Note", value: "asked in review")]), status: "pending")])
     }
 
     func testDecodeMemory() {
