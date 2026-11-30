@@ -199,6 +199,8 @@ struct XrayDrawer: View {
     @State private var searchFailed = false
     @State private var answer: XrayAnswer?
     @State private var folds: [String: Bool] = [:]   // #2242: "<tab>/<group>" opened or shut this drawer run; never stored
+    @State private var filter = ""   // #2253: one for the drawer, on whichever list tab is shown; gone when it closes, never stored
+    @State private var filterFolds: [String: Bool] = [:]   // #2253: taps while filtering; forgotten when the filter clears
     @Environment(\.openURL) private var openURL
 
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
@@ -219,7 +221,9 @@ struct XrayDrawer: View {
                         switch tab {
                         case .prs: prSection
                         case .search: searchSection
-                        default: listSection(tab)
+                        default:
+                            if tab.filters { filterField }
+                            listSection(tab)
                         }
                     }
                     .modifier(TightTop())
@@ -240,6 +244,7 @@ struct XrayDrawer: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .onChange(of: XrayItem.filterText(filter) == nil) { cleared in if cleared { filterFolds = [:] } }
         .confirmationDialog("Send this answer to \(session.name)?", isPresented: confirming, titleVisibility: .visible) {
             if let argv = answer?.argv(name: session.name) {
                 Button("Send") { send(argv) }
@@ -407,18 +412,24 @@ struct XrayDrawer: View {
 
     @ViewBuilder private func listRows(_ tab: XrayTab) -> some View {
         // #2242: grouped as the Mac's drawer: Questions open then Answered, Tasks by status (XrayItem.groups).
-        let groups = XrayItem.groups(tab, lists[tab] ?? [])
+        let all = XrayItem.groups(tab, lists[tab] ?? [])
+        // #2253: the typed filter on the list tabs that have the field: matching rows, matching groups open.
+        let filter = tab.filters ? self.filter : ""
+        let filtering = XrayItem.filterText(filter) != nil
+        let groups = XrayItem.filtered(all, filter)
         // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
         let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
-        let note = Self.listNote(tab: tab, rows: !groups.isEmpty, final: noReads || settled.contains(tab),
+        let note = Self.listNote(tab: tab, rows: !all.isEmpty, final: noReads || settled.contains(tab),
                                  unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab))
         if note == .updating { Self.noteView(note) }
         // #2139: no open question: the placeholder above the answered ones.
-        if tab == .questions, note == .none || note == .cut, let g = groups.first, g.items.first?.open == false { Self.placeholder(tab) }
+        if tab == .questions, note == .none || note == .cut, let g = all.first, g.items.first?.open == false { Self.placeholder(tab) }
         ForEach(groups, id: \.title) { g in
             let key = "\(tab.rawValue)/\(g.title ?? "")"
-            let shown = !g.folds || (folds[key] ?? g.defaultOpen)
-            if let title = g.title { groupHeader(title, count: g.count, folds: g.folds, open: shown) { folds[key] = !shown } }
+            let shown = !g.folds || ((filtering ? filterFolds : folds)[key] ?? g.defaultOpen)
+            if let title = g.title {
+                groupHeader(title, count: g.count, folds: g.folds, open: shown) { if filtering { filterFolds[key] = !shown } else { folds[key] = !shown } }
+            }
             if shown {
                 // Answered, Done and Dropped rows sit under their own header now: no longer dimmed.
                 ForEach(Array(g.items.enumerated()), id: \.offset) { _, item in
@@ -439,7 +450,39 @@ struct XrayDrawer: View {
            !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
             Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
         }
-        if groups.isEmpty || note == .cut { Self.noteView(note) }   // #2181/#2184: loading, failed, or answered empty
+        if groups.isEmpty || note == .cut {   // #2181/#2184: loading, failed, or answered empty
+            Self.noteView(Self.filterNote(tab: tab, note: note, filtering: filtering, rows: !all.isEmpty, matches: !groups.isEmpty))
+        }
+        if let f = XrayItem.filterFooter(filter, shown: groups.reduce(0) { $0 + $1.items.count },
+                                         total: XrayItem.shown(tab, lists[tab] ?? []).count) {
+            Text(verbatim: f).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    /// #2253: what the list says under its rows while a filter is typed and nothing matches: "No matches"
+    /// in place of the rows' notes or the tab's empty text; a spinner, "unavailable" or "incomplete" stays.
+    static func filterNote(tab: XrayTab, note: ListNote, filtering: Bool, rows: Bool, matches: Bool) -> ListNote {
+        guard filtering, !matches else { return note }
+        let empty = emptyText(tab: tab, unavailable: false).map(ListNote.text)
+        return rows || note == empty ? .text("No matches") : note
+    }
+
+    /// #2253: the filter over a list tab (the Mac's): a field with a clear button, as the Search tab's field.
+    private var filterField: some View {
+        Section {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Filter", text: $filter)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                if !filter.isEmpty {
+                    Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Clear filter")
+                }
+            }
+        }
     }
 
     /// #2242: "<Title> <n>" over a group; a folding one is a button with a chevron and its state for VoiceOver.

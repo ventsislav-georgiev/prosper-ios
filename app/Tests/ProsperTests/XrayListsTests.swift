@@ -54,6 +54,54 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(XrayItem.groups(.schedules, [XrayItem(title: "f", detail: "", open: false)]), [])
     }
 
+    /// #2253: a row matches on its title or detail, case-insensitive substring; blank filters match all.
+    func testFilterMatch() {
+        let r = XrayItem(title: "Fix the Login bug", detail: "needs REVIEW")
+        XCTAssertTrue(XrayItem.matches(r, "login"))
+        XCTAssertTrue(XrayItem.matches(r, "review"))
+        XCTAssertTrue(XrayItem.matches(r, "  BUG "))
+        XCTAssertFalse(XrayItem.matches(r, "deploy"))
+        XCTAssertTrue(XrayItem.matches(r, ""))
+        XCTAssertTrue(XrayItem.matches(r, "   "))
+        XCTAssertNil(XrayItem.filterText(" \n"))
+    }
+
+    /// #2253: while filtering, groups keep only matches, empty ones go, folded ones are open; a lone headerless group stays.
+    func testFilteredGroups() {
+        func t(_ title: String, _ status: String) -> XrayItem { XrayItem(title: title, detail: "", status: status) }
+        let g = XrayItem.groups(.tasks, [t("api a", "active"), t("ui b", "pending"), t("api c", "done"), t("ui d", "dropped")])
+        XCTAssertEqual(XrayItem.filtered(g, ""), g, "no filter: as given")
+        let f = XrayItem.filtered(g, "API")
+        XCTAssertEqual(f.map(\.title), ["In progress", "Done"], "groups without a match are hidden")
+        XCTAssertEqual(f.map(\.count), [1, 1])
+        XCTAssertEqual(f.map(\.defaultOpen), [true, true], "Done is folded by default, open while it matches")
+        XCTAssertEqual(f.map(\.folds), [true, true], "still a disclosure: a tap can shut it")
+        XCTAssertEqual(XrayItem.filtered(g, "zzz"), [])
+        let lone = XrayItem.filtered(XrayItem.groups(.memory, [XrayItem(title: "x", detail: "y"), XrayItem(title: "z", detail: "")]), "Y")
+        XCTAssertEqual(lone, [XrayItem.Group(title: nil, count: 1, defaultOpen: true, folds: false, items: [XrayItem(title: "x", detail: "y")])])
+    }
+
+    /// #2253: "<shown> of <total>" while a filter is typed; nil without one.
+    func testFilterFooter() {
+        XCTAssertEqual(XrayItem.filterFooter("a", shown: 3, total: 40), "3 of 40")
+        XCTAssertEqual(XrayItem.filterFooter("a", shown: 0, total: 40), "0 of 40")
+        XCTAssertNil(XrayItem.filterFooter("", shown: 40, total: 40))
+        XCTAssertNil(XrayItem.filterFooter("  ", shown: 40, total: 40))
+    }
+
+    /// #2253: the filter tabs, and "No matches" in place of the rows' notes or the empty text; spinners and failures stay.
+    func testFilterTabsAndNote() {
+        XCTAssertEqual(XrayTab.allCases.filter(\.filters), [.agents, .shells, .tasks, .questions, .memory, .schedules])
+        let none = XrayDrawer.ListNote.text("No matches")
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .none, filtering: true, rows: true, matches: false), none)
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .updating, filtering: true, rows: true, matches: false), none)
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("No tasks"), filtering: true, rows: false, matches: false), none)
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .loading, filtering: true, rows: false, matches: false), .loading)
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("Tasks unavailable"), filtering: true, rows: false, matches: false), .text("Tasks unavailable"))
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .text("No tasks"), filtering: false, rows: false, matches: false), .text("No tasks"))
+        XCTAssertEqual(XrayDrawer.filterNote(tab: .tasks, note: .cut, filtering: true, rows: true, matches: true), .cut)
+    }
+
     /// #2242 (#2227): the Tasks header's `title` reaches the rows (read and follow); "<name> ledger" reads as "Ledger" + name.
     func testTasksListTitle() {
         let d = lines([#"{"schema":1,"block":"tasks","source":"command","title":"dch ledger","partial":false}"#,

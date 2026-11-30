@@ -62,6 +62,34 @@ struct XrayItem: Hashable {
         return full.map { Group(title: $0.0, count: $0.3.count, defaultOpen: $0.1, folds: $0.2, items: $0.3) }
     }
 
+    /// #2253 (the Mac's OQ-222 filter): the typed filter, trimmed; nil when there is none.
+    static func filterText(_ filter: String) -> String? {
+        let t = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    /// #2253: a row matches when its title or detail holds the filter, case-insensitive; every row without one.
+    static func matches(_ item: XrayItem, _ filter: String) -> Bool {
+        guard let f = filterText(filter) else { return true }
+        return item.title.localizedCaseInsensitiveContains(f) || item.detail.localizedCaseInsensitiveContains(f)
+    }
+
+    /// #2253: the groups while a filter is typed: only matching rows, a group without any hidden, a
+    /// folding group open (a tap can still shut it), its count the matches. The headers stay as without
+    /// the filter, so a lone headerless group stays headerless and always shown. No filter: as given.
+    static func filtered(_ groups: [Group], _ filter: String) -> [Group] {
+        guard filterText(filter) != nil else { return groups }
+        return groups.compactMap { g in
+            let rows = g.items.filter { matches($0, filter) }
+            return rows.isEmpty ? nil : Group(title: g.title, count: rows.count, defaultOpen: true, folds: g.folds, items: rows)
+        }
+    }
+
+    /// #2253: the list footer while a filter is typed, "<shown> of <total>"; nil without a filter.
+    static func filterFooter(_ filter: String, shown: Int, total: Int) -> String? {
+        filterText(filter) == nil ? nil : "\(SessionMeta.count(shown)) of \(SessionMeta.count(total))"
+    }
+
     /// #2242 (#2227): a Tasks header title "<name> ledger" reads as a "Ledger" label and the name;
     /// any other title is the label alone; nil without one.
     static func heading(_ title: String?) -> (label: String, name: String?)? {
@@ -102,6 +130,9 @@ struct XrayInfo: Hashable {
 /// are one-shot `dch --xray <name> --<kind> --json` reads over the host's ctl op.
 enum XrayTab: Int, CaseIterable, Hashable {
     case prs, agents, shells, prompts, tasks, questions, memory, schedules, refs, search   // #2096: the order shown
+
+    /// #2253: the list tabs with a filter field (PRs, Prompts, Refs and Search have none; Search has its own field).
+    var filters: Bool { [.agents, .shells, .tasks, .questions, .memory, .schedules].contains(self) }
 
     var title: String {
         switch self {
