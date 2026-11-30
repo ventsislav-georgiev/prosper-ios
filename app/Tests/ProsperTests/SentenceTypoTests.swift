@@ -148,13 +148,15 @@ final class SentenceTypoTests: XCTestCase {
                         let center = centers[c]!
                         let p = CGPoint(x: center.x + rng.normal(thumb.sx), y: center.y + thumb.down + rng.normal(thumb.sy))
                         id += 1
-                        kb.track(.began, id: id, at: p)
-                        kb.track(.ended, id: id, at: p)
-                        if kb.showsEmoji { kb.showEmoji(false) }
+                        autoreleasepool {
+                            kb.track(.began, id: id, at: p)
+                            kb.track(.ended, id: id, at: p)
+                            if kb.showsEmoji { kb.showEmoji(false) }
+                        }
                     }
                     // A tap on backspace ate into the words before: all of it is this word's.
                     let typed = doc.text.hasPrefix(start) ? String(doc.text.dropFirst(start.count)).lowercased() : "⌫"
-                    kb.press(.space)
+                    autoreleasepool { kb.press(.space) }
                     let out = doc.text.hasPrefix(start) ? String(doc.text.dropFirst(start.count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : "⌫"
                     r.words += 1
                     if typed != w { r.raw += 1 }

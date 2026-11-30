@@ -114,9 +114,11 @@ final class TypoRateTests: XCTestCase {
                     let center = centers[c]!
                     let p = CGPoint(x: center.x + rng.normal(7), y: center.y + 4 + rng.normal(8))
                     id += 1
-                    kb.track(.began, id: id, at: p)
-                    kb.track(.ended, id: id, at: p)
-                    if kb.showsEmoji { kb.showEmoji(false) }
+                    autoreleasepool {
+                        kb.track(.began, id: id, at: p)
+                        kb.track(.ended, id: id, at: p)
+                        if kb.showsEmoji { kb.showEmoji(false) }
+                    }
                 }
                 errors += Suggestions.editDistance(field.text.lowercased(), w)
                 chars += w.count
@@ -200,9 +202,11 @@ final class TypoRateTests: XCTestCase {
             // app's keyboard reaches the screen's bottom edge, where a thumb still lands.
             if down.y > kb.bounds.maxY && !emoji { return "" }
             id += 1
-            kb.track(.began, id: id, at: CGPoint(x: down.x, y: min(down.y, kb.bounds.maxY - 0.5)))
-            kb.track(.ended, id: id, at: CGPoint(x: up.x, y: min(up.y, kb.bounds.maxY - 0.5)))
-            if kb.showsEmoji { kb.showEmoji(false) }
+            autoreleasepool {
+                kb.track(.began, id: id, at: CGPoint(x: down.x, y: min(down.y, kb.bounds.maxY - 0.5)))
+                kb.track(.ended, id: id, at: CGPoint(x: up.x, y: min(up.y, kb.bounds.maxY - 0.5)))
+                if kb.showsEmoji { kb.showEmoji(false) }
+            }
             return field.text.hasPrefix(before) ? String(field.text.dropFirst(before.count)) : "⌫"
         }
         for _ in 0..<passes {
@@ -272,7 +276,7 @@ final class TypoRateTests: XCTestCase {
         bar.attach(kb)
         func typed(_ s: String) -> String {
             doc.text = ""
-            for c in s { kb.press(c == " " ? .space : .char(String(c))) }
+            for c in s { autoreleasepool { kb.press(c == " " ? .space : .char(String(c))) } }
             return doc.text
         }
         var rng = Seeded(state: 566), split = 0, slipFixed = 0, slips = 0
