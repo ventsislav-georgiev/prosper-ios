@@ -127,6 +127,7 @@ final class SentenceTypoTests: XCTestCase {
         doc.autocapitalizationType = .none
         if !autocorrect { doc.autocorrectionType = .no }
         let kb = K(layout: layout)
+        defer { Self.free(kb) }
         kb.frame = CGRect(x: 0, y: 0, width: 402, height: K.height)
         kb.layoutIfNeeded()
         var centers: [Character: CGPoint] = [:]

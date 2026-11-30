@@ -97,6 +97,7 @@ final class TypoRateTests: XCTestCase {
     private func errorRate(_ layout: K.Layout, _ words: [String], lift: CGFloat, passes: Int = 10) -> Double {
         K.tapLift = lift
         let kb = K(layout: layout)
+        defer { Self.free(kb) }
         kb.frame = CGRect(x: 0, y: 0, width: 402, height: K.height)
         kb.layoutIfNeeded()
         var centers: [Character: CGPoint] = [:]
@@ -174,6 +175,7 @@ final class TypoRateTests: XCTestCase {
     /// app's keyboard (`emoji`) or the extension's (no emoji key: space takes its room).
     private func prose(_ layout: K.Layout, _ words: [String], _ thumb: Thumb, emoji: Bool, passes: Int = 6) -> Tally {
         let kb = K(layout: layout)
+        defer { Self.free(kb) }
         kb.offersEmoji = emoji
         kb.bottomInset = emoji ? K.bottomPadding : K.extensionBottomInset
         kb.settings.keySize = Self.keySize
@@ -264,6 +266,7 @@ final class TypoRateTests: XCTestCase {
         let doc = KeyboardExtensionTests.FakeProxy()
         doc.autocapitalizationType = .none
         let kb = K()
+        defer { Self.free(kb) }
         kb.target = doc
         let bar = SuggestionBar(suggestions: Suggestions(memory: TypingMemory(defaults: UserDefaults(suiteName: suite)!)))
         bar.attach(kb)

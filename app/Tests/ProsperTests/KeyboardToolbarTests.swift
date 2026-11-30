@@ -33,6 +33,7 @@ final class KeyboardToolbarTests: XCTestCase {
         doc.text = text; doc.after = after
         doc.autocapitalizationType = .none
         let kb = TerminalKeyboard()
+        freeAtTearDown(kb)
         kb.target = doc
         let bar = SuggestionBar(suggestions: Suggestions(memory: TypingMemory(defaults: defaults)))
         bar.attach(kb)
@@ -492,6 +493,7 @@ final class KeyboardToolbarTests: XCTestCase {
         pb.string = "clip"
         for keys in [[try key("paste")], Shortcuts.Bar.toolbar.defaults.filter { $0.id != "paste" }] {
             let (kb, bar, doc) = rig(keys: keys)
+            defer { Self.free(kb) }
             bar.suggestions.pasteboard = { pb }
             try XCTUnwrap(bar.toolbar).reload()
             bar.showsToolbar = true
@@ -1035,6 +1037,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, cut) in [("windows", { (d: Proxy) in d.window = 5 }),
                             ("lines", { (d: Proxy) in d.stopsAtLineEnd = true; d.lineBefore = true })] {
             let (kb, bar, doc) = rig("one\nthe qu", after: "ick brown fox\nlast line")
+            defer { Self.free(kb) }
             cut(doc)
             try edit("delEnd", kb, bar, doc)
             XCTAssertEqual(doc.text, "one\nthe qu", name)
@@ -1143,6 +1146,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for cut in [mid, text.endIndex] {
                 let from = "\(name), from \(cut == mid ? "mid-text" : "the end")"
                 let (kb, bar, doc) = rig(String(text[..<cut]), after: String(text[cut...]))
+                defer { Self.free(kb) }
                 host(doc)
                 bar.press(try key(Shortcuts.hostOnly, "delAll"))
                 XCTAssertTrue(doc.calls.contains("⌫"), "what the context shows goes at the press: \(from) (#553 QA: 2 s)")
@@ -1183,6 +1187,7 @@ final class KeyboardToolbarTests: XCTestCase {
                                                   ("safari", Self.safari)]
         for (name, host) in hosts {
             let (kb, bar, doc) = rig("top\n" + line, after: "\nbottom")
+            defer { Self.free(kb) }
             host(doc)
             try edit("delHome", kb, bar, doc)
             XCTAssertEqual(Self.at(doc), "top\n|\nbottom", "ctrl-u: \(name)")
@@ -1203,6 +1208,7 @@ final class KeyboardToolbarTests: XCTestCase {
     func testDeleteLineTakesTheLineAndABreak() throws {
         for (name, host) in [("text view", Self.textView), ("safari", Self.safari)] {
             let (kb, bar, doc) = rig("one two\nthr", after: "ee four\nfive six")
+            defer { Self.free(kb) }
             host(doc)
             try edit("delLine", kb, bar, doc)
             XCTAssertEqual(Self.at(doc), "one two\n|five six", name)
@@ -1270,6 +1276,7 @@ final class KeyboardToolbarTests: XCTestCase {
         ]
         for (name, every, host) in hosts {
             let (kb, bar, doc) = rig("first line", after: String(first.dropFirst(10)) + "\nsecond\nthird line")
+            defer { Self.free(kb) }
             host(doc)
             bar.suggestions.pasteboard = { pb }
             try edit("delLine", kb, bar, doc, every: every)
@@ -1304,6 +1311,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, every, host) in hosts {
             for (text, after) in [("row 15 of th", "e text\nrow 16"), (String(line.prefix(40)), String(line.dropFirst(40)) + "\nend")] {
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 host(doc)
                 try edit("delHome", kb, bar, doc, every: every)
                 XCTAssertEqual(Self.at(doc), "|" + after, "\(name): \(text)")
@@ -1334,6 +1342,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, every, host) in hosts {
             for (id, text, after, want) in cases {
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 host(doc)
                 try edit(id, kb, bar, doc, every: every)
                 XCTAssertEqual(Self.at(doc), want, "\(id) from \(text.count): \(name)")
@@ -1349,6 +1358,7 @@ final class KeyboardToolbarTests: XCTestCase {
         ]
         for (id, text, after, want) in quick {
             let (kb, bar, doc) = rig(text, after: after)
+            defer { Self.free(kb) }
             block(doc)
             bar.press(try key(Shortcuts.hostOnly, id))
             for i in 1...15 {
@@ -1395,6 +1405,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, host) in Self.qaHosts() {
             for (id, text, after, want) in cases {
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 host(doc)
                 try edit(id, kb, bar, doc)
                 XCTAssertEqual(Self.at(doc), want, "\(id) from \(text.count): \(name)")
@@ -1402,6 +1413,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (id, text, after, want) in twice {
                 for gap in [15, 3_000] {
                     let (kb, bar, doc) = rig(text, after: after)
+                    defer { Self.free(kb) }
                     host(doc)
                     bar.press(try key(Shortcuts.hostOnly, id))
                     for _ in 1...gap { doc.catchUp(); kb.pollCaret() }
@@ -1415,6 +1427,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for at in 0..<35 {
             for (id, text, after, want) in [cases[1], twice[2]] {
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 Self.qaHosts()[2].1(doc)
                 doc.stalls = (35, 17, at)
                 if id == "delLine" { try edit(id, kb, bar, doc) }
@@ -1457,6 +1470,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for cost in [30, 40] {   // 0.6 s and 0.8 s a move
             for (id, before, after, from, to) in cases {
                 let (kb, bar, doc) = rig("top\n" + before, after: after + "\nend")
+                defer { Self.free(kb) }
                 Self.qaHosts()[1].1(doc)
                 doc.moveCost = cost
                 try edit(id, kb, bar, doc)
@@ -1491,6 +1505,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for cost in [30, 50] {   // 0.6 s and 1 s a move
             for (id, text, after, keepHead, keepTail) in cases {
                 let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 Self.qaHosts()[1].1(doc)
                 doc.moveCost = cost
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
@@ -1541,6 +1556,7 @@ final class KeyboardToolbarTests: XCTestCase {
                     let what = "\(id) on \(name) from \(col)"
                     let (kb, bar, doc) = rig("top\n" + line.prefix(col), after: String(line.dropFirst(col)) + "\nnext",
                                              keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                     addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -1580,6 +1596,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, host) in fast + Self.qaHosts().dropFirst() {
             for (id, text, after, left) in cases {
                 let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 host(doc)
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -1623,6 +1640,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (name, host) in hosts {
                 for (id, text, after) in cases {
                     let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     var now = 0.0
                     kb.clock = { now }
@@ -1685,7 +1703,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (id, text, after) in cases {
                 for at in stride(from: 16, to: 320, by: 8) {
                     for mode in ["new", "none first", "typed at once"] {
-                        try switchMidEdit(id, text, after, on: (name, host), at: at, mode, polls: 400)
+                        try autoreleasepool { try switchMidEdit(id, text, after, on: (name, host), at: at, mode, polls: 400) }
                     }
                 }
             }
@@ -1717,8 +1735,9 @@ final class KeyboardToolbarTests: XCTestCase {
         let slower = [0, 14].map { at in ("STALL at \(at), 60 ms a move", { (d: Proxy) in Self.qaHosts()[2].1(d); d.stalls = (35, 17, at); d.moveCost = 3 }) }
         for (name, host) in Self.qaHosts().dropFirst(2) + slower {
             for (id, text, after) in cases where slower.allSatisfy({ $0.0 != name }) || id == "delAll" {
-                for at in stride(from: 1, to: id == "delAll" ? 700 : 200, by: id == "delAll" ? 4 : 2) {
+                for at in stride(from: 1, to: id == "delAll" ? 700 : 200, by: id == "delAll" ? 4 : 2) { try autoreleasepool {
                     let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                     defer { UIPasteboard.remove(withName: pb.name) }
@@ -1734,12 +1753,12 @@ final class KeyboardToolbarTests: XCTestCase {
                     guard doc.tookAfterAnswer == false else {
                         if doc.tookAfterAnswer == true { afterAnswer += 1 }
                         XCTAssertEqual(Self.at(doc), other + "|", what)
-                        continue
+                        return   // the next tap
                     }
                     owingNone += 1
                     if Self.at(doc) != other + "|" { reached += 1 }
                     XCTAssertLessThanOrEqual(other.count - (doc.text + (doc.after ?? "")).count, 21, what)
-                }
+                } }
             }
         }
         print("QA-575 queued after an answer \(afterAnswer), owing none \(owingNone), reached there \(reached)")
@@ -1760,6 +1779,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for at in stride(from: 1, to: 100, by: 4) {
                 let (kb, bar, doc) = rig(String(line.prefix(1500)), after: String(line.dropFirst(1500)),
                                          keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 Self.qaHosts()[2].1(doc)
                 doc.stalls = (35, 17, phase)
                 doc.window = 300
@@ -1789,7 +1809,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for id in ["delWord", "delHome"] {
             for at in stride(from: 16, to: 700, by: 20) {
                 for mode in ["new", "none first"] {
-                    try switchMidEdit(id, "top\n" + line, "\nend", on: slow, at: at, mode, polls: 1_000, dd: false)
+                    try autoreleasepool { try switchMidEdit(id, "top\n" + line, "\nend", on: slow, at: at, mode, polls: 1_000, dd: false) }
                 }
             }
         }
@@ -1804,9 +1824,10 @@ final class KeyboardToolbarTests: XCTestCase {
         let text = "top\n" + String(repeating: "First one is here. ", count: 4)
         for motion in ["drag", "wordNext"] {
             for at in stride(from: motion == "drag" ? 2 : 16, to: 400, by: 12) {   // after the second press
-                for gap in [false, true] {
+                for gap in [false, true] { try autoreleasepool {
                     let (kb, bar, doc) = rig(motion == "drag" ? text : "top\n", after: motion == "drag" ? "\nend" : String(text.dropFirst(4)),
                                              keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     Self.qaHosts()[1].1(doc)
                     doc.moveCost = 40
                     bar.toolbar?.reload()
@@ -1822,7 +1843,7 @@ final class KeyboardToolbarTests: XCTestCase {
                     XCTAssertEqual(doc.moves, [], what)
                     kb.press(.char("z"))
                     XCTAssertEqual(Self.at(doc), other + "z|", what)
-                }
+                } }
             }
         }
     }
@@ -1834,6 +1855,7 @@ final class KeyboardToolbarTests: XCTestCase {
                                at: Int, _ mode: String, polls: Int, dd: Bool = true) throws {
         let other = "keep these words\nand this line too"
         let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+        defer { Self.free(kb) }
         host.1(doc)
         let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
         defer { UIPasteboard.remove(withName: pb.name) }
@@ -1887,6 +1909,7 @@ final class KeyboardToolbarTests: XCTestCase {
         let line = "First one is here. Second two is here. Third three is here. Fourth four is here."
         for cost in [1, 2, 4, 8] {
             let (kb, bar, doc) = rig("top\nFirst", after: String(line.dropFirst(5)) + "\nend")
+            defer { Self.free(kb) }
             Self.qaHosts()[0].1(doc)
             doc.moveCost = cost
             bar.press(try key(Shortcuts.hostOnly, "delEnd"))
@@ -1910,6 +1933,7 @@ final class KeyboardToolbarTests: XCTestCase {
             addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
             pb.string = "old"
             let (kb, bar, doc) = rig("one one", keys: Shortcuts.hostOnly)
+            defer { Self.free(kb) }
             host(doc)
             bar.suggestions.pasteboard = { pb }
             bar.toolbar?.reload()
@@ -1939,6 +1963,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for cut in [mid, early, all.endIndex, all.index(before: all.endIndex)] {
                 let from = "\(name), \(all == rows ? "rows" : "sentences") from \(all.distance(from: all.startIndex, to: cut))"
                 let (kb, bar, doc) = rig(String(all[..<cut]), after: String(all[cut...]))
+                defer { Self.free(kb) }
                 host(doc)
                 bar.press(try key(Shortcuts.hostOnly, "delAll"))
                 let after = String(all[cut...])
@@ -1972,6 +1997,7 @@ final class KeyboardToolbarTests: XCTestCase {
         let cut = rows.index(try XCTUnwrap(rows.range(of: "item 20")).lowerBound, offsetBy: 12)
         for (name, host) in Self.qaHosts().prefix(2) {
             let (kb, bar, doc) = rig(String(rows[..<cut]), after: String(rows[cut...]))
+            defer { Self.free(kb) }
             host(doc)
             doc.editsPerPoll = 2
             bar.press(try key(Shortcuts.hostOnly, "delAll"))
@@ -1994,6 +2020,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 pb.string = "clip"
                 let (kb, bar, doc) = rig(rows, keys: Shortcuts.Bar.toolbar.defaults)
+                defer { Self.free(kb) }
                 host(doc)
                 bar.suggestions.pasteboard = { pb }
                 let toolbar = try XCTUnwrap(bar.toolbar)
@@ -2017,6 +2044,7 @@ final class KeyboardToolbarTests: XCTestCase {
         let run = (1...12).map { _ in String(repeating: "b", count: 60) }.joined(separator: "\n")
         for (name, host) in [("text view", Self.textView), ("safari", Self.safari)] {
             let (kb, bar, doc) = rig("top\n" + String(repeating: "a", count: 150))
+            defer { Self.free(kb) }
             host(doc)
             try edit("delHome", kb, bar, doc)
             XCTAssertEqual(Self.at(doc), "top\n|", "ctrl-u: \(name)")
@@ -2126,6 +2154,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for by in ["toolbar", "ctrl-k", "key", "touch", "arrow", "line", "poll limit", "toolbar on the step back",
                    "key on the step back"] {
             let (kb, bar, doc) = rig("x\n" + String(repeating: "a", count: 50), after: " end\ny")
+            defer { Self.free(kb) }
             Self.safari(doc)
             doc.lags = by == "poll limit"   // the step away never shows
             bar.press(try key(Shortcuts.hostOnly, "delHome"))
@@ -2283,6 +2312,7 @@ final class KeyboardToolbarTests: XCTestCase {
         addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
         for interrupt in ["key", "touch", "poll limit"] {
             let (kb, bar, doc) = rig("one\ntwo thr", after: "ee\nfour", keys: Shortcuts.hostOnly)
+            defer { Self.free(kb) }
             bar.suggestions.pasteboard = { pb }
             doc.lags = true
             let clip = pb.changeCount
@@ -2335,6 +2365,7 @@ final class KeyboardToolbarTests: XCTestCase {
     func testHomeNeverSplitsAnIndent() throws {
         func home(_ text: String, _ after: String, _ host: (Proxy) -> Void = { _ in }, presses: Int = 2) throws -> String {
             let (kb, bar, doc) = rig(text, after: after)
+            defer { Self.free(kb) }
             host(doc)
             for _ in 0..<presses {
                 bar.press(try key("home"))
@@ -2361,6 +2392,7 @@ final class KeyboardToolbarTests: XCTestCase {
         addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
         for (name, host) in [("safari", Self.safari), ("safari, no window", { $0.breakSpace = true }), ("text view", Self.textView)] {
             let (kb, bar, doc) = rig("top\n  abc", after: "\nz")
+            defer { Self.free(kb) }
             host(doc)
             bar.suggestions.pasteboard = { pb }
             try edit("delHome", kb, bar, doc)
@@ -2385,6 +2417,7 @@ final class KeyboardToolbarTests: XCTestCase {
         for (name, host) in hosts {
             pb.string = "old"
             let (kb, bar, doc) = rig("top\n  ab", after: "c\nz")
+            defer { Self.free(kb) }
             host(doc)
             bar.suggestions.pasteboard = { pb }
             try edit("copyLine", kb, bar, doc)
@@ -2405,6 +2438,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 pb.string = "old"
                 let (kb, bar, doc) = rig("top\nab", after: "c\nz")
+                defer { Self.free(kb) }
                 host(doc)
                 bar.suggestions.pasteboard = { pb }
                 bar.press(try XCTUnwrap(Shortcuts.hostOnly.first { $0.id == id }))
@@ -2430,6 +2464,7 @@ final class KeyboardToolbarTests: XCTestCase {
         ]
         for (name, host) in hosts {
             let (kb, bar, doc) = rig("one\ntw", after: "o\nthree")
+            defer { Self.free(kb) }
             host(doc)
             bar.press(try XCTUnwrap(Shortcuts.hostOnly.first { $0.id == "delLine" }))
             var first: Int?
@@ -2478,6 +2513,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 for (text, after, goes) in cases {
                     for id in ["delLine", "cutLine"] {
                         let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                        defer { Self.free(kb) }
                         host(doc)
                         doc.moveCost = cost
                         let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
@@ -2534,6 +2570,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (text, after, goes) in [("One. Two", "\nthree", "|three"), ("on", "e\ntwo", "|two")] {
                 for id in ["delLine", "cutLine"] {
                     let (kb, bar, doc) = rig(text, after: after, keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                     addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -2568,6 +2605,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (text, goes) in [("one\ntwo\nthree", "one\ntwo|"), ("top\none", "top|")] {
                 for id in ["delLine", "cutLine"] {
                     let (kb, bar, doc) = rig(text, keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                     addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -2665,6 +2703,7 @@ final class KeyboardToolbarTests: XCTestCase {
             for (text, goes) in [("one\ntwo\nthree", "one\ntwo|"), ("top\none", "top|")] {
                 for id in ["delLine", "cutLine"] {
                     let (kb, bar, doc) = rig(text, keys: Shortcuts.hostOnly)
+                    defer { Self.free(kb) }
                     host(doc)
                     let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                     addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -2706,6 +2745,7 @@ final class KeyboardToolbarTests: XCTestCase {
             let (name, host) = Self.qaHosts()[c.host]
             for id in ["delLine", "cutLine"] {
                 let (kb, bar, doc) = rig(c.text, after: c.after, keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 host(doc)
                 doc.moveCost = c.cost
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
@@ -2737,6 +2777,7 @@ final class KeyboardToolbarTests: XCTestCase {
             let (name, host) = Self.qaHosts()[c.host]
             for id in ["delLine", "cutLine"] {
                 let (kb, bar, doc) = rig(c.text, keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 host(doc)
                 doc.moveCost = c.cost
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
@@ -2766,6 +2807,7 @@ final class KeyboardToolbarTests: XCTestCase {
             let (name, host) = Self.qaHosts()[c.host]
             for id in ["delLine", "cutLine"] {
                 let (kb, bar, doc) = rig("a\nb", keys: Shortcuts.hostOnly)
+                defer { Self.free(kb) }
                 host(doc)
                 doc.moveCost = c.cost
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
@@ -2803,6 +2845,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 pb.string = "old"
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 host(doc)
                 bar.suggestions.pasteboard = { pb }
                 try edit(id, kb, bar, doc)
@@ -2840,6 +2883,7 @@ final class KeyboardToolbarTests: XCTestCase {
                         pb.string = "old"
                         let text = pre + run.prefix(k), after = String(run.dropFirst(k)) + post
                         let (kb, bar, doc) = rig(text, after: after)
+                        defer { Self.free(kb) }
                         host(doc)
                         bar.suggestions.pasteboard = { pb }
                         try edit(id, kb, bar, doc)
@@ -2863,6 +2907,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 pb.string = "old"
                 let (kb, bar, doc) = rig(text, after: after)
+                defer { Self.free(kb) }
                 host(doc)
                 bar.suggestions.pasteboard = { pb }
                 try edit("cutLine", kb, bar, doc)
@@ -2909,6 +2954,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 pb.string = "old"
                 let (kb, bar, doc) = rig("top\n", after: line + "\nend")
+                defer { Self.free(kb) }
                 block(doc)
                 bar.suggestions.pasteboard = { pb }
                 try edit(id, kb, bar, doc)
@@ -2923,6 +2969,7 @@ final class KeyboardToolbarTests: XCTestCase {
                 let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
                 addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
                 let (kb, bar, doc) = rig("top\nfoo bar", after: "\nfoo bar\nend")
+                defer { Self.free(kb) }
                 host(doc)
                 bar.suggestions.pasteboard = { pb }
                 try edit(id, kb, bar, doc)
@@ -2941,6 +2988,22 @@ final class KeyboardToolbarTests: XCTestCase {
         var caps: [String: UIButton] = [:]
         for case let b as UIButton in kb.subviews { caps[b.accessibilityLabel ?? ""] = b }
         return caps
+    }
+}
+
+extension XCTestCase {
+    /// A keyboard a test made, freed when the test ends: UIKit's `_UIInputViewContent`, a
+    /// UIInputView's content view, holds the input view strongly (iOS 26.5 simulator), so
+    /// without this every keyboard lived to the end of the run, its caps and all.
+    @MainActor func freeAtTearDown(_ kb: UIInputView) {
+        addTeardownBlock { [weak kb] in MainActor.assumeIsolated { kb.map(Self.free) } }
+    }
+
+    /// Breaks that hold now, for a loop's keyboard it is done with. A no-op where the private
+    /// setter is gone (a later iOS), never an uncatchable KVC exception.
+    @MainActor static func free(_ kb: UIInputView) {
+        for c in kb.subviews where NSStringFromClass(type(of: c)) == "_UIInputViewContent"
+            && c.responds(to: NSSelectorFromString("setInputView:")) { c.setValue(nil, forKey: "inputView") }
     }
 }
 

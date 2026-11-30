@@ -90,6 +90,7 @@ final class EmojiPickerTests: XCTestCase {
     /// it: the app's has, and it opens the picker.
     func testOnlyTheAppsKeyboardOffersEmoji() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         kb.offersEmoji = false
         for globe in [false, true] {
             kb.showsGlobe = globe
@@ -106,6 +107,7 @@ final class EmojiPickerTests: XCTestCase {
     /// The key opens the picker at the caps' height and hides them; ABC brings them back.
     func testEmojiKeyShowsThePickerAndABCReturns() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let caps = laidOut(kb)
         let key = try XCTUnwrap(caps["emoji"])
         XCTAssertEqual(key.frame.width, try XCTUnwrap(caps["."]).frame.width, accuracy: 0.001, "one unit")
@@ -127,6 +129,7 @@ final class EmojiPickerTests: XCTestCase {
     /// A settings change rebuilding the caps under the open picker keeps them hidden.
     func testNewBottomRowUnderThePickerStaysHidden() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         _ = laidOut(kb)
         kb.showEmoji(true)
         var s = KeyboardSettings()
@@ -142,6 +145,7 @@ final class EmojiPickerTests: XCTestCase {
     /// never reaches the tracker, and still the repeat stops.
     func testOpeningThePickerStopsADeleteRepeat() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         let caps = laidOut(kb)
@@ -159,6 +163,7 @@ final class EmojiPickerTests: XCTestCase {
     /// it types again.
     func testPickerTouchesNeverReachTheCaps() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         let caps = laidOut(kb)
@@ -176,6 +181,7 @@ final class EmojiPickerTests: XCTestCase {
     /// A cell types its emoji the way a character key does, and delete deletes.
     func testCellTypesAndDeleteDeletes() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         _ = laidOut(kb)
@@ -201,6 +207,7 @@ final class EmojiPickerTests: XCTestCase {
     /// calls a digit (1️⃣) or a letter (Ⓜ️).
     func testTwoSpacesAfterAnEmojiAreTwoSpaces() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         var sent: [[UInt8]] = []
@@ -347,7 +354,7 @@ final class EmojiPickerTests: XCTestCase {
         var clipped: [String] = []
         for group in EmojiPicker.groups + [Self.tonedForms] {   // the strip's tones too (#667)
             let font = try XCTUnwrap(EmojiPicker.emojiFont(size: 30))
-            for e in group {
+            for e in group { autoreleasepool {   // ~4,000 images: freed each, not at the test's end
                 let drawn = EmojiPicker.image(e, font: font)
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = drawn.scale
@@ -359,7 +366,7 @@ final class EmojiPickerTests: XCTestCase {
                 }
                 let all = ink(roomy)
                 if all - ink(drawn) > all / 100 { clipped.append(e) }
-            }
+            } }
         }
         XCTAssertEqual(clipped, [], "\(clipped.count) clipped")
     }
@@ -477,6 +484,7 @@ final class EmojiPickerTests: XCTestCase {
     /// Done gives the grid back and drops the words, parsed only while it searched.
     func testTheAppsSearchTypesAPickAndAddsItToRecents() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         _ = laidOut(kb)
@@ -693,6 +701,7 @@ final class EmojiPickerTests: XCTestCase {
     /// 😀 takes no hold.
     func testAPickedToneIsTypedRememberedAndShown() throws {
         let kb = TerminalKeyboard()
+        defer { Self.free(kb) }
         let spy = SpyInput()
         kb.target = spy
         _ = laidOut(kb)
