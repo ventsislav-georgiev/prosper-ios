@@ -339,11 +339,19 @@ enum XrayLists {
             pairs = [("Kind", s("kind")), ("Scope", s("scope")), ("Note", s("note")), ("Path", s("path")), ("Updated", date("updated"))]
             body = (o["body"] as? String).map { XrayCorpus.block($0) }
         case .schedules:
-            pairs = [("Status", s("status")), ("Schedule", s("human") ?? s("cron")), ("Next run", date("next")),
+            // #2252: dch's jitter_s: the seconds `next` sits after the plain cron time.
+            var when = s("human") ?? s("cron")
+            if let j = o["jitter_s"] as? Int, j >= 60, let w = when {
+                let m = Int((Double(j) / 60).rounded())
+                when = w + " · runs about " + (m >= 90 ? "\(m / 60) h" + (m % 60 > 0 ? " \(m % 60) min" : "") : "\(m) min") + " later"
+            }
+            pairs = [("Status", s("status")), ("Schedule", when), ("Next run", date("next")),
                      ("Last run", date("last_fired")), ("Expires", date("expires")),
                      ("Fires", (o["fires"] as? Int).map { SessionMeta.count($0) }), ("Created", date("created"))]
             // The title holds the first 200 characters: a longer prompt shows whole.
-            body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title ? nil : $0 }
+            // #2252: "cut" marks a prompt past dch's cap; it keeps its body and ends with "…".
+            let cut = SessionMeta.isTrue(o["cut"])
+            body = (o["prompt"] as? String).map { XrayCorpus.block($0) }.flatMap { $0 == title && !cut ? nil : $0 }.map { cut ? $0 + "\n…" : $0 }
         case .prs, .agents, .shells, .prompts, .refs, .search:
             return nil
         }

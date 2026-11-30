@@ -296,6 +296,22 @@ final class XrayListsTests: XCTestCase {
         XCTAssertNotNil(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-3","title":"Q"}}"#])).first?.info, "#2178: questions have details")
     }
 
+    func testScheduleCutAndJitter() throws {
+        func row(_ tail: String) throws -> XrayInfo {
+            try XCTUnwrap(XrayLists.decode(.schedules, lines([#"{"schedule":{"id":"j","prompt":"go","human":"Every day at 12:37 PM"\#(tail)}}"#])).first?.info)
+        }
+        func field(_ i: XrayInfo, _ l: String) -> String? { i.fields.first { $0.label == l }?.value }
+        XCTAssertEqual(try row(#","cut":true"#).body, "go\n…", "cut keeps the body even when the title equals it")
+        XCTAssertNil(try row("").body)
+        XCTAssertEqual(field(try row(#","jitter_s":1800"#), "Schedule"), "Every day at 12:37 PM · runs about 30 min later")
+        XCTAssertEqual(field(try row(#","jitter_s":5400"#), "Schedule"), "Every day at 12:37 PM · runs about 1 h 30 min later")
+        XCTAssertEqual(field(try row(#","jitter_s":30"#), "Schedule"), "Every day at 12:37 PM")
+        XCTAssertEqual(field(try row(""), "Schedule"), "Every day at 12:37 PM")
+        let f = try row(#","fires":3,"last_fired":"2026-11-27T08:04:00Z""#)
+        XCTAssertEqual(field(f, "Fires"), "3")
+        XCTAssertNotNil(field(f, "Last run"))
+    }
+
     // dch 1.211.0: "description" follows "note"; "cut" follows it when the 16 KB cap hit.
     private func descRow(_ tail: String) -> String {
         #"{"task":{"id":"12","title":"Fix the login test","status":"active","label":"in_progress","note":"first line",\#(tail)"created":null,"updated":null,"blocked_by":[]}}"#
