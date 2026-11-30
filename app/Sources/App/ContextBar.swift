@@ -355,11 +355,19 @@ struct XrayDrawer: View {
             capsules(tabs, tab)
         } else if tabs.count > 1 {
             Picker("X-ray tabs", selection: Binding(get: { tab }, set: { picked = $0 })) {
-                ForEach(tabs, id: \.self) { Text($0.segmentTitle).accessibilityLabel($0.title).tag($0) }   // #2102
+                ForEach(tabs, id: \.self) { Text(XrayTab.title($0, count: tabCount($0))).accessibilityLabel(XrayTab.spoken($0, count: tabCount($0))).tag($0) }   // #2102
             }
             .pickerStyle(.segmented)
             .accessibilityLabel("X-ray tabs")   // the nav title is gone
         }
+    }
+
+    /// #2243: the count in a tab's title, from what the tab draws; nil when unknown. #2184: a list still
+    /// streaming or cut has no count yet, so the title never shows a number that is still growing.
+    private func tabCount(_ tab: XrayTab) -> Int? {
+        if tab == .prs { return session.meta?.openCount }
+        guard settled.contains(tab), !cut.contains(tab) else { return nil }
+        return XrayTab.count(tab, items: lists[tab])
     }
 
     /// #2096: past four tabs the segments would cut their titles: capsules wrapping onto further lines (#2133: a scroll hid Questions and Schedules).
@@ -367,13 +375,13 @@ struct XrayDrawer: View {
         FlowLayout(spacing: 6) {
             ForEach(tabs, id: \.self) { t in
                 Button { picked = t } label: {
-                    Text(t.segmentTitle).font(.subheadline.weight(.medium)).fixedSize()
+                    Text(XrayTab.title(t, count: tabCount(t))).font(.subheadline.weight(.medium)).fixedSize()
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Capsule().fill(t == tab ? Color.accentColor : Color.secondary.opacity(0.15)))
                         .foregroundStyle(t == tab ? Color.white : Color.primary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(t.title)
+                .accessibilityLabel(XrayTab.spoken(t, count: tabCount(t)))
                 .accessibilityAddTraits(t == tab ? .isSelected : [])
             }
         }

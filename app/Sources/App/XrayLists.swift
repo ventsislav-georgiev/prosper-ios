@@ -135,6 +135,38 @@ enum XrayTab: Int, CaseIterable, Hashable {
     /// The picker's short label: five 71 pt segments cut "Pull requests" (#2102).
     var segmentTitle: String { self == .prs ? "PRs" : title }
 
+    /// #2243: the tab's title with its count, as the Mac: "PRs 11", "Questions 16", "Agents 2", "Shells 3";
+    /// "<Tab> 0" for a list known empty; the name alone when the count is unknown (nil) or the tab has none.
+    static func title(_ tab: XrayTab, count: Int?) -> String {
+        guard let n = count, tab.counted else { return tab.segmentTitle }
+        return "\(tab.segmentTitle) \(SessionMeta.count(n))"
+    }
+
+    /// #2243: VoiceOver's reading of it: "Pull requests, 11 open", "Questions, 16 open", "Agents, 2 running", "Shells, 3".
+    static func spoken(_ tab: XrayTab, count: Int?) -> String {
+        guard let n = count, tab.counted else { return tab.title }
+        let c = SessionMeta.count(n)
+        switch tab {
+        case .prs, .questions: return "\(tab.title), \(c) open"
+        case .agents: return "\(tab.title), \(c) running"
+        default: return "\(tab.title), \(c)"
+        }
+    }
+
+    private var counted: Bool { self == .prs || self == .questions || self == .agents || self == .shells }
+
+    /// #2243: n for a list tab from the list it draws (nil: not read yet, failed, unavailable). Questions
+    /// count the open ones, Agents the live ones (state running or background; `open` on an agent row),
+    /// Shells every row listed. PRs come from the session's meta, not a list.
+    static func count(_ tab: XrayTab, items: [XrayItem]?) -> Int? {
+        guard let items = items.map({ XrayItem.shown(tab, $0) }) else { return nil }
+        switch tab {
+        case .questions, .agents: return items.filter(\.open).count
+        case .shells: return items.count
+        default: return nil
+        }
+    }
+
     /// The read's flag and its rows' wrapper key; nil for the PRs and the #2096 corpus tabs.
     var kind: (flag: String, key: String)? {
         switch self {
@@ -457,7 +489,8 @@ enum XrayLists {
         let pairs: [(String, String?)] = [("Type", str(o, "type")), ("State", word), ("Started", when(started)),
                                           (state == "background" ? "Turn ended" : "Ended", when(ended)), ("Agent id", str(o, "id"))]
         return XrayItem(title: title, detail: [str(o, "type"), word, started.map { elapsed(end - $0) }].compactMap { $0 }.joined(separator: " · "),
-                        info: XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } }))
+                        info: XrayInfo(fields: pairs.compactMap { l, v in v.map { XrayInfo.Field(label: l, value: $0) } }),
+                        open: state == "running" || state == "background")   // #2243: `open` = live; the tab's count
     }
 
     static func shell(_ o: [String: Any], now: Date) -> XrayItem? {

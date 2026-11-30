@@ -264,6 +264,35 @@ final class ContextBarTests: XCTestCase {
         XCTAssertTrue(XrayTab.allCases.allSatisfy { $0.segmentTitle.count <= 9 })
     }
 
+    /// #2243: counts in the titles and VoiceOver labels; zero is known-empty, nil is unknown.
+    func testCountedTitles() {
+        XCTAssertEqual(XrayTab.title(.prs, count: 11), "PRs 11")
+        XCTAssertEqual(XrayTab.title(.questions, count: 16), "Questions 16")
+        XCTAssertEqual(XrayTab.title(.agents, count: 0), "Agents 0")
+        XCTAssertEqual(XrayTab.title(.shells, count: 3), "Shells 3")
+        XCTAssertEqual(XrayTab.title(.prs, count: nil), "PRs")
+        XCTAssertEqual(XrayTab.title(.tasks, count: 4), "Tasks")
+        XCTAssertEqual(XrayTab.spoken(.prs, count: 11), "Pull requests, 11 open")
+        XCTAssertEqual(XrayTab.spoken(.questions, count: 16), "Questions, 16 open")
+        XCTAssertEqual(XrayTab.spoken(.agents, count: 2), "Agents, 2 running")
+        XCTAssertEqual(XrayTab.spoken(.shells, count: 3), "Shells, 3")
+        XCTAssertEqual(XrayTab.spoken(.prs, count: 0), "Pull requests, 0 open")
+        XCTAssertEqual(XrayTab.spoken(.prs, count: nil), "Pull requests")
+        XCTAssertEqual(XrayTab.spoken(.memory, count: 2), "Memory")
+    }
+
+    /// #2243: Agents count the live (running, background) subagents; Shells every row; unread lists are unknown.
+    func testTabCountsFromLists() throws {
+        let now = Date()
+        let agents = ["running", "background", "done", "failed"].compactMap { XrayLists.agent(["type": "w", "state": $0], now: now) }
+        XCTAssertEqual(XrayTab.count(.agents, items: agents), 2)
+        XCTAssertEqual(XrayTab.count(.agents, items: []), 0)
+        XCTAssertNil(XrayTab.count(.agents, items: nil))
+        XCTAssertEqual(XrayTab.count(.shells, items: [XrayItem(title: "a", detail: ""), XrayItem(title: "b", detail: "")]), 2)
+        XCTAssertEqual(XrayTab.count(.questions, items: [XrayItem(title: "a", detail: ""), XrayItem(title: "b", detail: "", open: false)]), 1)
+        XCTAssertNil(XrayTab.count(.tasks, items: []))
+    }
+
     /// #2197: claude and codex only; nil and anything unexpected get no bar and no drawer.
     func testXrayOfferedForAgentSessionsOnly() {
         func s(_ a: String?) -> DchSession { var x = DchSession(name: "t"); x.agent = a; return x }

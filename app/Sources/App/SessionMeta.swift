@@ -71,6 +71,9 @@ struct SessionMeta: Hashable {
     /// Every open PR, beyond the 50 listed; nil from an older sender.
     var openTotal: Int?
     var openCount: Int { max(openTotal ?? 0, open.count) }
+    /// #2243: the Mac sent `prs: {open: []}`: a session known to have no PRs, not one not reported.
+    /// Set only when nothing else is left to draw, so the row and the bar stay as they were.
+    var knownEmpty = false
 
     static let maxChips = 3
     static let maxRepo = 18    // the Mac's cut
@@ -79,6 +82,7 @@ struct SessionMeta: Hashable {
     /// type or a negative count is dropped on its own; it never costs the row.
     init?(json: Any?) {
         guard let o = json as? [String: Any] else { return nil }
+        var listed = false
         if let p = o["prs"] as? [String: Any] {
             merged = Self.count(p["merged"])
             openTotal = Self.count(p["open_total"])
@@ -93,8 +97,12 @@ struct SessionMeta: Hashable {
                           draft: Self.isTrue(e["draft"]), conflict: e["mergeable"] as? String == "conflict",
                           autoMerge: Self.isTrue(e["autoMerge"]))
             }.prefix(50))
+            listed = p["open"] is [Any]
         }
-        if openCount == 0 && (merged ?? 0) == 0 { return nil }
+        if openCount == 0 && (merged ?? 0) == 0 {
+            guard listed else { return nil }
+            knownEmpty = true
+        }
     }
 
     init(open: [PR] = [], merged: Int? = nil, openTotal: Int? = nil) {

@@ -75,10 +75,24 @@ final class SessionMetaTests: XCTestCase {
 
     /// A meta with nothing to draw is nil, so the row gains no empty gap.
     func testNothingToShowIsNil() {
-        for j in [#"{}"#, #"{"prs":{"open":[]}}"#, #"{"prs":{"open":[],"merged":0}}"#, #"{"tasks":{"done":0,"total":0}}"#] {
+        for j in [#"{}"#, #"{"tasks":{"done":0,"total":0}}"#] {
             XCTAssertNil(meta(j), j)
         }
         XCTAssertNotNil(meta(#"{"prs":{"open":[],"merged":4}}"#))
+    }
+
+    /// #2243: `prs: {open: []}` is a known-empty list (a marker, nothing to draw); no prs key stays unknown (nil).
+    func testKnownEmptyPRList() {
+        for j in [#"{"prs":{"open":[]}}"#, #"{"prs":{"open":[],"merged":0}}"#] {
+            let m = try! XCTUnwrap(meta(j), j)
+            XCTAssertTrue(m.knownEmpty)
+            XCTAssertEqual(m.openCount, 0)
+            XCTAssertEqual(m.detailLines(RowDetails()), [SessionMeta.DetailLine()], "the row draws nothing")
+        }
+        XCTAssertNil(meta(#"{}"#)); XCTAssertNil(meta(#"{"prs":{}}"#))
+        let m = try! XCTUnwrap(meta(#"{"prs":{"open":[],"merged":4}}"#))
+        XCTAssertFalse(m.knownEmpty)
+        XCTAssertEqual(m, SessionMeta(merged: 4))
     }
 
     /// A whole list row with meta keeps the row; a row without keeps meta nil.
