@@ -293,6 +293,21 @@ final class ContextBarTests: XCTestCase {
         XCTAssertNil(XrayTab.count(.tasks, items: []))
     }
 
+    /// #2259: a whole list keeps its count under Updating...; cut rows and no list show none.
+    func testTabCountKeepsAWholeListWhileUpdating() {
+        let rows = [XrayItem(title: "a", detail: ""), XrayItem(title: "b", detail: "", open: false), XrayItem(title: "c", detail: "")]
+        var s = XrayLists.Shown()
+        XCTAssertNil(XrayDrawer.tabCount(.questions, shown: s))
+        s.got(.questions, rows, whole: true)   // cached, not settled
+        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s), 2)
+        s.got(.questions, rows + rows, whole: false)
+        s.settle(.questions, final: false, partial: true)
+        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s), 2)
+        s.got(.shells, rows, whole: false)
+        s.settle(.shells, final: true, partial: true)
+        XCTAssertNil(XrayDrawer.tabCount(.shells, shown: s))
+    }
+
     /// #2197: claude and codex only; nil and anything unexpected get no bar and no drawer.
     func testXrayOfferedForAgentSessionsOnly() {
         func s(_ a: String?) -> DchSession { var x = DchSession(name: "t"); x.agent = a; return x }

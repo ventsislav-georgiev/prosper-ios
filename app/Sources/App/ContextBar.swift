@@ -390,12 +390,16 @@ struct XrayDrawer: View {
         }
     }
 
-    /// #2243: the count in a tab's title, from what the tab draws; nil when unknown. #2184: a list still
-    /// streaming or cut has no count yet, so the title never shows a number that is still growing.
+    /// #2243: the count in a tab's title, from what the tab draws; nil when unknown.
     private func tabCount(_ tab: XrayTab) -> Int? {
         if tab == .prs { return session.meta?.openCount }
-        guard settled.contains(tab), !cut.contains(tab) else { return nil }
-        return XrayTab.count(tab, items: lists[tab])
+        return Self.tabCount(tab, shown: shown)
+    }
+
+    /// #2259: a whole list on screen keeps its count while Updating...; cut/partial rows show none (narrows #2184 to partial rows).
+    static func tabCount(_ tab: XrayTab, shown: XrayLists.Shown) -> Int? {
+        guard let items = shown.lists[tab], !shown.cut.contains(tab) else { return nil }
+        return XrayTab.count(tab, items: items)
     }
 
     /// #2096: past four tabs the segments would cut their titles: capsules wrapping onto further lines (#2133: a scroll hid Questions and Schedules).
