@@ -1505,4 +1505,185 @@ final class XrayListsTests: XCTestCase {
         await closed.value
         XCTAssertEqual(ended, [], "the drawer closed: not reported")
     }
+
+    // MARK: - #2268: a failed tasks_command (dch's "tasks_command:" warn) is a failed Tasks read
+
+    /// dch 1.243.0's `--tasks --json` shapes: a header (its source, a warn), the rows, a done line (its warn).
+    private func tasksAnswer(_ source: String, warn: String? = nil, rows: [String] = [], doneWarn: String? = nil) -> [String] {
+        func w(_ s: String?) -> String { s.map { #","warn":"\#($0)""# } ?? "" }
+        return [#"{"schema":1,"block":"tasks","session":"api","source":"\#(source)","title":"api","partial":false\#(w(warn))}"#] + rows
+            + [#"{"done":true,"count":\#(rows.count),"dropped":0\#(w(doneWarn))}"#]
+    }
+    private func taskRows(_ title: String, _ n: Int) -> [String] { (1...n).map { #"{"task":{"id":"\#($0)","title":"\#(title) \#($0)","status":"pending"}}"# } }
+    private let exit1 = "tasks_command: exit 1: ledger unreadable", wall = "tasks_command: stopped early after 5 s"
+    /// The command failed before any row: dch's built-in list (A) or none (B), the warn on the header.
+    private var builtIn: [String] { tasksAnswer("claude", warn: exit1, rows: taskRows("Claude", 2)) }
+    private var failureLine: [String] { tasksAnswer("none", warn: wall) }
+    /// (C) the command's rows cut short, the warn on the done line.
+    private var cutShort: [String] { tasksAnswer("command", rows: taskRows("Cut", 2), doneWarn: wall) }
+
+    /// The drawer's Tasks state as XrayDrawer wires `live` (Shown, unavailable, the note).
+    @MainActor private final class TasksDrawer {
+        var s = XrayLists.Shown(), u = Set<XrayTab>(), warned = 0
+        var titles: [String]? { s.lists[.tasks]?.map(\.title) }
+        var note: XrayDrawer.ListNote {
+            XrayDrawer.listNote(tab: .tasks, rows: !(s.lists[.tasks] ?? []).isEmpty, final: s.settled.contains(.tasks),
+                                unavailable: u.contains(.tasks), partial: s.cut.contains(.tasks), why: s.why)
+        }
+        func live(_ name: String, _ f: Fake) async {
+            await XrayLists.live(name: name, ops: [.ctl, .xray], over: f,
+                                 failed: { XrayDrawer.failed($0, shown: &self.s, unavailable: &self.u) },
+                                 warned: { self.warned += 1; XrayDrawer.tasksFailed(why: $0, block: $1, shown: &self.s, unavailable: &self.u) },
+                                 settled: { self.s.settle($0, final: $1, partial: $2) },
+                                 partialRows: { XrayDrawer.got($0, $1, whole: false, shown: &self.s, unavailable: &self.u) },
+                                 replayed: { self.s.replay($0, $1, landed: $2) },
+                                 ended: { for t in $0 { self.s.stop(t) } },
+                                 each: { XrayDrawer.got($0, $1, whole: true, shown: &self.s, unavailable: &self.u) })
+        }
+    }
+
+    /// A one-shot answer with the warn on its header (dch's built-in list, or none) is never shown; with nothing
+    /// shown it ends "Tasks unavailable" and the warn; a shown list stays (R3).
+    @MainActor func testTasksHeaderWarnIsAFailedRead() async {
+        for (name, answer) in [("hdr-builtin", builtIn), ("hdr-none", failureLine)] {
+            let f = Fake()   // the follow refused: the one-shot is the only read
+            f.replies["--tasks"] = (lines(answer), 0)
+            let d = TasksDrawer()
+            await d.live(name, f)
+            XCTAssertNil(d.titles, "\(name): never dch's built-in list")
+            XCTAssertEqual(d.note, .text("Tasks unavailable\n" + (name == "hdr-builtin" ? exit1 : wall)), name)
+        }
+        let f = Fake()
+        f.replies["--tasks"] = (lines(tasksAnswer("command", rows: taskRows("Kept", 1))), 0)
+        await TasksDrawer().live("hdr-kept", f)   // caches "Kept 1"
+        f.replies["--tasks"] = (lines(builtIn), 0)
+        let d = TasksDrawer()
+        await d.live("hdr-kept", f)
+        XCTAssertEqual(d.titles, ["Kept 1"], "the shown list stays (R3)")
+        XCTAssertEqual(d.s.why, exit1)
+    }
+
+    /// A one-shot answer with the warn on its done line (the command's rows, cut short) is never a whole list:
+    /// with nothing shown its rows show cut; over a shown list they never replace it (R2).
+    @MainActor func testTasksDoneLineWarnIsAFailedRead() async {
+        XCTAssertEqual(XrayCorpus.commandWarn(lines(cutShort))?.why, wall)
+        XCTAssertEqual(XrayCorpus.commandWarn(lines(cutShort))?.command, true)
+        let f = Fake()
+        f.replies["--tasks"] = (lines(cutShort), 0)
+        let d = TasksDrawer()
+        await d.live("done-cut", f)
+        XCTAssertEqual(d.titles, ["Cut 1", "Cut 2"])
+        XCTAssertEqual(d.note, .cut, "cut, never a whole list")
+        XCTAssertTrue(d.u.contains(.tasks), "no whole answer")
+        var replayed: [XrayItem]?
+        await XrayLists.live(name: "done-cut", ops: [.ctl, .xray], over: Fake(), replayed: { _, i, _ in replayed = i }) { _, _ in }
+        XCTAssertNil(replayed, "a cut answer isn't cached")
+
+        f.replies["--tasks"] = (lines(tasksAnswer("command", rows: taskRows("Kept", 1))), 0)
+        await TasksDrawer().live("done-kept", f)
+        f.replies["--tasks"] = (lines(cutShort), 0)
+        let k = TasksDrawer()
+        await k.live("done-kept", f)
+        XCTAssertEqual(k.titles, ["Kept 1"], "R2: no partial replaces a whole list")
+        XCTAssertFalse(k.s.cut.contains(.tasks))
+    }
+
+    /// A warned follow block over shown rows keeps them and drops "Updating…" (R3); a clean block replaces them.
+    @MainActor func testWarnedFollowBlockKeepsTheShownRows() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        let d = TasksDrawer()
+        let live = Task { await d.live("follow-kept", f) }
+        try await until { f.stream != nil }
+        f.stream?.yield(chunk(tasksAnswer("command", rows: taskRows("Live", 2))))
+        try await until { d.titles == ["Live 1", "Live 2"] && d.note == XrayDrawer.ListNote.none }
+        f.stream?.yield(chunk(tasksAnswer("command", rows: taskRows("Live", 1)).map { $0.replacingOccurrences(of: #""partial":false"#, with: #""partial":true"#) }))
+        try await until { d.note == .updating }
+        for block in [builtIn, cutShort] {
+            f.stream?.yield(chunk(block))
+            try await until { d.warned == (block == builtIn ? 1 : 2) }
+            XCTAssertEqual(d.titles, ["Live 1", "Live 2"], "kept (R2/R3)")
+            XCTAssertEqual(d.note, XrayDrawer.ListNote.none, "a failed block drops Updating… (R3)")
+        }
+        f.stream?.yield(chunk(tasksAnswer("command", rows: taskRows("Next", 1))))
+        try await until { d.titles == ["Next 1"] }
+        XCTAssertNil(d.s.why, "an answer clears the warn")
+        live.cancel()
+        f.stream?.finish()
+        await live.value
+    }
+
+    /// With nothing shown a warned follow block lands at once (the follow re-runs the command: its own retry):
+    /// "Tasks unavailable" and the warn, or the command's cut-short rows under "Updating…" (cut once the follow ends).
+    @MainActor func testWarnedFollowBlockWithNothingShownLandsAtOnce() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        let d = TasksDrawer()
+        let live = Task { await d.live("follow-none", f) }
+        try await until { f.stream != nil }
+        XCTAssertEqual(d.note, .loading)
+        f.stream?.yield(chunk(failureLine))
+        try await until { d.warned == 1 }
+        XCTAssertEqual(d.note, .text("Tasks unavailable\n" + wall), "at once, no Reading… for good")
+        live.cancel()
+        f.stream?.finish()
+        await live.value
+
+        let g = Fake()
+        g.holdFollow = true
+        let c = TasksDrawer()
+        let cut = Task { await c.live("follow-cut", g) }
+        try await until { g.stream != nil }
+        g.stream?.yield(chunk(cutShort))
+        try await until { c.warned == 1 }
+        XCTAssertEqual(c.titles, ["Cut 1", "Cut 2"])
+        XCTAssertEqual(c.note, .updating, "the command's cut rows, more to come")
+        g.stream?.finish()
+        await cut.value
+        XCTAssertEqual(c.note, .cut, "the follow over: final but cut")
+    }
+
+    /// The follow repeats a block on each state: the same warned block counts once; a different one counts again.
+    @MainActor func testRepeatedWarnedFollowBlockCountsOnce() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        let d = TasksDrawer()
+        let live = Task { await d.live("follow-repeat", f) }
+        try await until { f.stream != nil }
+        let barrier = [#"{"schema":1,"block":"memory","source":"claude"}"#, #"{"memory":{"id":"m","title":"Mem"}}"#, #"{"done":true}"#]
+        f.stream?.yield(chunk(builtIn))
+        try await until { d.warned == 1 }
+        f.stream?.yield(chunk(builtIn + barrier))   // each block its own chunk, as dch sends them per state
+        try await until { d.s.settled.contains(.memory) }
+        XCTAssertEqual(d.warned, 1, "the same block again counts once")
+        f.stream?.yield(chunk(failureLine + barrier))
+        try await until { d.warned == 2 }
+        XCTAssertEqual(d.s.why, wall)
+        live.cancel()
+        f.stream?.finish()
+        await live.value
+    }
+
+    /// A clean answer (no warn, or a warn without the "tasks_command:" prefix) is still a whole list, one-shot or block.
+    @MainActor func testCleanTasksAnswerStillShown() async throws {
+        let clean = tasksAnswer("claude", rows: taskRows("Claude", 1))
+        let slow = tasksAnswer("command", rows: taskRows("Cmd", 1), doneWarn: "tasks_command was slow")
+        XCTAssertNil(XrayCorpus.commandWarn(lines(clean)))
+        XCTAssertNil(XrayCorpus.commandWarn(lines(slow)))
+        for (name, answer, title) in [("clean-once", clean, "Claude 1"), ("slow-once", slow, "Cmd 1")] {
+            let f = Fake()
+            f.replies["--tasks"] = (lines(answer), 0)
+            let d = TasksDrawer()
+            await d.live(name, f)
+            XCTAssertEqual(d.titles, [title], name)
+            XCTAssertEqual(d.note, XrayDrawer.ListNote.none, name)
+            XCTAssertEqual(d.warned, 0, name)
+        }
+        let f = Fake()
+        f.follow = [chunk(clean)]
+        let d = TasksDrawer()
+        await d.live("clean-follow", f)
+        XCTAssertEqual(d.titles, ["Claude 1"])
+        XCTAssertEqual(d.warned, 0)
+    }
 }

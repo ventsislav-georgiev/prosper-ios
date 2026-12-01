@@ -263,6 +263,7 @@ struct XrayDrawer: View {
             } else {
                 await XrayLists.live(name: session.name, ops: ops, over: transport,
                                      failed: { Self.failed($0, shown: &shown, unavailable: &unavailable) },
+                                     warned: { Self.tasksFailed(why: $0, block: $1, shown: &shown, unavailable: &unavailable) },   // #2268
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2187: a partial block un-settles
                                      partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },   // #2259: held
                                      replayed: { shown.replay($0, $1, landed: $2) },   // #2259: the cache's time
@@ -337,10 +338,11 @@ struct XrayDrawer: View {
     /// a failed read (Agents and Shells keep #2175's wording), else "No …".
     /// #2187: `partial` (dch #783: rows may be missing) never reads as "No …": not final, still the
     /// spinner; final (nothing more coming) with rows, a "Not all shown" footer, without, "<Tab> incomplete".
-    static func listNote(tab: XrayTab, rows: Bool, final: Bool, unavailable: Bool, partial: Bool = false) -> ListNote {
+    /// #2268: `why`, a failed tasks_command's warn, goes on a line under "Tasks unavailable".
+    static func listNote(tab: XrayTab, rows: Bool, final: Bool, unavailable: Bool, partial: Bool = false, why: String? = nil) -> ListNote {
         if !final { return rows ? .updating : .loading }
         if rows { return partial ? .cut : .none }
-        if unavailable { return .text(tab == .agents || tab == .shells ? emptyText(tab: tab, unavailable: true)! : tab.title + " unavailable") }
+        if unavailable { return .text(tab == .agents || tab == .shells ? emptyText(tab: tab, unavailable: true)! : tab.title + " unavailable" + (why.map { "\n" + $0 } ?? "")) }
         if partial { return .text(tab.title + " incomplete") }
         return emptyText(tab: tab, unavailable: false).map(ListNote.text) ?? .none
     }
@@ -356,6 +358,12 @@ struct XrayDrawer: View {
     static func failed(_ tab: XrayTab, shown: inout XrayLists.Shown, unavailable: inout Set<XrayTab>) {
         unavailable.insert(tab)
         if !XrayLists.followed.contains(tab) { shown.stop(tab) }
+    }
+
+    /// #2268: a Tasks read whose tasks_command failed (XrayLists.live `warned`): no whole answer, so unavailable.
+    static func tasksFailed(why: String, block: [XrayItem]?, shown: inout XrayLists.Shown, unavailable: inout Set<XrayTab>) {
+        unavailable.insert(.tasks)
+        shown.tasksFailed(why: why, block: block)
     }
 
     /// #2259 (the Mac's #2215 line): over a kept list whose reads stopped for good, when it landed:
@@ -473,7 +481,8 @@ struct XrayDrawer: View {
         // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
         let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
         let note = Self.listNote(tab: tab, rows: !all.isEmpty, final: noReads || settled.contains(tab),
-                                 unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab))
+                                 unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab),
+                                 why: tab == .tasks ? shown.why : nil)
         if note == .updating { Self.noteView(note) }
         // #2259: a kept list whose reads ended for good says how old it is; none while reads go on.
         else if !all.isEmpty, let landed = shown.stale(tab) {

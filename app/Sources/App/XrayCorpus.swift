@@ -92,6 +92,24 @@ enum XrayCorpus {
         d.split(separator: UInt8(ascii: "\n")).contains { object(Data($0)).map { $0["block"] != nil || $0["schema"] != nil } ?? false }
     }
 
+    /// #2268 (dch 1.243.0): a failed tasks_command never makes dch exit non-zero: it answers its built-in list (or
+    /// none) with a "tasks_command:" warn on the header, or the command's rows cut short with it on the done line.
+    /// That warn (nil: none), and whether the header's `source` is the command (its rows are the cut-short ones).
+    static func commandWarn(_ d: Data) -> (why: String, command: Bool)? {
+        var header: [String: Any]?, done: [String: Any]?
+        for line in d.split(separator: UInt8(ascii: "\n")) {
+            guard let o = object(Data(line)) else { continue }
+            if header == nil, o["block"] != nil { header = o } else if o["done"] != nil { done = o }
+        }
+        return commandWarn(header: header, done: done)
+    }
+
+    static func commandWarn(header: [String: Any]?, done: [String: Any]?) -> (why: String, command: Bool)? {
+        guard let w = [header?["warn"], done?["warn"]].lazy.compactMap({ $0 as? String }).first(where: { $0.hasPrefix("tasks_command:") })
+        else { return nil }
+        return (SessionMeta.plain(w), header?["source"] as? String == "command")
+    }
+
     /// #2262: a questions header's `stale: true` (a failed run's kept answer): nil when not stale,
     /// `.some(nil)` with no usable `age`, else `.some(now - age)`. A fresh cache hit (`cached`, no `stale`) is nil.
     static func stale(_ d: Data, now: Date = Date()) -> Date?? {

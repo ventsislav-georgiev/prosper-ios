@@ -260,6 +260,7 @@ enum XrayLists {
     /// (Prompts reads the corpus, which feeds Refs too).
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     warned: @escaping @MainActor (_ why: String, _ block: [XrayItem]?) -> Void = { _, _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
@@ -268,11 +269,12 @@ enum XrayLists {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows, replayed)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
-        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, staleAnswer: staleAnswer, each: { shown($0, $1, !$2); settled($0, true, $2) })
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, warned: warned, staleAnswer: staleAnswer, each: { shown($0, $1, !$2); settled($0, true, $2) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
                              failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                             warned: @escaping @MainActor (_ why: String, _ block: [XrayItem]?) -> Void = { _, _ in },
                              staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
                              each: @escaping @MainActor (XrayTab, [XrayItem], _ partial: Bool) -> Void) async {
         await withTaskGroup(of: [(XrayTab, [XrayItem], Bool, Date??)].self) { g in
@@ -301,6 +303,14 @@ enum XrayLists {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
                         guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
                         guard XrayCorpus.hasHeader(r.stdout) else { log.error("xray \(kind.flag, privacy: .public) no header"); await failed(tab); return [] }   // #2259
+                        // #2268: dch's "tasks_command:" warn is a failed read, never a list; the command's cut-short rows go as partial
+                        if tab == .tasks, let w = XrayCorpus.commandWarn(r.stdout) {
+                            log.error("xray --tasks tasks_command failed")
+                            await warned(w.why, nil)
+                            let cut = w.command ? decode(tab, r.stdout) : []
+                            if cut.isEmpty { await failed(tab); return [] }
+                            return [(tab, cut, true, nil)]
+                        }
                         return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout), tab == .questions ? XrayCorpus.stale(r.stdout) : nil)]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
@@ -449,8 +459,12 @@ enum XrayLists {
     /// #2259: given `partialRows`, a partial list goes there, not to `each` (see `cached`).
     /// #2259: `ended` gets the followed tabs when the follow throws or ends while not cancelled
     /// (the drawer still open): their reads are over for good.
+    /// #2268: `warned` gets a Tasks read whose tasks_command failed (dch's warn): a one-shot's (`block` nil; its cut-short
+    /// command rows go as partial, else it fails) or a follow block's (its cut-short command rows, [] for none; the follow
+    /// re-runs the command, so it lands at once). Such a block is never delivered as a list; the same one again counts once.
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                     warned: @escaping @MainActor (_ why: String, _ block: [XrayItem]?) -> Void = { _, _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
@@ -465,16 +479,26 @@ enum XrayLists {
             guard !s.tabs.contains(tab) else { return }
             failed(tab)
             if s.answered(tab, partial: false) { settled(tab, true, false) }
-        }, staleAnswer: staleAnswer) { tab, items, partial in
+        }, warned: { why, block in if !s.tabs.contains(.tasks) { warned(why, block) } },
+           staleAnswer: staleAnswer) { tab, items, partial in
             guard !s.tabs.contains(tab) else { return }
             each(tab, items, !partial)
             if s.answered(tab, partial: partial) { settled(tab, true, partial) }
         }
         var f = XrayFollow()
+        var failedBlock: (why: String, rows: [XrayItem])?   // #2268: the last warned Tasks block
         do {
             for try await chunk in t.ctlStream(argv: ["--xray", name, "--json", "--follow", "--tasks", "--memory", "--schedules"]) {
                 for tab in f.feed(chunk) {
                     let items = f.items(tab)
+                    if tab == .tasks, let w = f.commandWarn(tab) {   // #2268
+                        let cut = w.command ? items : []
+                        if let b = failedBlock, b == (w.why, cut) { continue }
+                        failedBlock = (w.why, cut)
+                        await MainActor.run { s.tabs.insert(tab); warned(w.why, cut) }
+                        continue
+                    }
+                    if tab == .tasks { failedBlock = nil }
                     let partial = f.isPartial(tab)
                     await MainActor.run { s.tabs.insert(tab); each(tab, items, !partial); settled(tab, !partial, partial) }
                 }
@@ -520,12 +544,13 @@ enum XrayLists {
         private var held: [XrayTab: [XrayItem]] = [:]
         private var landed: [XrayTab: Date?] = [:]   // #2259: when each shown whole list landed (nil: unknown)
         private var stopped = Set<XrayTab>()   // #2259: tabs whose reads ended for good this opening
+        private(set) var why: String?   // #2268: the last failed tasks_command's warn ("Tasks unavailable" says it)
 
         /// #2262: the shown whole list is dch's kept older answer (a failed run), landed `landed` ago (nil: unknown).
         mutating func markStale(_ tab: XrayTab, landed: Date?) { self.landed[tab] = .some(landed); stopped.insert(tab) }
 
         mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool, now: Date = Date()) {
-            if whole { replay(tab, items, landed: now); stopped.remove(tab) } else { held[tab] = items }
+            if whole { replay(tab, items, landed: now); stopped.remove(tab); if tab == .tasks { why = nil } } else { held[tab] = items }
         }
 
         /// #2259: a cached whole list, landed when it was cached; it doesn't end a stop (it is no answer).
@@ -540,6 +565,17 @@ enum XrayLists {
         func stale(_ tab: XrayTab) -> Date?? {
             guard stopped.contains(tab), lists[tab] != nil else { return nil }
             return .some(landed[tab] ?? nil)
+        }
+
+        /// #2268: a Tasks read whose tasks_command failed: never shown as a list. A one-shot's (`block` nil) only notes
+        /// `why`; its read settles it. A follow block lands at once: a shown whole list stays and drops "Updating…" (R3);
+        /// with none, its cut-short command rows show under "Updating…" (cut once the follow ends), else "Tasks unavailable".
+        mutating func tasksFailed(why: String, block rows: [XrayItem]?) {
+            self.why = why
+            guard let rows else { return }
+            held[.tasks] = rows.isEmpty ? nil : rows
+            settle(.tasks, final: true, partial: !rows.isEmpty)
+            if !rows.isEmpty, cut.contains(.tasks) { settled.remove(.tasks) }
         }
 
         mutating func settle(_ tab: XrayTab, final: Bool, partial: Bool) {
@@ -727,6 +763,7 @@ struct XrayFollow {
     private var open: XrayTab?
     private var partial = Set<XrayTab>()   // #2187: the tabs whose last block header said `partial: true`
     private var titles: [XrayTab: String] = [:]   // #2242: each block header's `title`
+    private var ends: [XrayTab: (header: [String: Any], done: [String: Any]?)] = [:]   // #2268: each block's header and done line
     private var line = Data()
     private var skipping = false
     /// A first block arrived: the stream carries the lists.
@@ -751,7 +788,13 @@ struct XrayFollow {
     }
 
     /// #2187: the tab's last block was `partial: true`: rows may be missing.
-    func isPartial(_ tab: XrayTab) -> Bool { partial.contains(tab) }
+    /// #2268: a block whose tasks_command failed is cut too.
+    func isPartial(_ tab: XrayTab) -> Bool { partial.contains(tab) || commandWarn(tab) != nil }
+
+    /// #2268: the tab's last block's "tasks_command:" warn (header or done line), as XrayCorpus.commandWarn.
+    func commandWarn(_ tab: XrayTab) -> (why: String, command: Bool)? {
+        ends[tab].flatMap { XrayCorpus.commandWarn(header: $0.header, done: $0.done) }
+    }
 
     func items(_ tab: XrayTab) -> [XrayItem] {
         let list = tab == .tasks ? titles[tab].map(SessionMeta.plain) : nil   // #2242
@@ -766,10 +809,12 @@ struct XrayFollow {
                 rows[open] = []; started = true
                 if o["partial"] as? Bool == true { partial.insert(open) } else { partial.remove(open) }   // #2187
                 titles[open] = o["title"] as? String
+                ends[open] = (o, nil)
             }
             return open
         }
         if o["done"] != nil {
+            if let open { ends[open]?.done = o }
             defer { open = nil }
             return open
         }
