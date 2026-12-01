@@ -658,22 +658,12 @@ struct XrayDrawer: View {
             if !pr.title.isEmpty { Text(verbatim: pr.title).foregroundStyle(.primary).lineLimit(2) }
             let badges = pr.badges
             if !badges.isEmpty {
-                // One line when they all fit, else two (six badges are wider than a phone); never cut, never hidden.
-                ViewThatFits(in: .horizontal) {
-                    Self.badgeLine(badges)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Self.badgeLine(Array(badges.prefix(3)))
-                        Self.badgeLine(Array(badges.dropFirst(3)))
-                    }
-                }
+                // Wrapped greedily (up to eight badges, any count or text size); never cut, never hidden.
+                FlowLayout(spacing: 6) { ForEach(badges, id: \.self) { Self.badge($0) } }
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([pr.chip, pr.title, pr.statusWords].filter { !$0.isEmpty }.joined(separator: ", "))
-    }
-
-    private static func badgeLine(_ badges: [SessionMeta.PR.Badge]) -> some View {
-        HStack(spacing: 6) { ForEach(badges, id: \.self) { badge($0) } }
     }
 
     private static func badge(_ b: SessionMeta.PR.Badge) -> some View {
