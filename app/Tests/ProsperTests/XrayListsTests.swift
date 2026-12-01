@@ -1292,4 +1292,122 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(open(nil), true)
         XCTAssertEqual(open("garbage"), true)
     }
+
+    // MARK: - #2259 stale line (QA n1) and INFO 3
+
+    /// #2259: the line's wording, one helper (the Mac's #2215 format): floored, minutes at least 1.
+    func testStaleLineWording() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func line(_ ago: TimeInterval?) -> (String, String) {
+            let l = XrayDrawer.staleLine(landed: ago.map { now.addingTimeInterval(-$0) }, now: now)
+            return (l.text, l.spoken)
+        }
+        XCTAssertTrue(line(0) == ("Updated 1m ago", "Updated 1 minute ago"))
+        XCTAssertTrue(line(59) == ("Updated 1m ago", "Updated 1 minute ago"))
+        XCTAssertTrue(line(119) == ("Updated 1m ago", "Updated 1 minute ago"))
+        XCTAssertTrue(line(300) == ("Updated 5m ago", "Updated 5 minutes ago"))
+        XCTAssertTrue(line(61 * 60) == ("Updated 1h ago", "Updated 1 hour ago"))
+        XCTAssertTrue(line(25 * 3600) == ("Updated 1d ago", "Updated 1 day ago"))
+        XCTAssertTrue(line(50 * 3600) == ("Updated 2d ago", "Updated 2 days ago"))
+        XCTAssertTrue(line(nil) == ("Updated earlier", "Updated earlier"))
+    }
+
+    /// #2259: a kept whole list is stale only once its reads stopped for good; a later whole answer clears it.
+    func testShownStaleOnlyAfterAStop() {
+        let t0 = Date(timeIntervalSince1970: 1_000), t1 = Date(timeIntervalSince1970: 2_000)
+        for tab in [XrayTab.tasks, .memory, .schedules, .prompts, .refs, .questions] {
+            var s = XrayLists.Shown()
+            s.got(tab, [XrayItem(title: "a", detail: "")], whole: true, now: t0)
+            XCTAssertNil(s.stale(tab), "\(tab): reads go on: no line")
+            s.stop(tab)
+            XCTAssertEqual(s.stale(tab), .some(t0), "\(tab): stopped: the list's landed time")
+            s.got(tab, [XrayItem(title: "p", detail: "")], whole: false)
+            XCTAssertEqual(s.stale(tab), .some(t0), "\(tab): a partial is no answer")
+            s.got(tab, [XrayItem(title: "b", detail: "")], whole: true, now: t1)
+            XCTAssertNil(s.stale(tab), "\(tab): a whole answer clears it")
+
+            var r = XrayLists.Shown()
+            r.replay(tab, [XrayItem(title: "c", detail: "")], landed: nil)
+            r.stop(tab)
+            XCTAssertEqual(r.stale(tab), .some(nil), "\(tab): no time: Updated earlier")
+            r.replay(tab, [XrayItem(title: "c", detail: "")], landed: t0)
+            XCTAssertEqual(r.stale(tab), .some(t0), "\(tab): a replay keeps the stop, carries the cache's time")
+
+            var e = XrayLists.Shown()
+            e.stop(tab)
+            XCTAssertNil(e.stale(tab), "\(tab): no list: no line")
+            XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: true), .text(tab.title + " unavailable"))
+        }
+    }
+
+    /// #2259: a failed one-shot (Prompts, Refs, Questions) stops its tab; a followed tab's one-shot failure doesn't.
+    func testFailedStopsOnlyOneShotTabs() {
+        for tab in [XrayTab.tasks, .memory, .schedules, .prompts, .refs, .questions] {
+            var s = XrayLists.Shown(), u = Set<XrayTab>()
+            s.got(tab, [XrayItem(title: "a", detail: "")], whole: true)
+            XrayDrawer.failed(tab, shown: &s, unavailable: &u)
+            XCTAssertEqual(u, [tab])
+            XCTAssertEqual(s.stale(tab) != nil, !XrayLists.followed.contains(tab), "\(tab)")
+        }
+    }
+
+    /// #2259 INFO 3: a tab unavailable after a failure stays so through a partial block; a whole answer clears it.
+    func testPartialKeepsUnavailable() {
+        for tab in [XrayTab.tasks, .memory, .schedules, .prompts, .refs, .questions] {
+            var s = XrayLists.Shown(), u: Set<XrayTab> = [tab]
+            XrayDrawer.got(tab, [], whole: false, shown: &s, unavailable: &u)
+            XrayDrawer.got(tab, [XrayItem(title: "p", detail: "")], whole: false, shown: &s, unavailable: &u)
+            XCTAssertEqual(u, [tab], "\(tab): a partial is not an answer")
+            XrayDrawer.got(tab, [], whole: true, shown: &s, unavailable: &u)
+            XCTAssertEqual(u, [], "\(tab): a whole answer is")
+        }
+    }
+
+    /// #2259: a replayed cache list carries the time it was cached.
+    @MainActor func testCacheReplayCarriesItsLandedDate() async throws {
+        let f = Fake()
+        f.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])]
+        let before = Date()
+        await XrayLists.live(name: "landed", ops: [.ctl, .xray], over: f) { _, _ in }
+        let after = Date()
+        f.holdFollow = true
+        f.held = ["--json", "--tasks", "--questions", "--memory", "--schedules"]
+        var got: [XrayTab: Date?] = [:]
+        var each = 0
+        let live = Task { await XrayLists.live(name: "landed", ops: [.ctl, .xray], over: f, replayed: { tab, _, d in got[tab] = d }) { _, _ in each += 1 } }
+        try await until { got[.tasks] != nil }
+        let d = try XCTUnwrap(got[.tasks] ?? nil)
+        XCTAssertTrue(d >= before && d <= after, "the cache's time, not now")
+        XCTAssertEqual(each, 0, "a replay goes to `replayed`, not `each`")
+        live.cancel()
+        await live.value
+    }
+
+    /// #2259: a follow that throws or ends while not cancelled reports the followed tabs; a cancelled one doesn't.
+    @MainActor func testFollowEndReportsItsTabs() async throws {
+        let f = Fake()
+        f.holdFollow = true
+        var ended: [Set<XrayTab>] = []
+        let live = Task { await XrayLists.live(name: "end", ops: [.ctl, .xray], over: f, ended: { ended.append($0) }) { _, _ in } }
+        try await until { f.stream != nil }
+        f.stream?.finish(throwing: TransportError.server("gone"))
+        await live.value
+        XCTAssertEqual(ended, [[.tasks, .memory, .schedules]], "thrown: over for good")
+
+        let g = Fake()
+        g.follow = []
+        ended = []
+        await XrayLists.live(name: "end2", ops: [.ctl, .xray], over: g, ended: { ended.append($0) }) { _, _ in }
+        XCTAssertEqual(ended, [[.tasks, .memory, .schedules]], "ended: over for good")
+
+        let h = Fake()
+        h.holdFollow = true
+        ended = []
+        let closed = Task { await XrayLists.live(name: "end3", ops: [.ctl, .xray], over: h, ended: { ended.append($0) }) { _, _ in } }
+        try await until { h.stream != nil }
+        closed.cancel()
+        h.stream?.finish(throwing: CancellationError())
+        await closed.value
+        XCTAssertEqual(ended, [], "the drawer closed: not reported")
+    }
 }

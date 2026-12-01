@@ -261,10 +261,13 @@ struct XrayDrawer: View {
                                                  settled: { for t in [XrayTab.agents, .shells] { shown.settle(t, final: true, partial: false) } },   // never partial
                                                  each: { unavailable = []; shown.got($0, $1, whole: true) })
             } else {
-                await XrayLists.live(name: session.name, ops: ops, over: transport, failed: { unavailable.insert($0) },
+                await XrayLists.live(name: session.name, ops: ops, over: transport,
+                                     failed: { Self.failed($0, shown: &shown, unavailable: &unavailable) },
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2187: a partial block un-settles
-                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },   // #2259: held
-                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
+                                     partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },   // #2259: held
+                                     replayed: { shown.replay($0, $1, landed: $2) },   // #2259: the cache's time
+                                     ended: { for t in $0 { shown.stop(t) } },   // #2259: the follow is over for good
+                                     each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         }
     }
@@ -339,6 +342,28 @@ struct XrayDrawer: View {
         if unavailable { return .text(tab == .agents || tab == .shells ? emptyText(tab: tab, unavailable: true)! : tab.title + " unavailable") }
         if partial { return .text(tab.title + " incomplete") }
         return emptyText(tab: tab, unavailable: false).map(ListNote.text) ?? .none
+    }
+
+    /// #2259: a read's rows. Only a whole answer clears "unavailable"; a partial is not an answer (QA INFO 3).
+    static func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool, shown: inout XrayLists.Shown, unavailable: inout Set<XrayTab>) {
+        if whole { unavailable.remove(tab) }
+        shown.got(tab, items, whole: whole)
+    }
+
+    /// #2259: a failed read. A one-shot tab's read (Prompts, Refs, Questions) is over for good; a followed
+    /// tab's one-shot failing isn't (its follow goes on, and `ended` stops it when that ends).
+    static func failed(_ tab: XrayTab, shown: inout XrayLists.Shown, unavailable: inout Set<XrayTab>) {
+        unavailable.insert(tab)
+        if !XrayLists.followed.contains(tab) { shown.stop(tab) }
+    }
+
+    /// #2259 (the Mac's #2215 line): over a kept list whose reads stopped for good, when it landed:
+    /// "Updated 5m ago" (m under an hour, at least 1; h under a day; else d; floored), and its spoken form.
+    static func staleLine(landed: Date?, now: Date) -> (text: String, spoken: String) {
+        guard let landed else { return ("Updated earlier", "Updated earlier") }
+        let s = Int(max(0, min(now.timeIntervalSince(landed), 1e15)))
+        let (n, unit) = s < 3600 ? (max(1, s / 60), "minute") : s < 86400 ? (s / 3600, "hour") : (s / 86400, "day")
+        return ("Updated \(n)\(unit.prefix(1)) ago", "Updated \(SessionMeta.words(n, unit)) ago")
     }
 
     /// #2259: Search as the lists (R1-R3): re-running the shown query keeps its hits under "Updating…"
@@ -449,6 +474,13 @@ struct XrayDrawer: View {
         let note = Self.listNote(tab: tab, rows: !all.isEmpty, final: noReads || settled.contains(tab),
                                  unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab))
         if note == .updating { Self.noteView(note) }
+        // #2259: a kept list whose reads ended for good says how old it is; none while reads go on.
+        else if !all.isEmpty, let landed = shown.stale(tab) {
+            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                let line = Self.staleLine(landed: landed, now: ctx.date)
+                Text(verbatim: line.text).font(.footnote).foregroundStyle(.secondary).accessibilityLabel(line.spoken)
+            }
+        }
         // #2139: no open question: the placeholder above the answered ones.
         if tab == .questions, note == .none || note == .cut, let g = all.first, g.items.first?.open == false { Self.placeholder(tab) }
         ForEach(groups, id: \.title) { g in
@@ -538,10 +570,12 @@ struct XrayDrawer: View {
         NavigationLink {
             XrayQuestionView(name: session.name, item: item, transport: transport) {
                 guard let transport else { return }
-                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions],
+                                     failed: { Self.failed($0, shown: &shown, unavailable: &unavailable) },
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
-                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },
-                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
+                                     partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },
+                                     replayed: { shown.replay($0, $1, landed: $2) },
+                                     each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         } label: { XrayRow(item: item) }
         if let qid = item.key, transport != nil {
@@ -566,10 +600,12 @@ struct XrayDrawer: View {
             let r = await XrayLists.answer(argv, over: transport)
             answer?.phase = .done(ok: r.ok, text: r.text)
             if r.ok {   // the follow has no questions: read them again
-                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
+                await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions],
+                                     failed: { Self.failed($0, shown: &shown, unavailable: &unavailable) },
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
-                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },
-                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
+                                     partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },
+                                     replayed: { shown.replay($0, $1, landed: $2) },
+                                     each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         }
     }

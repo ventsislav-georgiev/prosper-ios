@@ -262,9 +262,10 @@ enum XrayLists {
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
+                     replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows)
+        let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows, replayed)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
         await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, each: { shown($0, $1, !$2); settled($0, true, $2) })
     }
@@ -440,13 +441,17 @@ enum XrayLists {
     /// after a settled one un-settles. Once the follow is over a still-partial tab is final but cut
     /// (`settled(tab, true, true)`). No `partial` key (an older dch): whole.
     /// #2259: given `partialRows`, a partial list goes there, not to `each` (see `cached`).
+    /// #2259: `ended` gets the followed tabs when the follow throws or ends while not cancelled
+    /// (the drawer still open): their reads are over for good.
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
+                     replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
+                     ended: @escaping @MainActor (Set<XrayTab>) -> Void = { _ in },
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        let each = await cached(name, t, Set(XrayTab.allCases), each, partialRows)
+        let each = await cached(name, t, Set(XrayTab.allCases), each, partialRows, replayed)
         let s = Followed()
         async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions]),
                                     failed: { tab in
@@ -479,6 +484,7 @@ enum XrayLists {
                 else if let p = s.once[tab] { settled(tab, true, p) }
             }
         }
+        if !Task.isCancelled { await ended(Set(followed)) }   // #2259: the follow is over for good
         await once
     }
 
@@ -505,9 +511,25 @@ enum XrayLists {
         private(set) var settled = Set<XrayTab>()   // #2184: final for this opening
         private(set) var cut = Set<XrayTab>()   // #2187: the shown list may miss rows
         private var held: [XrayTab: [XrayItem]] = [:]
+        private var landed: [XrayTab: Date?] = [:]   // #2259: when each shown whole list landed (nil: unknown)
+        private var stopped = Set<XrayTab>()   // #2259: tabs whose reads ended for good this opening
 
-        mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool) {
-            if whole { lists[tab] = items; held[tab] = nil; cut.remove(tab) } else { held[tab] = items }
+        mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool, now: Date = Date()) {
+            if whole { replay(tab, items, landed: now); stopped.remove(tab) } else { held[tab] = items }
+        }
+
+        /// #2259: a cached whole list, landed when it was cached; it doesn't end a stop (it is no answer).
+        mutating func replay(_ tab: XrayTab, _ items: [XrayItem], landed: Date?) {
+            lists[tab] = items; held[tab] = nil; cut.remove(tab); self.landed[tab] = .some(landed)
+        }
+
+        /// #2259: the tab's reads ended for good (a terminal failure, or the follow ended) while the drawer is open.
+        mutating func stop(_ tab: XrayTab) { stopped.insert(tab) }
+
+        /// #2259: a stopped tab's kept list: `.some(when it landed)` (inner nil: unknown); nil while reads go on or with no list.
+        func stale(_ tab: XrayTab) -> Date?? {
+            guard stopped.contains(tab), lists[tab] != nil else { return nil }
+            return .some(landed[tab] ?? nil)
         }
 
         mutating func settle(_ tab: XrayTab, final: Bool, partial: Bool) {
@@ -603,6 +625,7 @@ enum XrayLists {
     private struct Cached {
         weak var transport: SessionTransport?
         var lists: [XrayTab: [XrayItem]]
+        var landed: [XrayTab: Date] = [:]   // #2259: when each list was cached
     }
     private struct CacheKey: Hashable { let transport: ObjectIdentifier; let name: String }
     @MainActor private static var cache: [CacheKey: Cached] = [:]
@@ -613,13 +636,17 @@ enum XrayLists {
     /// A cancelled read (the drawer closed) neither shows nor caches its empty result.
     /// #2259: only a whole list (third argument) is cached; a partial one goes to `partial` when
     /// given (the drawer holds it apart from the shown list), else to `each` as before.
+    /// #2259: the replay goes to `replayed` with the time the list was cached, when given.
     @MainActor private static func cached(_ name: String, _ t: SessionTransport, _ tabs: Set<XrayTab>,
                                           _ each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void,
-                                          _ partial: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil)
+                                          _ partial: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
+                                          _ replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil)
         -> @MainActor (XrayTab, [XrayItem], _ whole: Bool) -> Void {
         let key = CacheKey(transport: ObjectIdentifier(t), name: name)
         if let c = cache[key], c.transport === t {
-            for (tab, items) in c.lists where tabs.contains(tab) { each(tab, items) }
+            for (tab, items) in c.lists where tabs.contains(tab) {
+                if let replayed { replayed(tab, items, c.landed[tab]) } else { each(tab, items) }
+            }
         } else {
             cache[key] = Cached(transport: t, lists: [:])
         }
@@ -630,6 +657,7 @@ enum XrayLists {
             guard !Task.isCancelled else { return }
             guard whole else { (partial ?? each)(tab, items); return }
             cache[key]?.lists[tab] = items
+            cache[key]?.landed[tab] = Date()
             each(tab, items)
         }
     }
