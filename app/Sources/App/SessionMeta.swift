@@ -17,6 +17,8 @@ struct SessionMeta: Hashable {
         var ci: CI? = nil
         var review: Review? = nil
         var threads: Int? = nil     // unresolved review threads; nil when 0 or unknown
+        var approvals: Int? = nil   // #2269 (kit 0.4.5): approving reviewers; nil when 0 or unknown
+        var comments: Int? = nil    // #2269: conversation and inline comments; nil when 0 or unknown
         var draft = false
         var conflict = false
         var autoMerge = false
@@ -24,11 +26,12 @@ struct SessionMeta: Hashable {
         enum CI: String, Hashable { case pass, fail, pending }
         enum Review: String, Hashable { case approved, changes_requested, required }
 
-        enum Badge: Hashable { case ci(CI), review(Review), threads(Int), conflict, draft, autoMerge }
+        enum Badge: Hashable { case ci(CI), review(Review), approvals(Int), threads(Int), comments(Int), conflict, draft, autoMerge }
 
-        /// The badges to draw, in order: CI, review, threads, conflict, draft, auto-merge.
+        /// The badges to draw, in order: CI, review, approvals, threads, comments, conflict, draft, auto-merge.
         var badges: [Badge] {
-            [ci.map(Badge.ci), review.map(Badge.review), threads.map(Badge.threads),
+            [ci.map(Badge.ci), review.map(Badge.review), approvals.map(Badge.approvals),
+             threads.map(Badge.threads), comments.map(Badge.comments),
              conflict ? .conflict : nil, draft ? .draft : nil, autoMerge ? .autoMerge : nil].compactMap { $0 }
         }
 
@@ -42,7 +45,9 @@ struct SessionMeta: Hashable {
             case .review(.changes_requested): return "changes requested"
             case .review(.required): return "review required"
             case .threads(let n): return "\(SessionMeta.words(n, "unresolved thread"))"
-            case .conflict: return "conflict"
+            case .approvals(let n): return SessionMeta.words(n, "approval")
+            case .comments(let n): return SessionMeta.words(n, "comment")
+            case .conflict: return "merge conflict"
             case .draft: return "draft"
             case .autoMerge: return "auto-merge on"
             }
@@ -94,6 +99,8 @@ struct SessionMeta: Hashable {
                           title: Self.plain(e["title"] as? String ?? ""),
                           ci: (e["ci"] as? String).flatMap(PR.CI.init), review: (e["review"] as? String).flatMap(PR.Review.init),
                           threads: Self.count(e["threads"]).flatMap { $0 > 0 ? $0 : nil },
+                          approvals: Self.count(e["approvals"]).flatMap { $0 > 0 ? $0 : nil },
+                          comments: Self.count(e["comments"]).flatMap { $0 > 0 ? $0 : nil },
                           draft: Self.isTrue(e["draft"]), conflict: e["mergeable"] as? String == "conflict",
                           autoMerge: Self.isTrue(e["autoMerge"]))
             }.prefix(50))

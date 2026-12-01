@@ -26,8 +26,19 @@ final class SessionMetaTests: XCTestCase {
     func testStatusBadgesAll() {
         let p = firstPR(#""ci":"fail","review":"changes_requested","threads":2,"draft":true,"mergeable":"conflict","autoMerge":true"#)!
         XCTAssertEqual(p.badges, [.ci(.fail), .review(.changes_requested), .threads(2), .conflict, .draft, .autoMerge])
-        XCTAssertEqual(p.statusWords, "CI failing, changes requested, 2 unresolved threads, conflict, draft, auto-merge on")
+        XCTAssertEqual(p.statusWords, "CI failing, changes requested, 2 unresolved threads, merge conflict, draft, auto-merge on")
         XCTAssertEqual(firstPR(#""ci":"pass","review":"approved","threads":1"#)!.statusWords, "CI passing, approved, 1 unresolved thread")
+    }
+
+    /// #2269: approvals and comments sit around threads (Mac order); 0, junk and absent draw nothing.
+    func testApprovalAndCommentBadges() {
+        let p = firstPR(#""ci":"pass","review":"approved","approvals":2,"threads":2,"comments":1,"conflict":false"#)!
+        XCTAssertEqual(p.badges, [.ci(.pass), .review(.approved), .approvals(2), .threads(2), .comments(1)])
+        XCTAssertEqual(p.statusWords, "CI passing, approved, 2 approvals, 2 unresolved threads, 1 comment")
+        XCTAssertEqual(firstPR(#""approvals":1"#)!.statusWords, "1 approval")
+        for f in [#""approvals":0,"comments":0"#, #""approvals":-1"#, #""comments":"5""#, #""approvals":1.5"#, #""comments":true"#] {
+            XCTAssertEqual(firstPR(f)?.badges, [], f)
+        }
     }
 
     func testStatusBadgesNone() {
