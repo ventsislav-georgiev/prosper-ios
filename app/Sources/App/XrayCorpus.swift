@@ -86,6 +86,12 @@ enum XrayCorpus {
         return false
     }
 
+    /// #2259: a one-shot list answer carries dch's header line (`block` or `schema`); exit-0 output
+    /// without one (garbage, cut short) is no answer, so it fails instead of showing an empty whole list.
+    static func hasHeader(_ d: Data) -> Bool {
+        d.split(separator: UInt8(ascii: "\n")).contains { object(Data($0)).map { $0["block"] != nil || $0["schema"] != nil } ?? false }
+    }
+
     /// #2262: a questions header's `stale: true` (a failed run's kept answer): nil when not stale,
     /// `.some(nil)` with no usable `age`, else `.some(now - age)`. A fresh cache hit (`cached`, no `stale`) is nil.
     static func stale(_ d: Data, now: Date = Date()) -> Date?? {

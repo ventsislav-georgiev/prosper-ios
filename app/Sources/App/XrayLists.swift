@@ -300,6 +300,7 @@ enum XrayLists {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
                         guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
+                        guard XrayCorpus.hasHeader(r.stdout) else { log.error("xray \(kind.flag, privacy: .public) no header"); await failed(tab); return [] }   // #2259
                         return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout), tab == .questions ? XrayCorpus.stale(r.stdout) : nil)]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
@@ -545,7 +546,11 @@ enum XrayLists {
             guard final else { settled.remove(tab); return }
             settled.insert(tab)
             let rows = held.removeValue(forKey: tab)
-            guard partial, lists[tab] == nil || cut.contains(tab) else { return }   // a whole list stays (R3)
+            guard partial, lists[tab] == nil || cut.contains(tab) else {   // a whole list stays (R3)
+                // #2259: a one-shot tab (read once per opening) ending partial over it: nothing newer comes.
+                if partial, !XrayLists.followed.contains(tab) { stopped.insert(tab) }
+                return
+            }
             if let rows { lists[tab] = rows }
             cut.insert(tab)
         }

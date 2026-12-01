@@ -258,7 +258,7 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(f.asked, [], "no xray and ctl, nothing sent")
         XCTAssertEqual(got, [:])
 
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Fix it","status":"active"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Fix it","status":"active"}}"#).utf8), 0)
         f.replies["--memory"] = (Data(#"{"memory":{"title":"Notes"}}"#.utf8), 1)   // a non-zero exit: no rows
         await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
         XCTAssertEqual(Set(f.asked), [["--xray", "api", "--prompts", "--json", "--limit", "500"], ["--xray", "api", "--refs", "--json", "--limit", "500"], ["--xray", "api", "--json"], ["--xray", "api", "--tasks", "--json"], ["--xray", "api", "--questions", "--json"],
@@ -699,7 +699,7 @@ final class XrayListsTests: XCTestCase {
     @MainActor
     func testLiveFollowsAndFallsBackWhenRefused() async {
         let f = Fake()
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Polled"}}"#).utf8), 0)
         var got: [XrayTab: [XrayItem]] = [:]
         await XrayLists.live(name: "api", ops: [.ctl, .xray], over: f) { got[$0] = $1 }
         XCTAssertEqual(f.follows, [["--xray", "api", "--json", "--follow", "--tasks", "--memory", "--schedules"]])
@@ -765,8 +765,8 @@ final class XrayListsTests: XCTestCase {
         let f = Fake()
         f.holdFollow = true
         f.held = ["--memory"]
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
-        f.replies["--memory"] = (Data(#"{"memory":{"title":"Polled notes"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Polled"}}"#).utf8), 0)
+        f.replies["--memory"] = (Data((#"{"schema":1,"block":"memory"}"# + "\n" + #"{"memory":{"title":"Polled notes"}}"#).utf8), 0)
         var got: [XrayTab: [XrayItem]] = [:]
         var tasks: [[String]] = []
         let live = Task { await XrayLists.live(name: "first", ops: [.ctl, .xray], over: f) { tab, items in
@@ -792,7 +792,7 @@ final class XrayListsTests: XCTestCase {
     func testReopenShowsTheCachedListsAtOnce() async throws {
         let f = Fake()
         f.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Live"}}"#, #"{"done":true}"#])]
-        f.replies["--questions"] = (Data(#"{"question":{"id":"OQ-1","title":"Ship?"}}"#.utf8), 0)
+        f.replies["--questions"] = (Data((#"{"schema":1,"block":"questions"}"# + "\n" + #"{"question":{"id":"OQ-1","title":"Ship?"}}"#).utf8), 0)
         await XrayLists.live(name: "cached", ops: [.ctl, .xray], over: f) { _, _ in }
         f.holdFollow = true
         f.held = ["--json", "--tasks", "--questions", "--memory", "--schedules"]
@@ -1168,6 +1168,7 @@ final class XrayListsTests: XCTestCase {
                 XCTAssertEqual(s.v.lists[tab]?.map(\.title), [whole[tab]!], "\(t): a partial answer doesn't replace the cached list (R2)")
                 XCTAssertTrue(s.v.settled.contains(tab), "\(t): the read ended: Updating… drops (R3)")
                 XCTAssertFalse(s.v.cut.contains(tab), "\(t): the shown list is whole")
+                XCTAssertNotNil(s.v.stale(tab), "\(t): #2259 read once and ended partial: Updated <age> ago")
             }
             var replay: [XrayTab: [XrayItem]] = [:]
             f.held = ["--prompts", "--refs", "--json", "--questions"]
@@ -1250,8 +1251,8 @@ final class XrayListsTests: XCTestCase {
     func testFollowedTabSettlesAtItsBlock() async throws {
         let f = Fake()
         f.holdFollow = true
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
-        f.replies["--questions"] = (Data(#"{"question":{"id":"OQ-1","title":"Ship?"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Polled"}}"#).utf8), 0)
+        f.replies["--questions"] = (Data((#"{"schema":1,"block":"questions"}"# + "\n" + #"{"question":{"id":"OQ-1","title":"Ship?"}}"#).utf8), 0)
         var got: [XrayTab: [XrayItem]] = [:]
         var settled = Set<XrayTab>()
         let live = Task { await XrayLists.live(name: "settle", ops: [.ctl, .xray], over: f, settled: { t, f, _ in if f { settled.insert(t) } else { settled.remove(t) } }) { got[$0] = $1 } }
@@ -1274,7 +1275,7 @@ final class XrayListsTests: XCTestCase {
     @MainActor
     func testFailedFollowSettlesAtTheOneShot() async {
         let f = Fake()   // follow nil: refused
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Polled"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Polled"}}"#).utf8), 0)
         f.replies["--memory"] = (Data(), 1)
         var settled = Set<XrayTab>()
         var failed = Set<XrayTab>()
@@ -1299,7 +1300,7 @@ final class XrayListsTests: XCTestCase {
     /// #2181: `failed` fires for the tab whose read exited 1 only.
     @MainActor func testLoadReportsFailedTab() async {
         let f = Fake()
-        f.replies["--tasks"] = (Data(#"{"task":{"title":"Fix it"}}"#.utf8), 0)
+        f.replies["--tasks"] = (Data((#"{"schema":1,"block":"tasks"}"# + "\n" + #"{"task":{"title":"Fix it"}}"#).utf8), 0)
         f.replies["--memory"] = (Data(), 1)
         var failed: [XrayTab] = []
         await XrayLists.load(name: "api", ops: [.ctl, .xray], over: f, tabs: [.tasks, .memory], failed: { failed.append($0) }) { _, _ in }
@@ -1374,6 +1375,63 @@ final class XrayListsTests: XCTestCase {
             e.stop(tab)
             XCTAssertNil(e.stale(tab), "\(tab): no list: no line")
             XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: true), .text(tab.title + " unavailable"))
+        }
+    }
+
+    /// #2259: an exit-0 answer with no header line (garbage, cut short, empty) is a failure: the cached whole
+    /// list stays, `failed` fires and the empty list isn't cached. A header and done with no rows is an empty whole list.
+    @MainActor func testHeaderlessAnswerFailsPerTab() async {
+        let rows: [(XrayTab, String, String)] = [(.questions, "--questions", #"{"question":{"id":"q","title":"Kept"}}"#),
+                                                 (.tasks, "--tasks", #"{"task":{"id":"1","title":"Kept"}}"#),
+                                                 (.memory, "--memory", #"{"memory":{"id":"m","title":"Kept"}}"#),
+                                                 (.schedules, "--schedules", #"{"schedule":{"id":"s","prompt":"Kept","status":"pending"}}"#)]
+        for (tab, flag, row) in rows {
+            let block = String(flag.dropFirst(2)), name = "headerless-\(block)"
+            let f = Fake()
+            f.replies[flag] = (lines([#"{"schema":1,"block":"\#(block)"}"#, row, #"{"done":true}"#]), 0)
+            await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [tab]) { _, _ in }   // caches "Kept"
+            for bad in ["not json", #"{"\#(tab.kind!.key)":{"id":"1","tit"#, ""] {
+                f.replies[flag] = (Data(bad.utf8), 0)
+                let s = Box(XrayLists.Shown()), w = wire(s)
+                var failed: [XrayTab] = []
+                await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [tab], failed: { failed.append($0) },
+                                     settled: w.settled, partialRows: w.partialRows, each: w.each)
+                XCTAssertEqual(failed, [tab], "\(tab) \(bad): no header is a failure")
+                XCTAssertEqual(s.v.lists[tab]?.map(\.title), ["Kept"], "\(tab) \(bad): the cached list stays (R2/R3)")
+            }
+            var replay: [XrayTab: [XrayItem]] = [:]
+            await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [tab]) { t, items in if replay[t] == nil { replay[t] = items } }
+            XCTAssertEqual(replay[tab]?.map(\.title), ["Kept"], "\(tab): the empty list wasn't cached")
+
+            f.replies[flag] = (lines([#"{"schema":1,"block":"\#(block)"}"#, #"{"done":true}"#]), 0)
+            let s = Box(XrayLists.Shown()), w = wire(s)
+            var failed: [XrayTab] = []
+            await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [tab], failed: { failed.append($0) },
+                                 settled: w.settled, partialRows: w.partialRows, each: w.each)
+            XCTAssertEqual(failed, [], "\(tab): a header with no rows is an answer")
+            XCTAssertEqual(s.v.lists[tab], [], "\(tab): an empty whole list")
+        }
+    }
+
+    /// #2259: a one-shot tab (Prompts, Refs, Questions) whose read ends partial over a kept whole list stops,
+    /// with the kept list's landed time; with no whole list the partial rows show cut, no line. Followed tabs don't stop here.
+    func testOneShotPartialOverAKeptListStops() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        for tab in [XrayTab.prompts, .refs, .questions, .tasks, .memory, .schedules] {
+            var s = XrayLists.Shown()
+            s.got(tab, [XrayItem(title: "Kept", detail: "")], whole: true, now: t0)
+            s.got(tab, [XrayItem(title: "Cut", detail: "")], whole: false)
+            s.settle(tab, final: true, partial: true)
+            XCTAssertEqual(s.lists[tab]?.map(\.title), ["Kept"], "\(tab): the whole list stays (R3)")
+            XCTAssertFalse(s.cut.contains(tab), "\(tab)")
+            XCTAssertEqual(s.stale(tab), XrayLists.followed.contains(tab) ? nil : .some(t0), "\(tab): one-shot: Updated <age> ago")
+
+            var n = XrayLists.Shown()
+            n.got(tab, [XrayItem(title: "Cut", detail: "")], whole: false)
+            n.settle(tab, final: true, partial: true)
+            XCTAssertEqual(n.lists[tab]?.map(\.title), ["Cut"], "\(tab): no whole list: the partial rows")
+            XCTAssertTrue(n.cut.contains(tab), "\(tab): Not all shown")
+            XCTAssertNil(n.stale(tab), "\(tab): no line")
         }
     }
 
