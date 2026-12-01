@@ -217,8 +217,8 @@ final class XrayDrawerPushTests: XCTestCase {
         var stream: AsyncThrowingStream<Data, Error>.Continuation?
         func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> { AsyncThrowingStream { stream = $0 } }
         func ctl(argv: [String]) async throws -> (stdout: Data, exit: Int) {
-            if argv.contains("--tasks") { return (Data(#"{"task":{"id":"1","title":"First","status":"active"}}"#.utf8), 0) }
-            if argv.contains("--memory") { return (Data(#"{"memory":{"title":"Notes"}}"#.utf8), 0) }
+            if argv.contains("--tasks") { return (Data(#"{"schema":1,"block":"tasks"}\#n{"task":{"id":"1","title":"First","status":"active"}}"#.utf8), 0) }
+            if argv.contains("--memory") { return (Data(#"{"schema":1,"block":"memory"}\#n{"memory":{"title":"Notes"}}"#.utf8), 0) }
             return (Data(), 1)
         }
         func listSessions() async throws -> [DchSession] { [] }
