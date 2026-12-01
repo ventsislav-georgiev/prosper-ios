@@ -320,6 +320,16 @@ final class XrayListsTests: XCTestCase {
     private let memoryRow = #"{"memory":{"id":"fast","title":"Fast delivery","note":"","kind":"feedback","scope":null,"updated":"2026-11-20T10:00:00Z","path":"/m/fast.md","session":null,"chapter":"f1a2:0","body":"Line one\n\u001b[1mbold\u001b[0m\tline"}}"#
     private let scheduleRow = #"{"schedule":{"id":"wakeup","kind":"wakeup","status":"pending","recurring":false,"cron":null,"human":"in 20m","durable":false,"prompt":"check again","reason":"waiting","created":"2026-11-27T08:05:00Z","next":"2026-11-27T08:25:00Z","last_fired":"2026-11-27T08:04:00Z","expires":null,"fires":14,"noop_streak":6,"chapter":"f1a2:8192","created_chapter":"f1a2:8192"}}"#
 
+    /// #2259: rows keep their ids across a refresh; duplicates are made unique; no id falls back to position.
+    func testRowIDs() throws {
+        func row(_ id: String?) -> XrayItem { XrayItem(title: "T", detail: "", rowID: id) }
+        XCTAssertEqual(XrayItem.ids([row("k1"), row("k2")]).last, XrayItem.ids([row("k0"), row("k1"), row("k2")]).last)
+        XCTAssertEqual(XrayItem.ids([row("a"), row("a"), row("a")]), ["a", "a#1", "a#2"])
+        XCTAssertEqual(XrayItem.ids([row(nil), XrayItem(title: "Q", detail: "", key: "q"), row(nil)]), ["#0", "q", "#2"])
+        let t = try XCTUnwrap(XrayLists.decode(.tasks, lines([#"{"task":{"id":"k2","title":"T"}}"#])).first)
+        XCTAssertEqual(t.rowID, "k2")
+    }
+
     func testTaskWithoutIdHasNoIDField() throws {
         let t = try XCTUnwrap(XrayLists.decode(.tasks, lines([#"{"task":{"title":"T","status":"active"}}"#, #"{"task":{"id":"","title":"U","status":"active"}}"#])))
         XCTAssertEqual(t.count, 2)
@@ -438,7 +448,7 @@ final class XrayListsTests: XCTestCase {
             #"{"done":true,"count":1,"dropped":0}"#,
         ])
         XCTAssertEqual(XrayLists.decode(.questions, d), [XrayItem(title: "Ship the flag on?", detail: "OQ-3 · OPEN", key: "OQ-3",
-                                                                    info: XrayInfo(fields: [F(label: "ID", value: "OQ-3"), F(label: "Status", value: "OPEN"), F(label: "Note", value: "asked in review")]), status: "pending")])
+                                                                    info: XrayInfo(fields: [F(label: "ID", value: "OQ-3"), F(label: "Status", value: "OPEN"), F(label: "Note", value: "asked in review")]), status: "pending", rowID: "OQ-3")])
     }
 
     func testDecodeMemory() {

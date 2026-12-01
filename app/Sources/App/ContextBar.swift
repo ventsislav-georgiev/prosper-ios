@@ -455,7 +455,8 @@ struct XrayDrawer: View {
             }
             if shown {
                 // Answered, Done and Dropped rows sit under their own header now: no longer dimmed.
-                ForEach(Array(g.items.enumerated()), id: \.offset) { _, item in
+                let ids = XrayItem.ids(g.items)
+                ForEach(Array(zip(ids, g.items)), id: \.0) { _, item in
                     if tab == .questions {
                         question(item)
                     } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
@@ -602,7 +603,7 @@ struct XrayDrawer: View {
                 Text("Search failed").foregroundStyle(.secondary)
             } else if let hits = search.hits {
                 if hits.isEmpty { Text("No matches.").foregroundStyle(.secondary) }
-                ForEach(Array(hits.enumerated()), id: \.offset) { link(.prompts, $1) }
+                ForEach(Array(zip(XrayItem.ids(hits), hits)), id: \.0) { link(.prompts, $1) }
             }
         }
     }

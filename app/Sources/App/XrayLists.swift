@@ -20,6 +20,19 @@ struct XrayItem: Hashable {
     var list: String? = nil
     /// #2255: a question's `updated ?? created`, to sort "Answered" newest first; nil off Questions.
     var sortDate: Date? = nil
+    /// #2259: the row's dch `id`, for list identity (an open card stays on its item across a refresh).
+    var rowID: String? = nil
+
+    /// #2259: a row keeps its identity across a refresh, so an open card stays on its item (R4).
+    /// `rowID ?? key`, else its position; a repeated id gets "#<offset>" appended so each is unique.
+    static func ids(_ items: [XrayItem]) -> [String] {
+        var seen = Set<String>()
+        return items.enumerated().map { i, item in
+            var id = item.rowID ?? item.key ?? "#\(i)"
+            if !seen.insert(id).inserted { id += "#\(i)"; seen.insert(id) }
+            return id
+        }
+    }
 
     /// #2179: Schedules lists only the pending rows (fired, deleted, expired, ended ones are dropped); other tabs as sent.
     static func shown(_ tab: XrayTab, _ items: [XrayItem]) -> [XrayItem] { tab == .schedules ? items.filter(\.open) : items }
@@ -339,7 +352,8 @@ enum XrayLists {
                         key: tab == .questions ? o["id"] as? String : nil,
                         url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
                         info: info(tab, o, title: title), open: open, status: tab == .tasks || tab == .questions ? status : nil,
-                        sortDate: tab == .questions ? (s("updated") ?? s("created")).flatMap(Self.iso.date(from:)) : nil)
+                        sortDate: tab == .questions ? (s("updated") ?? s("created")).flatMap(Self.iso.date(from:)) : nil,
+                        rowID: o["id"] as? String)
     }
 
     /// #2134: the bar's count of open questions or pending schedules; nil when the list wasn't read.
