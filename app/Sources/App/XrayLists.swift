@@ -563,7 +563,7 @@ enum XrayLists {
 
         /// #2259: a stopped tab's kept list: `.some(when it landed)` (inner nil: unknown); nil while reads go on or with no list.
         func stale(_ tab: XrayTab) -> Date?? {
-            guard stopped.contains(tab), lists[tab] != nil else { return nil }
+            guard stopped.contains(tab), lists[tab] != nil, !cut.contains(tab) else { return nil }   // #2273 QA: cut rows get "Not all shown", no age
             return .some(landed[tab] ?? nil)
         }
 

@@ -1375,6 +1375,13 @@ final class XrayListsTests: XCTestCase {
             e.stop(tab)
             XCTAssertNil(e.stale(tab), "\(tab): no list: no line")
             XCTAssertEqual(XrayDrawer.listNote(tab: tab, rows: false, final: true, unavailable: true), .text(tab.title + " unavailable"))
+
+            // #2273 QA: cut rows with no whole list under them never landed: "Not all shown", no age line.
+            var c = XrayLists.Shown()
+            c.got(tab, [XrayItem(title: "p", detail: "")], whole: false)
+            c.settle(tab, final: true, partial: true)
+            c.stop(tab)
+            XCTAssertNil(c.stale(tab), "\(tab): cut rows: no age line")
         }
     }
 
