@@ -189,10 +189,12 @@ struct XrayDrawer: View {
     var ops: Set<SessionVerb> = []
     var group = XrayGroup.xray
     var initial: XrayTab? = nil
-    @State private var lists: [XrayTab: [XrayItem]] = [:]
+    // #2259: every reader writes through `shown`: a partial read never replaces a shown whole list.
+    @State private var shown = XrayLists.Shown()
+    private var lists: [XrayTab: [XrayItem]] { shown.lists }
     @State private var unavailable: Set<XrayTab> = []   // #2175: Agents/Shells whose --ls-json read failed
-    @State private var settled: Set<XrayTab> = []   // #2184: tabs whose list is final for this opening
-    @State private var cut: Set<XrayTab> = []   // #2187: tabs whose list dch says may miss rows (`partial`)
+    private var settled: Set<XrayTab> { shown.settled }   // #2184: tabs whose list is final for this opening
+    private var cut: Set<XrayTab> { shown.cut }   // #2187: tabs whose list dch says may miss rows (`partial`)
     @State private var picked: XrayTab?
     @State private var query = ""
     @State private var hits: [XrayItem]?
@@ -257,15 +259,13 @@ struct XrayDrawer: View {
             guard let transport else { return }
             if group == .agents {   // #2082
                 await XrayLists.sessionLists(name: session.name, ops: ops, over: transport, failed: { unavailable = [.agents, .shells] },
-                                                 settled: { settled.formUnion([.agents, .shells]) },   // never partial
-                                                 each: { unavailable = []; lists[$0] = $1 })
+                                                 settled: { for t in [XrayTab.agents, .shells] { shown.settle(t, final: true, partial: false) } },   // never partial
+                                                 each: { unavailable = []; shown.got($0, $1, whole: true) })
             } else {
                 await XrayLists.live(name: session.name, ops: ops, over: transport, failed: { unavailable.insert($0) },
-                                     settled: { tab, final, partial in   // #2187: a partial block un-settles
-                                         if final { settled.insert(tab) } else { settled.remove(tab) }
-                                         if partial { cut.insert(tab) } else { cut.remove(tab) }
-                                     },
-                                     each: { unavailable.remove($0); lists[$0] = $1 })
+                                     settled: { shown.settle($0, final: $1, partial: $2) },   // #2187: a partial block un-settles
+                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },   // #2259: held
+                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
             }
         }
     }
@@ -513,7 +513,9 @@ struct XrayDrawer: View {
             XrayQuestionView(name: session.name, item: item, transport: transport) {
                 guard let transport else { return }
                 await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
-                                     each: { unavailable.remove($0); lists[$0] = $1 })
+                                     settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
+                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },
+                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
             }
         } label: { XrayRow(item: item) }
         if let qid = item.key, transport != nil {
@@ -539,7 +541,9 @@ struct XrayDrawer: View {
             answer?.phase = .done(ok: r.ok, text: r.text)
             if r.ok {   // the follow has no questions: read them again
                 await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions], failed: { unavailable.insert($0) },
-                                     each: { unavailable.remove($0); lists[$0] = $1 })
+                                     settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
+                                     partialRows: { unavailable.remove($0); shown.got($0, $1, whole: false) },
+                                     each: { unavailable.remove($0); shown.got($0, $1, whole: true) })
             }
         }
     }

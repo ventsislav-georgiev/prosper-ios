@@ -248,11 +248,12 @@ enum XrayLists {
     static func load(name: String, ops: Set<SessionVerb>, over t: SessionTransport, tabs: Set<XrayTab> = Set(XrayTab.allCases),
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
+                     partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each)
+        let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
-        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, each: { shown($0, $1); settled($0, true, $2) })
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, each: { shown($0, $1, !$2); settled($0, true, $2) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
@@ -424,12 +425,14 @@ enum XrayLists {
     /// but doesn't settle (`settled(tab, false, true)`); a later whole block does, and a partial block
     /// after a settled one un-settles. Once the follow is over a still-partial tab is final but cut
     /// (`settled(tab, true, true)`). No `partial` key (an older dch): whole.
+    /// #2259: given `partialRows`, a partial list goes there, not to `each` (see `cached`).
     static func live(name: String, ops: Set<SessionVerb>, over t: SessionTransport,
                      failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
+                     partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
-        let each = await cached(name, t, Set(XrayTab.allCases), each)
+        let each = await cached(name, t, Set(XrayTab.allCases), each, partialRows)
         let s = Followed()
         async let once: Void = read(name: name, over: t, tabs: Set(followed + [.prompts, .questions]),
                                     failed: { tab in
@@ -438,7 +441,7 @@ enum XrayLists {
             if s.answered(tab, partial: false) { settled(tab, true, false) }
         }) { tab, items, partial in
             guard !s.tabs.contains(tab) else { return }
-            each(tab, items)
+            each(tab, items, !partial)
             if s.answered(tab, partial: partial) { settled(tab, true, partial) }
         }
         var f = XrayFollow()
@@ -447,7 +450,7 @@ enum XrayLists {
                 for tab in f.feed(chunk) {
                     let items = f.items(tab)
                     let partial = f.isPartial(tab)
-                    await MainActor.run { s.tabs.insert(tab); each(tab, items); settled(tab, !partial, partial) }
+                    await MainActor.run { s.tabs.insert(tab); each(tab, items, !partial); settled(tab, !partial, partial) }
                 }
             }
         } catch {
@@ -480,6 +483,29 @@ enum XrayLists {
         }
     }
 
+    /// #2259: a drawer's lists as shown. A whole list (cache, a complete read or block) replaces the
+    /// shown one in one step; partial rows are held apart and shown only when their tab's read is over
+    /// with no whole list to show (then cut). A tab not final keeps its list under "Updating…".
+    struct Shown: Equatable {
+        private(set) var lists: [XrayTab: [XrayItem]] = [:]
+        private(set) var settled = Set<XrayTab>()   // #2184: final for this opening
+        private(set) var cut = Set<XrayTab>()   // #2187: the shown list may miss rows
+        private var held: [XrayTab: [XrayItem]] = [:]
+
+        mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool) {
+            if whole { lists[tab] = items; held[tab] = nil; cut.remove(tab) } else { held[tab] = items }
+        }
+
+        mutating func settle(_ tab: XrayTab, final: Bool, partial: Bool) {
+            guard final else { settled.remove(tab); return }
+            settled.insert(tab)
+            let rows = held.removeValue(forKey: tab)
+            guard partial, lists[tab] == nil || cut.contains(tab) else { return }   // a whole list stays (R3)
+            if let rows { lists[tab] = rows }
+            cut.insert(tab)
+        }
+    }
+
     // MARK: - Agents and Shells (#2082)
 
     /// #2082: while the drawer is open, the session's subagents and shells from `--ls-json`
@@ -496,8 +522,8 @@ enum XrayLists {
         while !Task.isCancelled {
             if let d = await XrayCorpus.read(t, ["--ls-json"]), let got = sessionLists(d, name: name) {
                 ok = true
-                await each(.agents, got.agents)
-                await each(.shells, got.shells)
+                await each(.agents, got.agents, true)
+                await each(.shells, got.shells, true)
             } else if !ok {
                 await failed()
             }
@@ -571,9 +597,12 @@ enum XrayLists {
 
     /// Replays `tabs`' cached lists through `each`, then returns an `each` that keeps the cache.
     /// A cancelled read (the drawer closed) neither shows nor caches its empty result.
+    /// #2259: only a whole list (third argument) is cached; a partial one goes to `partial` when
+    /// given (the drawer holds it apart from the shown list), else to `each` as before.
     @MainActor private static func cached(_ name: String, _ t: SessionTransport, _ tabs: Set<XrayTab>,
-                                          _ each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void)
-        -> @MainActor (XrayTab, [XrayItem]) -> Void {
+                                          _ each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void,
+                                          _ partial: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil)
+        -> @MainActor (XrayTab, [XrayItem], _ whole: Bool) -> Void {
         let key = CacheKey(transport: ObjectIdentifier(t), name: name)
         if let c = cache[key], c.transport === t {
             for (tab, items) in c.lists where tabs.contains(tab) { each(tab, items) }
@@ -583,8 +612,9 @@ enum XrayLists {
         recent.removeAll { $0 == key }
         recent.append(key)
         while recent.count > cacheSessions { cache[recent.removeFirst()] = nil }
-        return { tab, items in
+        return { tab, items, whole in
             guard !Task.isCancelled else { return }
+            guard whole else { (partial ?? each)(tab, items); return }
             cache[key]?.lists[tab] = items
             each(tab, items)
         }

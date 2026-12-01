@@ -952,6 +952,80 @@ final class XrayListsTests: XCTestCase {
         XCTAssertTrue(settled.contains(.tasks) && cut.contains(.tasks), "follow ended: final but cut")
     }
 
+    /// #2259 R1-R3: a shown whole list (cache or live) stays, not final ("Updating…"), while partial rows
+    /// arrive; a newer whole list replaces it in one step; a read that ends partial or fails keeps it.
+    func testShownKeepsTheWholeListUntilANewerWholeOne() {
+        func i(_ t: String) -> XrayItem { XrayItem(title: t, detail: "") }
+        var s = XrayLists.Shown()
+        XCTAssertNil(s.lists[.tasks], "R1: nothing whole yet: Reading…")
+        s.got(.tasks, [i("Cached")], whole: true)   // the cache replay
+        XCTAssertEqual(s.lists[.tasks], [i("Cached")])
+        XCTAssertFalse(s.settled.contains(.tasks), "cache: Updating…")
+        s.got(.tasks, [], whole: false); s.settle(.tasks, final: false, partial: true)   // a started (partial) block
+        XCTAssertEqual(s.lists[.tasks], [i("Cached")], "R2: partial rows never replace the shown list")
+        XCTAssertFalse(s.settled.contains(.tasks))
+        s.got(.tasks, [i("A"), i("B")], whole: true); s.settle(.tasks, final: true, partial: false)
+        XCTAssertEqual(s.lists[.tasks], [i("A"), i("B")], "R2: the whole answer swaps in one step")
+        XCTAssertTrue(s.settled.contains(.tasks)); XCTAssertFalse(s.cut.contains(.tasks))
+        s.got(.tasks, [i("A")], whole: false); s.settle(.tasks, final: false, partial: true)
+        XCTAssertEqual(s.lists[.tasks], [i("A"), i("B")], "R2: a later partial block keeps the live whole list")
+        XCTAssertFalse(s.settled.contains(.tasks), "under Updating…")
+        s.settle(.tasks, final: true, partial: true)   // the follow ended still partial
+        XCTAssertEqual(s.lists[.tasks], [i("A"), i("B")], "R3: ended: the list stays")
+        XCTAssertTrue(s.settled.contains(.tasks), "R3: Updating… drops")
+        XCTAssertFalse(s.cut.contains(.tasks), "the shown list is whole")
+        s.got(.questions, [i("Q1"), i("Q2")], whole: true); s.settle(.questions, final: true, partial: false)
+        s.got(.questions, [i("Q1")], whole: false); s.settle(.questions, final: false, partial: true)
+        XCTAssertEqual(XrayTab.count(.questions, items: s.lists[.questions]), 2, "R4: counts follow the shown list, not the held rows")
+
+        s.got(.memory, [i("Mem")], whole: true); s.settle(.memory, final: true, partial: false)   // a failed read (R3)
+        XCTAssertEqual(s.lists[.memory], [i("Mem")])
+    }
+
+    /// #2259: with no whole list, partial rows never show on their own while the read runs (Reading…);
+    /// at its end they show, cut ("Not all shown"), and a later whole list replaces them.
+    func testShownPartialOnlyAtTheEndWithoutAWholeList() {
+        func i(_ t: String) -> XrayItem { XrayItem(title: t, detail: "") }
+        var s = XrayLists.Shown()
+        s.got(.questions, [i("Early")], whole: false); s.settle(.questions, final: false, partial: true)
+        XCTAssertNil(s.lists[.questions], "R1/R2: Reading…, not the partial rows")
+        s.settle(.questions, final: true, partial: true)
+        XCTAssertEqual(s.lists[.questions], [i("Early")])
+        XCTAssertTrue(s.settled.contains(.questions) && s.cut.contains(.questions))
+        s.got(.questions, [i("Early"), i("Late")], whole: true); s.settle(.questions, final: true, partial: false)
+        XCTAssertEqual(s.lists[.questions]?.count, 2); XCTAssertFalse(s.cut.contains(.questions))
+        s.settle(.prompts, final: true, partial: true)
+        XCTAssertNil(s.lists[.prompts]); XCTAssertTrue(s.cut.contains(.prompts), "no rows at all: \"<Tab> incomplete\"")
+    }
+
+    /// #2259: through `live`: a partial block over the cached list goes to `partialRows` and is never cached.
+    @MainActor
+    func testLiveKeepsPartialBlocksApartAndUncached() async throws {
+        let f = Fake()
+        f.follow = [chunk([#"{"schema":1,"block":"tasks","source":"claude"}"#, #"{"task":{"id":"1","title":"Whole"}}"#, #"{"done":true}"#])]
+        await XrayLists.live(name: "apart", ops: [.ctl, .xray], over: f) { _, _ in }
+        f.follow = nil
+        f.holdFollow = true
+        f.held = ["--json", "--tasks", "--questions", "--memory", "--schedules"]
+        var s = XrayLists.Shown()
+        let live = Task { await XrayLists.live(name: "apart", ops: [.ctl, .xray], over: f, settled: { s.settle($0, final: $1, partial: $2) },
+                                               partialRows: { s.got($0, $1, whole: false) }) { s.got($0, $1, whole: true) } }
+        try await until { f.stream != nil && s.lists[.tasks] != nil }
+        f.stream?.yield(chunk([#"{"schema":1,"block":"tasks","source":"claude","partial":true}"#, #"{"done":true}"#]))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(s.lists[.tasks]?.map(\.title), ["Whole"], "the empty partial block doesn't clear the cached list")
+        XCTAssertFalse(s.settled.contains(.tasks))
+        live.cancel()
+        await live.value
+        var replay: [XrayTab: [XrayItem]] = [:]
+        f.holdFollow = true
+        let again = Task { await XrayLists.live(name: "apart", ops: [.ctl, .xray], over: f) { replay[$0] = $1 } }
+        try await until { replay[.tasks] != nil }
+        XCTAssertEqual(replay[.tasks]?.map(\.title), ["Whole"], "the partial block wasn't cached")
+        again.cancel()
+        await again.value
+    }
+
     /// #2187: a followed tab whose block header `partial` is read.
     func testFollowTracksPartialPerTab() {
         var f = XrayFollow()
