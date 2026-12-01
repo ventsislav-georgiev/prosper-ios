@@ -690,14 +690,26 @@ struct XrayDrawer: View {
         case .draft: ("pencil", "Draft", .secondary)
         case .autoMerge: ("arrow.triangle.merge", "Auto-merge", .purple)
         }
-        return HStack(spacing: 3) {
-            Image(systemName: symbol).imageScale(.small)
-            Text(verbatim: text)
+        return BadgePill(symbol: symbol, text: text, tint: tint)
+    }
+
+    /// #2277: the icon-to-word gap and the pill's padding grow with Dynamic Type (fixed 3 pt nearly touched at AX3).
+    private struct BadgePill: View {
+        let symbol: String, text: String, tint: Color
+        @ScaledMetric(relativeTo: .caption2) private var gap: CGFloat = 3
+        @ScaledMetric(relativeTo: .caption2) private var padH: CGFloat = 6
+        @ScaledMetric(relativeTo: .caption2) private var padV: CGFloat = 2
+
+        var body: some View {
+            HStack(spacing: gap) {
+                Image(systemName: symbol).imageScale(.small)
+                Text(verbatim: text)
+            }
+            .font(.caption2).lineLimit(1).fixedSize()
+            .foregroundStyle(tint)
+            .padding(.horizontal, padH).padding(.vertical, padV)
+            .background(tint.opacity(0.12), in: Capsule())
         }
-        .font(.caption2).lineLimit(1).fixedSize()
-        .foregroundStyle(tint)
-        .padding(.horizontal, 6).padding(.vertical, 2)
-        .background(tint.opacity(0.12), in: Capsule())
     }
 }
 
