@@ -197,8 +197,7 @@ struct XrayDrawer: View {
     private var cut: Set<XrayTab> { shown.cut }   // #2187: tabs whose list dch says may miss rows (`partial`)
     @State private var picked: XrayTab?
     @State private var query = ""
-    @State private var hits: [XrayItem]?
-    @State private var searchFailed = false
+    @State private var search = SearchState()   // #2259: a rerun keeps the shown hits under "Updating…"
     @State private var answer: XrayAnswer?
     @State private var folds: [String: Bool] = [:]   // #2242: "<tab>/<group>" opened or shut this drawer run; never stored
     @State private var filter = ""   // #2253: one for the drawer, on whichever list tab is shown; gone when it closes, never stored
@@ -340,6 +339,28 @@ struct XrayDrawer: View {
         if unavailable { return .text(tab == .agents || tab == .shells ? emptyText(tab: tab, unavailable: true)! : tab.title + " unavailable") }
         if partial { return .text(tab.title + " incomplete") }
         return emptyText(tab: tab, unavailable: false).map(ListNote.text) ?? .none
+    }
+
+    /// #2259: Search as the lists (R1-R3): re-running the shown query keeps its hits under "Updating…"
+    /// until the new answer swaps in; a failed rerun keeps them. Another query clears them ("Reading…").
+    struct SearchState: Equatable {
+        private(set) var hits: [XrayItem]?
+        private(set) var failed = false   // only with no hits to show
+        private var query: String?   // the query `hits` answer
+        private var running: String?   // the query read now; an older answer is dropped
+
+        mutating func start(_ q: String) {
+            running = q
+            if q != query { hits = nil; query = nil; failed = false }
+        }
+
+        mutating func end(_ q: String, _ got: [XrayItem]?) {
+            guard running == q else { return }
+            running = nil
+            if let got { hits = got; query = q; failed = false } else if hits == nil { failed = true }
+        }
+
+        var note: ListNote { running == nil ? .none : hits == nil ? .loading : .updating }
     }
 
     @ViewBuilder private static func noteView(_ note: ListNote) -> some View {
@@ -572,15 +593,14 @@ struct XrayDrawer: View {
                 .onSubmit {
                     guard let q = XrayCorpus.query(query), let transport else { return }
                     Task {
-                        hits = nil
-                        searchFailed = false
-                        hits = await XrayCorpus.runSearch(name: session.name, query: q, over: transport)
-                        searchFailed = hits == nil
+                        search.start(q)
+                        search.end(q, await XrayCorpus.runSearch(name: session.name, query: q, over: transport))
                     }
                 }
-            if searchFailed {
+            Self.noteView(search.note)
+            if search.failed {
                 Text("Search failed").foregroundStyle(.secondary)
-            } else if let hits {
+            } else if let hits = search.hits {
                 if hits.isEmpty { Text("No matches.").foregroundStyle(.secondary) }
                 ForEach(Array(hits.enumerated()), id: \.offset) { link(.prompts, $1) }
             }

@@ -1026,6 +1026,168 @@ final class XrayListsTests: XCTestCase {
         await again.value
     }
 
+    // MARK: - #2259 per tab: each phone tab named in a literal list, through its real reader
+
+    /// The drawer's wiring of `shown` (ContextBar.swift XrayDrawer `.task`).
+    @MainActor private func wire(_ s: Box<XrayLists.Shown>) -> (settled: @MainActor (XrayTab, Bool, Bool) -> Void,
+                                                                partialRows: @MainActor (XrayTab, [XrayItem]) -> Void,
+                                                                each: @MainActor (XrayTab, [XrayItem]) -> Void) {
+        ({ s.v.settle($0, final: $1, partial: $2) }, { s.v.got($0, $1, whole: false) }, { s.v.got($0, $1, whole: true) })
+    }
+
+    /// #2259 Tasks, Memory, Schedules (`live`'s follow): a cached whole list stays under a partial block
+    /// (not final: "Updating…"), a later whole block swaps in, and no partial block is cached.
+    @MainActor
+    func testFollowTabsKeepTheWholeListPerTab() async throws {
+        let rows: [(XrayTab, String, (String) -> String)] = [
+            (.tasks, "tasks", { #"{"task":{"id":"1","title":"\#($0)"}}"# }),
+            (.memory, "memory", { #"{"memory":{"id":"m","title":"\#($0)"}}"# }),
+            (.schedules, "schedules", { #"{"schedule":{"id":"s","prompt":"\#($0)","status":"pending"}}"# }),
+        ]
+        for (tab, block, row) in rows {
+            let name = "follow-\(block)", t = tab.title
+            func blk(_ partial: Bool, _ title: String) -> Data {
+                chunk([#"{"schema":1,"block":"\#(block)","source":"claude","partial":\#(partial)}"#, row(title), #"{"done":true}"#])
+            }
+            let f = Fake()
+            f.follow = [blk(false, "Whole")]
+            await XrayLists.live(name: name, ops: [.ctl, .xray], over: f) { _, _ in }   // caches the whole list
+            f.follow = nil
+            f.holdFollow = true
+            f.held = ["--json", "--tasks", "--questions", "--memory", "--schedules"]
+            let s = Box(XrayLists.Shown()), w = wire(s)
+            let live = Task { await XrayLists.live(name: name, ops: [.ctl, .xray], over: f, settled: w.settled, partialRows: w.partialRows, each: w.each) }
+            try await until { f.stream != nil && s.v.lists[tab] != nil }
+            XCTAssertEqual(s.v.lists[tab]?.map(\.title), ["Whole"], "\(t): the cached list shows at once")
+            f.stream?.yield(blk(true, "Early"))
+            try await Task.sleep(nanoseconds: 50_000_000)
+            XCTAssertEqual(s.v.lists[tab]?.map(\.title), ["Whole"], "\(t): a partial block doesn't replace the cached list (R2)")
+            XCTAssertFalse(s.v.settled.contains(tab), "\(t): Updating…, not Reading… (R1)")
+            f.stream?.yield(blk(false, "Fresh"))
+            try await until { s.v.lists[tab]?.first?.title == "Fresh" }
+            XCTAssertEqual(s.v.lists[tab]?.map(\.title), ["Fresh"], "\(t): a whole block swaps in (R2)")
+            XCTAssertTrue(s.v.settled.contains(tab), "\(t): final after the whole block")
+            f.stream?.yield(blk(true, "Later"))
+            try await Task.sleep(nanoseconds: 50_000_000)
+            XCTAssertEqual(s.v.lists[tab]?.map(\.title), ["Fresh"], "\(t): a later partial block keeps the live list")
+            live.cancel()
+            await live.value
+            var replay: [XrayTab: [XrayItem]] = [:]
+            f.stream = nil
+            let again = Task { await XrayLists.live(name: name, ops: [.ctl, .xray], over: f) { replay[$0] = $1 } }
+            try await until { replay[tab] != nil }
+            XCTAssertEqual(replay[tab]?.map(\.title), ["Fresh"], "\(t): the partial block wasn't cached")
+            again.cancel()
+            await again.value
+        }
+    }
+
+    /// #2259 Prompts, Refs (light reads and the corpus fallback), Questions (the drawer's one-shot and
+    /// the reload after Send): a `partial` one-shot answer doesn't replace a cached whole list, isn't
+    /// cached, and its end drops "Updating…" (R3).
+    @MainActor
+    func testOneShotTabsKeepTheWholeListPerTab() async throws {
+        func light(_ block: String, _ partial: Bool, _ row: String) -> Data {
+            lines([#"{"schema":1,"block":"\#(block)","session":"x","partial":\#(partial)}"#, row, #"{"done":true,"count":1}"#])
+        }
+        func prompt(_ t: String) -> String { #"{"prompt":{"anchor":"a:\#(t)","i":1,"offset":0,"at":null,"kind":"prompt","text":"\#(t)"}}"# }
+        func ref(_ t: String) -> String { #"{"ref":{"key":"\#(t)","shape":"pull","text":"\#(t)","count":1}}"# }
+        func question(_ partial: Bool, _ t: String) -> (Data, Int) {
+            (light("questions", partial, #"{"question":{"id":"\#(t)","title":"\#(t)"}}"#), 0)
+        }
+        let whole: [XrayTab: String] = [.prompts: "Whole", .refs: "Whole", .questions: "Whole"]
+        for fallback in [false, true] {
+            let name = fallback ? "corpus" : "light"
+            let f = Fake()
+            f.replies = ["--prompts": (light("prompts", false, prompt("Whole")), 0), "--refs": (light("refs", false, ref("Whole")), 0),
+                         "--questions": question(false, "Whole")]
+            await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [.prompts, .questions]) { _, _ in }   // caches
+            if fallback {   // an older dch: the corpus read, `complete` false
+                f.replies["--prompts"] = (Data("usage".utf8), 2)
+                f.replies["--json"] = (Data(#"{"chapters":[{"anchor":"c:0","title":"Cut"}],"refs":[{"key":"Cut","shape":"pull","text":"Cut","count":1}],"complete":false}"#.utf8), 0)
+            } else {
+                f.replies["--prompts"] = (light("prompts", true, prompt("Cut")), 0)
+                f.replies["--refs"] = (light("refs", true, ref("Cut")), 0)
+            }
+            f.replies["--questions"] = question(true, "Cut")
+            for (tab, reader) in [(XrayTab.prompts, "live"), (.refs, "live"), (.questions, "live"), (.questions, "load")] {
+                let s = Box(XrayLists.Shown()), w = wire(s)
+                if reader == "live" {   // the drawer's open: follow refused, one-shots answer
+                    await XrayLists.live(name: name, ops: [.ctl, .xray], over: f, settled: w.settled, partialRows: w.partialRows, each: w.each)
+                } else {   // the Questions reload after Send
+                    await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [.questions], settled: w.settled, partialRows: w.partialRows, each: w.each)
+                }
+                let t = "\(tab.title) (\(name), \(reader))"
+                XCTAssertEqual(s.v.lists[tab]?.map(\.title), [whole[tab]!], "\(t): a partial answer doesn't replace the cached list (R2)")
+                XCTAssertTrue(s.v.settled.contains(tab), "\(t): the read ended: Updating… drops (R3)")
+                XCTAssertFalse(s.v.cut.contains(tab), "\(t): the shown list is whole")
+            }
+            var replay: [XrayTab: [XrayItem]] = [:]
+            f.held = ["--prompts", "--refs", "--json", "--questions"]
+            let again = Task { await XrayLists.load(name: name, ops: [.ctl, .xray], over: f, tabs: [.prompts, .questions]) { replay[$0] = $1 } }
+            try await until { replay.count == 3 }
+            for tab in [XrayTab.prompts, .refs, .questions] {
+                XCTAssertEqual(replay[tab]?.map(\.title), [whole[tab]!], "\(tab.title) (\(name)): the partial answer wasn't cached")
+            }
+            again.cancel()
+            await again.value
+        }
+    }
+
+    /// #2259 Agents, Shells (`sessionLists`, `--ls-json`: always whole): both lists go to the drawer as
+    /// whole, settle at the first answer, and a failed poll after a good one keeps them (R3).
+    @MainActor
+    func testSessionTabsKeepTheirListsPerTab() async throws {
+        let f = Fake()
+        f.replies["--ls-json"] = (lsJSON, 0)
+        let s = Box(XrayLists.Shown())
+        var failed = false
+        let poll = Task {   // the drawer's wiring (ContextBar.swift XrayDrawer `.task`)
+            await XrayLists.sessionLists(name: "api", ops: [.ctl], over: f, every: 0.02, failed: { failed = true },
+                                         settled: { for t in [XrayTab.agents, .shells] { s.v.settle(t, final: true, partial: false) } },
+                                         each: { s.v.got($0, $1, whole: true) })
+        }
+        try await until { s.v.settled.contains(.agents) && s.v.lists[.shells] != nil }
+        f.replies["--ls-json"] = (Data(), 1)
+        let n = f.asked.count
+        try await until { f.asked.count >= n + 3 }
+        poll.cancel()
+        await poll.value
+        for tab in [XrayTab.agents, .shells] {
+            XCTAssertEqual(s.v.lists[tab]?.count, 3, "\(tab.title): a failed poll after a good one keeps the list (R3)")
+            XCTAssertTrue(s.v.settled.contains(tab), "\(tab.title): final, no Updating…")
+            XCTAssertFalse(s.v.cut.contains(tab), "\(tab.title): whole")
+        }
+        XCTAssertFalse(failed, "Agents, Shells: no \"unavailable\" after a good read")
+    }
+
+    /// #2259 Search: re-running the shown query keeps its hits under "Updating…" until the new answer;
+    /// a failed rerun keeps them (no "Search failed"); another query clears them and shows "Reading…".
+    func testSearchRerunKeepsTheHits() {
+        func i(_ t: String) -> XrayItem { XrayItem(title: t, detail: "") }
+        var s = XrayDrawer.SearchState()
+        s.start("login")
+        XCTAssertNil(s.hits); XCTAssertEqual(s.note, .loading, "Search: first query: Reading…")
+        s.end("login", [i("A")])
+        XCTAssertEqual(s.hits, [i("A")]); XCTAssertEqual(s.note, .none)
+        s.start("login")
+        XCTAssertEqual(s.hits, [i("A")], "Search: a rerun keeps the shown hits")
+        XCTAssertEqual(s.note, .updating, "Search: under Updating…")
+        s.end("login", nil)
+        XCTAssertEqual(s.hits, [i("A")], "Search: a failed rerun keeps the hits (R3)")
+        XCTAssertFalse(s.failed, "Search: no \"Search failed\" over good hits")
+        XCTAssertEqual(s.note, .none, "Search: Updating… drops (R3)")
+        s.start("login"); s.end("login", [i("A"), i("B")])
+        XCTAssertEqual(s.hits, [i("A"), i("B")], "Search: the new answer swaps in")
+        s.start("logout")
+        XCTAssertNil(s.hits, "Search: another query clears the old hits")
+        XCTAssertEqual(s.note, .loading)
+        s.end("login", [i("Stale")])
+        XCTAssertNil(s.hits, "Search: an older query's answer is dropped")
+        s.end("logout", nil)
+        XCTAssertTrue(s.failed, "Search: a failed read with nothing shown says so")
+    }
+
     /// #2187: a followed tab whose block header `partial` is read.
     func testFollowTracksPartialPerTab() {
         var f = XrayFollow()
