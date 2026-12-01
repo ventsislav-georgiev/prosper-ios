@@ -716,6 +716,43 @@ final class XrayListsTests: XCTestCase {
         XCTAssertEqual(got[.tasks]?.map(\.title), ["Live"])
     }
 
+    /// #2262: the questions header's stale state.
+    func testCorpusStale() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func st(_ h: String) -> Date?? { XrayCorpus.stale(Data((h + "\n" + #"{"done":true}"#).utf8), now: now) }
+        XCTAssertNil(st(#"{"block":"questions"}"#))
+        XCTAssertNil(st(#"{"block":"questions","cached":true,"age":3}"#))
+        XCTAssertEqual(st(#"{"block":"questions","cached":true,"age":300,"stale":true}"#), .some(now.addingTimeInterval(-300)))
+        XCTAssertEqual(st(#"{"block":"questions","stale":true}"#), .some(nil))
+    }
+
+    @MainActor
+    func testLoadStaleQuestionsLine() async {
+        func run(_ header: String, _ shown: inout XrayLists.Shown) async {
+            let f = Fake()
+            f.replies["--questions"] = (Data((header + "\n" + #"{"question":{"id":"q1","title":"Q one"}}"#).utf8), 0)
+            var s = shown
+            await XrayLists.load(name: "stale", ops: [.ctl, .xray], over: f, tabs: [.questions],
+                                 staleAnswer: { s.markStale($0, landed: $1) }) { s.got($0, $1, whole: true) }
+            shown = s
+        }
+        var shown = XrayLists.Shown()
+        await run(#"{"block":"questions","cached":true,"age":180,"stale":true}"#, &shown)
+        XCTAssertEqual(shown.lists[.questions]?.map(\.title), ["Q one"])
+        let landed = (shown.stale(.questions) ?? nil)?.flatMap { $0 }
+        XCTAssertNotNil(landed)
+        XCTAssertEqual(landed?.timeIntervalSinceNow ?? 0, -180, accuracy: 5)
+        await run(#"{"block":"questions","cached":true,"age":3}"#, &shown)
+        XCTAssertNil(shown.stale(.questions), "a fresh cache hit (or any fresh answer) clears the line")
+        var fresh = XrayLists.Shown()
+        await run(#"{"block":"questions","cached":true,"age":3}"#, &fresh)
+        XCTAssertNil(fresh.stale(.questions))
+        var unknown = XrayLists.Shown()
+        await run(#"{"block":"questions","stale":true}"#, &unknown)
+        XCTAssertNotNil(unknown.stale(.questions))
+        XCTAssertNil(unknown.stale(.questions)!)
+    }
+
     /// Waits up to 3 s on the main actor for `ok`.
     @MainActor
     private func until(_ ok: () -> Bool) async throws {

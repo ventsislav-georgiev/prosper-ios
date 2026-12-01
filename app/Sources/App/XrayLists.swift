@@ -263,17 +263,19 @@ enum XrayLists {
                      settled: @escaping @MainActor (_ tab: XrayTab, _ final: Bool, _ partial: Bool) -> Void = { _, _, _ in },
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
+                     staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows, replayed)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
-        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, each: { shown($0, $1, !$2); settled($0, true, $2) })
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, staleAnswer: staleAnswer, each: { shown($0, $1, !$2); settled($0, true, $2) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
                              failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
+                             staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
                              each: @escaping @MainActor (XrayTab, [XrayItem], _ partial: Bool) -> Void) async {
-        await withTaskGroup(of: [(XrayTab, [XrayItem], Bool)].self) { g in
+        await withTaskGroup(of: [(XrayTab, [XrayItem], Bool, Date??)].self) { g in
             if tabs.contains(.prompts) {
                 g.addTask {   // #2096: the corpus object feeds Prompts and Refs
                     // #2158: dch 1.223.0's light reads first (the corpus runs to MBs); an older dch exits 2
@@ -282,14 +284,14 @@ enum XrayLists {
                     async let r = XrayCorpus.read(t, ["--xray", name, "--refs"] + limit)
                     // #2187: each header's `partial` (a capped read) goes out with its list
                     if let pd = await p, let rd = await r, let p = XrayCorpus.lightPrompts(pd), let r = XrayCorpus.lightRefs(rd) {
-                        return [(.prompts, p, XrayCorpus.partial(pd)), (.refs, r, XrayCorpus.partial(rd))]
+                        return [(.prompts, p, XrayCorpus.partial(pd), nil), (.refs, r, XrayCorpus.partial(rd), nil)]
                     }
                     // #2118: a failed read delivers nothing, so the cached lists stay
                     guard let c = await XrayCorpus.read(t, ["--xray", name, "--json"]).flatMap(XrayCorpus.decode) else {
                         await failed(.prompts); await failed(.refs)   // #2181
                         return []
                     }
-                    return [(.prompts, c.chapters, !c.complete), (.refs, c.refs, !c.complete)]   // #2187: `complete` false: cut
+                    return [(.prompts, c.chapters, !c.complete, nil), (.refs, c.refs, !c.complete, nil)]   // #2187: `complete` false: cut
                 }
             }
             for tab in XrayTab.allCases where tabs.contains(tab) {
@@ -298,7 +300,7 @@ enum XrayLists {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
                         guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
-                        return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout))]
+                        return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout), tab == .questions ? XrayCorpus.stale(r.stdout) : nil)]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
                         await failed(tab)
@@ -306,7 +308,10 @@ enum XrayLists {
                     }
                 }
             }
-            for await got in g { for (tab, items, partial) in got { await each(tab, items, partial) } }
+            for await got in g { for (tab, items, partial, stale) in got {
+                await each(tab, items, partial)
+                if let stale, !partial { await staleAnswer?(tab, stale) }   // #2262: after `each`, which clears a stop
+            } }
         }
     }
 
@@ -449,6 +454,7 @@ enum XrayLists {
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
                      ended: @escaping @MainActor (Set<XrayTab>) -> Void = { _ in },
+                     staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let each = await cached(name, t, Set(XrayTab.allCases), each, partialRows, replayed)
@@ -458,7 +464,7 @@ enum XrayLists {
             guard !s.tabs.contains(tab) else { return }
             failed(tab)
             if s.answered(tab, partial: false) { settled(tab, true, false) }
-        }) { tab, items, partial in
+        }, staleAnswer: staleAnswer) { tab, items, partial in
             guard !s.tabs.contains(tab) else { return }
             each(tab, items, !partial)
             if s.answered(tab, partial: partial) { settled(tab, true, partial) }
@@ -513,6 +519,9 @@ enum XrayLists {
         private var held: [XrayTab: [XrayItem]] = [:]
         private var landed: [XrayTab: Date?] = [:]   // #2259: when each shown whole list landed (nil: unknown)
         private var stopped = Set<XrayTab>()   // #2259: tabs whose reads ended for good this opening
+
+        /// #2262: the shown whole list is dch's kept older answer (a failed run), landed `landed` ago (nil: unknown).
+        mutating func markStale(_ tab: XrayTab, landed: Date?) { self.landed[tab] = .some(landed); stopped.insert(tab) }
 
         mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool, now: Date = Date()) {
             if whole { replay(tab, items, landed: now); stopped.remove(tab) } else { held[tab] = items }

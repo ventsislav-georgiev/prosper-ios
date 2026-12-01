@@ -267,6 +267,7 @@ struct XrayDrawer: View {
                                      partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },   // #2259: held
                                      replayed: { shown.replay($0, $1, landed: $2) },   // #2259: the cache's time
                                      ended: { for t in $0 { shown.stop(t) } },   // #2259: the follow is over for good
+                                     staleAnswer: { shown.markStale($0, landed: $1) },   // #2262
                                      each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         }
@@ -575,6 +576,7 @@ struct XrayDrawer: View {
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
                                      partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },
                                      replayed: { shown.replay($0, $1, landed: $2) },
+                                     staleAnswer: { shown.markStale($0, landed: $1) },   // #2262
                                      each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         } label: { XrayRow(item: item) }
@@ -605,6 +607,7 @@ struct XrayDrawer: View {
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2259
                                      partialRows: { Self.got($0, $1, whole: false, shown: &shown, unavailable: &unavailable) },
                                      replayed: { shown.replay($0, $1, landed: $2) },
+                                     staleAnswer: { shown.markStale($0, landed: $1) },   // #2262
                                      each: { Self.got($0, $1, whole: true, shown: &shown, unavailable: &unavailable) })
             }
         }

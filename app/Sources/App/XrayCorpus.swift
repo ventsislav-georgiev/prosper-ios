@@ -86,6 +86,18 @@ enum XrayCorpus {
         return false
     }
 
+    /// #2262: a questions header's `stale: true` (a failed run's kept answer): nil when not stale,
+    /// `.some(nil)` with no usable `age`, else `.some(now - age)`. A fresh cache hit (`cached`, no `stale`) is nil.
+    static func stale(_ d: Data, now: Date = Date()) -> Date?? {
+        for line in d.split(separator: UInt8(ascii: "\n")) {
+            guard let o = object(Data(line)), o["block"] != nil else { continue }
+            guard o["stale"] as? Bool == true else { return nil }
+            guard let age = (o["age"] as? NSNumber)?.doubleValue, age >= 0 else { return .some(nil) }
+            return .some(now.addingTimeInterval(-age))
+        }
+        return nil
+    }
+
     private static func light(_ d: Data, block: String, row: String, _ item: ([String: Any]) -> XrayItem?) -> [XrayItem]? {
         var header = false, footer = false, out: [XrayItem] = []
         for line in d.split(separator: UInt8(ascii: "\n")) {
