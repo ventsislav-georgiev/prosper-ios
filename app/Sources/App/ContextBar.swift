@@ -788,14 +788,22 @@ struct FlowLayout: Layout {
 
 private extension View {
     /// #2299 (Mac XrayCopyMenu, #2051): the PR row's long-press menu: the approvers when known (the Mac's approvals
-    /// tooltip, #2289), then "Copy repo#N". The menu is what a long-press opens, so it never opens the link; a row with
+    /// tooltip, #2289), then "Copy repo#N" (#2315). The menu is what a long-press opens, so it never opens the link; a row with
     /// neither gets no menu, as on the Mac.
     @ViewBuilder func prMenu(_ pr: SessionMeta.PR) -> some View {
         if pr.approversText != nil || pr.copyText != nil {
             contextMenu {
-                if let who = pr.approversText { Text(verbatim: who) }
+                // #2315: a section titled "2 approvals", one row per login, and "Copy repo#N" over the full
+                // owner/repo#N, both glued: the system menu wrapped "qa-" / "alice" and "Copy qa-fake/" / "repo#N".
+                if let heading = pr.approversHeading {
+                    Section(heading) { ForEach(pr.approvers, id: \.self) { Text(verbatim: SessionMeta.unbroken($0)) } }
+                }
                 if let c = pr.copyText {
-                    Button { UIPasteboard.general.string = c } label: { Label("Copy \(c)", systemImage: "doc.on.doc") }
+                    Button { UIPasteboard.general.string = c } label: {
+                        Text(verbatim: "Copy \(SessionMeta.unbroken(pr.chip))")
+                        Text(verbatim: SessionMeta.unbroken(c))
+                        Image(systemName: "doc.on.doc")
+                    }
                 }
             }
         } else {

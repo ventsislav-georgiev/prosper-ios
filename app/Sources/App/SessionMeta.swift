@@ -55,9 +55,12 @@ struct SessionMeta: Hashable {
         }
 
         /// #2299: the Mac's approvals tooltip (#2289): "2 approvals: alice, bob"; nil with no approvals badge or no logins.
-        var approversText: String? {
+        var approversText: String? { approversHeading.map { $0 + ": " + approvers.joined(separator: ", ") } }
+
+        /// #2315: the long-press menu's section title over one row per login: "2 approvals"; nil where approversText is.
+        var approversHeading: String? {
             guard let n = approvals, !approvers.isEmpty else { return nil }
-            return SessionMeta.words(n, "approval") + ": " + approvers.joined(separator: ", ")
+            return SessionMeta.words(n, "approval")
         }
 
         /// #2229/#2299: CI and review are GitHub's answer at the Mac's last status read: dimmed once that read is old.
@@ -202,6 +205,12 @@ struct SessionMeta: Hashable {
     /// Every count drawn: "99999+" above 99999, so a runaway number can't squeeze the row.
     static func count(_ n: Int) -> String { n > 99_999 ? "99999+" : "\(n)" }
 
+
+    /// #2315: display only (never copied): a login or "owner/repo#N" glued so the system menu never wraps inside it:
+    /// U+2011 for "-", U+2060 after "/".
+    static func unbroken(_ s: String) -> String {
+        s.replacingOccurrences(of: "-", with: "\u{2011}").replacingOccurrences(of: "/", with: "/\u{2060}")
+    }
 
     /// #1518: what VoiceOver reads for a count, the Mac's words: "1 merged pull request",
     /// "75 merged pull requests"; "99999+" above 99999, as drawn.

@@ -41,6 +41,12 @@ final class SessionMetaTests: XCTestCase {
         }
     }
 
+    /// #2315: menu display glue: no break inside a login or owner/repo#N; the copied string stays plain.
+    func testUnbroken() {
+        XCTAssertEqual(SessionMeta.unbroken("qa-fake/qa2299#51"), "qa\u{2011}fake/\u{2060}qa2299#51")
+        XCTAssertEqual(SessionMeta.unbroken("alice"), "alice")
+    }
+
     /// #2299: the Mac relay's keys (prosper #2300) as it sends them: every status key, threads 0 (known, no badge),
     /// approvers and prs.checked.
     func testRelayStatusKeys() {
@@ -52,6 +58,8 @@ final class SessionMetaTests: XCTestCase {
         XCTAssertEqual(m.open[0].badges, [.ci(.pending), .review(.required), .approvals(2), .comments(4), .conflict, .draft, .autoMerge])
         XCTAssertEqual(m.open[0].approvers, ["alice", "bob"])
         XCTAssertEqual(m.open[0].approversText, "2 approvals: alice, bob")
+        XCTAssertEqual(m.open[0].approversHeading, "2 approvals")
+        XCTAssertNil(m.open[1].approversHeading)
         XCTAssertEqual(m.open[1].badges, [.ci(.pass), .review(.approved), .threads(1)])
         XCTAssertNil(m.open[1].approversText)
         XCTAssertEqual(m.statusAge(now: now)?.short, "10m")
