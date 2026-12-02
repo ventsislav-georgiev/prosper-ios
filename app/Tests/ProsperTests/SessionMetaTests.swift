@@ -97,6 +97,16 @@ final class SessionMetaTests: XCTestCase {
         XCTAssertNil(firstPR(#""approvers":["alice"]"#)?.approversText, "no approvals count: no list")
     }
 
+    /// #2299 (Mac #2051): the row menu copies the whole repo#N, never the chip cut to 18; no number or odd repo: no item.
+    func testCopyText() {
+        let p = pr("alice/a-very-long-repository-name", 12)
+        XCTAssertEqual(p.copyText, "alice/a-very-long-repository-name#12")
+        XCTAssertEqual(p.chip(maxRepo: SessionMeta.maxRepo), "a-very-long-repos…#12")
+        XCTAssertEqual(pr("r", 3).copyText, "r#3")
+        XCTAssertNil(pr("o/r", nil).copyText)
+        for bad in ["o/r/x", "o r", "/r", "o/..", "é/r"] { XCTAssertNil(pr(bad, 1).copyText, bad) }
+    }
+
     func testStatusBadgesNone() {
         let p = firstPR(#""url":"https://github.com/o/r/pull/1""#)!
         XCTAssertEqual(p.badges, [])

@@ -84,6 +84,17 @@ struct SessionMeta: Hashable {
             return num.map { "\(short)#\($0)" } ?? short
         }
 
+        /// #2299 (Mac #2051): what the row menu's "Copy repo#N" copies: the whole `repo` as the Mac sent it ("o/r#12"),
+        /// never the cut chip; nil with no number or a repo that is not a GitHub name (nothing odd goes to a paste).
+        /// shortcut: `repo` + `num`, not the Mac's URL path; the Mac sends both from one PR, so they agree.
+        var copyText: String? {
+            let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
+            guard let num, (1...2).contains(parts.count), parts.allSatisfy({ p in
+                !p.isEmpty && p != "." && p != ".." && p.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+            }) else { return nil }
+            return "\(repo)#\(num)"
+        }
+
     }
 
     var open: [PR] = []

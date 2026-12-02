@@ -301,11 +301,14 @@ struct XrayDrawer: View {
                         .accessibilityLabel("Status from \(age.spoken)")
                 }
                 ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
-                    if let url = pr.url {
-                        Button { openURL(url) } label: { row(pr, stale: age?.spoken) }
-                    } else {
-                        row(pr, stale: age?.spoken)
+                    Group {
+                        if let url = pr.url {
+                            Button { openURL(url) } label: { row(pr, stale: age?.spoken) }
+                        } else {
+                            row(pr, stale: age?.spoken)
+                        }
                     }
+                    .prMenu(pr)
                 }
                 // #2160: open_total past the listed PRs (or with none listed): say how many more there are.
                 if meta.openCount > meta.open.count {
@@ -696,14 +699,7 @@ struct XrayDrawer: View {
             if !badges.isEmpty {
                 // Wrapped greedily (up to eight badges, any count or text size); never cut, never hidden.
                 FlowLayout(spacing: 6) {
-                    ForEach(badges, id: \.self) { b in
-                        // #2299 (Mac #2289 tooltip): a long-press on the approvals badge lists the approvers
-                        if case .approvals = b, let who = pr.approversText {
-                            Self.badge(b, dim: stale != nil).contextMenu { Text(verbatim: who) }
-                        } else {
-                            Self.badge(b, dim: stale != nil)
-                        }
-                    }
+                    ForEach(badges, id: \.self) { b in Self.badge(b, dim: stale != nil) }
                 }
             }
         }
@@ -786,6 +782,24 @@ struct FlowLayout: Layout {
         let f = Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, width: bounds.width, spacing: spacing)
         for (v, r) in zip(subviews, f) {
             v.place(at: CGPoint(x: bounds.minX + r.minX, y: bounds.minY + r.minY), proposal: ProposedViewSize(r.size))
+        }
+    }
+}
+
+private extension View {
+    /// #2299 (Mac XrayCopyMenu, #2051): the PR row's long-press menu: the approvers when known (the Mac's approvals
+    /// tooltip, #2289), then "Copy repo#N". The menu is what a long-press opens, so it never opens the link; a row with
+    /// neither gets no menu, as on the Mac.
+    @ViewBuilder func prMenu(_ pr: SessionMeta.PR) -> some View {
+        if pr.approversText != nil || pr.copyText != nil {
+            contextMenu {
+                if let who = pr.approversText { Text(verbatim: who) }
+                if let c = pr.copyText {
+                    Button { UIPasteboard.general.string = c } label: { Label("Copy \(c)", systemImage: "doc.on.doc") }
+                }
+            }
+        } else {
+            self
         }
     }
 }
