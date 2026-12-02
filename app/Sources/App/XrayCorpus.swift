@@ -413,10 +413,13 @@ struct XrayQuestionView: View {
                 set: { if !$0, answer?.phase == .confirming { answer?.phase = .editing } })
     }
 
-    private func send(_ argv: [String]) {
-        guard let transport else { return }
+    private func send() {
+        guard let transport, let a = answer else { return }
         answer?.phase = .sending
         Task {
+            // #2298: the Mac's sessions now, for the asker check (none listed: the drawer's own session is told)
+            let live = Set(((try? await transport.listSessions()) ?? []).map(\.name))
+            guard let argv = a.argv(name: name, live: live) else { return }
             let r = await XrayLists.answer(argv, over: transport)
             answer?.phase = .done(ok: r.ok, text: r.text)
             if r.ok { await reload() }
@@ -427,7 +430,7 @@ struct XrayQuestionView: View {
         guard let qid = item.key else { return }
         switch answer?.phase {
         case .sending, .confirming: return
-        default: answer = XrayAnswer(qid: qid, text: text)
+        default: answer = XrayAnswer(qid: qid, text: text, asker: item.asker)
         }
     }
 
@@ -465,7 +468,7 @@ struct XrayQuestionView: View {
                     if answer != nil {
                         XrayAnswerEditor(answer: $answer)
                     } else {
-                        Button("Answer") { answer = XrayAnswer(qid: qid) }
+                        Button("Answer") { answer = XrayAnswer(qid: qid, asker: item.asker) }
                     }
                 }
             }
@@ -474,7 +477,7 @@ struct XrayQuestionView: View {
         .navigationTitle(Text(verbatim: String(item.title.prefix(40))))
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Send this answer to \(name)?", isPresented: confirming, titleVisibility: .visible) {
-            if let argv = answer?.argv(name: name) { Button("Send") { send(argv) } }
+            if answer?.phase == .confirming { Button("Send") { send() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(verbatim: answer?.text ?? "")

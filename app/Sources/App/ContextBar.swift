@@ -247,8 +247,8 @@ struct XrayDrawer: View {
         .presentationDragIndicator(.visible)
         .onChange(of: XrayItem.filterText(filter) == nil) { cleared in if cleared { filterFolds = [:] } }
         .confirmationDialog("Send this answer to \(session.name)?", isPresented: confirming, titleVisibility: .visible) {
-            if let argv = answer?.argv(name: session.name) {
-                Button("Send") { send(argv) }
+            if answer?.phase == .confirming {
+                Button("Send") { send() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -593,7 +593,7 @@ struct XrayDrawer: View {
             if let a = answer, a.qid == qid {
                 XrayAnswerEditor(answer: $answer)
             } else if item.open {   // #2257: answered and dropped rows have nothing to answer
-                Button("Answer") { answer = XrayAnswer(qid: qid) }
+                Button("Answer") { answer = XrayAnswer(qid: qid, asker: item.asker) }
             }
         }
     }
@@ -604,10 +604,13 @@ struct XrayDrawer: View {
                 set: { if !$0, answer?.phase == .confirming { answer?.phase = .editing } })
     }
 
-    private func send(_ argv: [String]) {
-        guard let transport else { return }
+    private func send() {
+        guard let transport, let a = answer else { return }
         answer?.phase = .sending
         Task {
+            // #2298: the Mac's sessions now, for the asker check (none listed: the drawer's own session is told)
+            let live = Set(((try? await transport.listSessions()) ?? []).map(\.name))
+            guard let argv = a.argv(name: session.name, live: live) else { return }
             let r = await XrayLists.answer(argv, over: transport)
             answer?.phase = .done(ok: r.ok, text: r.text)
             if r.ok {   // the follow has no questions: read them again

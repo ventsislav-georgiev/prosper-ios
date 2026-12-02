@@ -22,6 +22,8 @@ struct XrayItem: Hashable {
     var sortDate: Date? = nil
     /// #2259: the row's dch `id`, for list identity (an open card stays on its item across a refresh).
     var rowID: String? = nil
+    /// #2298: a question's `asker` as dch sends it, to pick the session `--notify` tells; compared only.
+    var asker: String? = nil
 
     /// #2259: a row keeps its identity across a refresh, so an open card stays on its item (R4).
     /// `rowID ?? key`, else its position; a repeated id gets "#<offset>" appended so each is unique.
@@ -370,7 +372,7 @@ enum XrayLists {
                         url: s("url").flatMap { $0.hasPrefix("https://") ? URL(string: $0) : nil },
                         info: info(tab, o, title: title), open: open, status: tab == .tasks || tab == .questions ? status : nil,
                         sortDate: tab == .questions ? (s("updated") ?? s("created")).flatMap(Self.iso.date(from:)) : nil,
-                        rowID: o["id"] as? String)
+                        rowID: o["id"] as? String, asker: tab == .questions ? o["asker"] as? String : nil)
     }
 
     /// #2134: the bar's count of open questions or pending schedules; nil when the list wasn't read.
@@ -720,12 +722,24 @@ enum XrayLists {
             let r = try await t.ctl(argv: argv)
             let o = r.stdout.split(separator: UInt8(ascii: "\n")).lazy
                 .compactMap { (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any] }.first
-            if r.exit == 0, o?["answered"] as? Bool == true { return (true, "Answered.") }
+            if r.exit == 0, o?["answered"] as? Bool == true {
+                return (true, told(o?["told"] as? [String: Any], notify: argv.firstIndex(of: "--notify").flatMap { argv.indices.contains($0 + 1) ? argv[$0 + 1] : nil }))
+            }
             let why = [o?["why"] as? String, o?["detail"] as? String].compactMap { $0 }.filter { !$0.isEmpty }
             return (false, "Not answered: " + (why.isEmpty ? "exit \(r.exit)" : SessionMeta.plain(why.joined(separator: ": "))))
         } catch {
             return (false, "Not answered: " + error.localizedDescription)
         }
+    }
+
+    /// #2298: dch's `told {session, via, ok, why}` worded as the Mac's toldLine. No `--notify`: plain "Answered.".
+    static func told(_ t: [String: Any]?, notify: String?) -> String {
+        guard let notify else { return "Answered." }
+        func s(_ k: String, max: Int) -> String? { (t?[k] as? String).map { String(SessionMeta.plain($0).prefix(max)) }.flatMap { $0.isEmpty ? nil : $0 } }
+        let who = s("session", max: 64) ?? notify
+        if t?["ok"] as? Bool == true { return "Answered. Told \(who)." }
+        let why = s("why", max: 60) ?? (t == nil ? "dch said nothing" : "no reason given")
+        return "Answered; \(who) not told (\(why)): it reads the ledger on its next heartbeat."
     }
 }
 
@@ -736,6 +750,8 @@ struct XrayAnswer: Equatable {
     let qid: String
     var text = ""
     var phase = Phase.editing
+    /// #2298: the question's asker (XrayItem.asker).
+    var asker: String? = nil
 
     /// dch's rule: 1 to 4000 bytes, not only blanks (the host checks the rest again).
     var sendable: Bool {
@@ -749,9 +765,30 @@ struct XrayAnswer: Equatable {
 
     mutating func review() { if phase == .editing, sendable { phase = .confirming } }
 
-    /// The ctl argv, only while confirming.
-    func argv(name: String) -> [String]? {
-        phase == .confirming ? ["--xray", name, "--answer", qid, text, "--json"] : nil
+    /// The ctl argv, only while confirming. #2298: `--notify` tells a session, as the Mac's answerArgs; the Mac's
+    /// ctl moves the text to stdin itself (DchCtl.secret). `live`: the session names listed on the drawer's Mac.
+    func argv(name: String, live: Set<String>) -> [String]? {
+        phase == .confirming ? ["--xray", name, "--answer", qid, text, "--json",
+                                "--notify", Self.notifyTarget(asker: asker, drawer: name, live: Self.liveNames(live, drawer: name))] : nil
+    }
+
+    /// "host" of a remote drawer's "host:name"; nil for a local one (the Mac's XrayPanelModel.host).
+    static func host(of name: String) -> String? {
+        guard let i = name.firstIndex(of: ":"), i != name.startIndex else { return nil }
+        return String(name[..<i])
+    }
+
+    /// The Mac's liveNames: a local drawer's local sessions, a remote one's sessions on its host, as plain names.
+    static func liveNames(_ all: Set<String>, drawer: String) -> Set<String> {
+        guard let h = host(of: drawer) else { return all.filter { host(of: $0) == nil } }
+        return Set(all.filter { host(of: $0) == h }.map { String($0.dropFirst(h.count + 1)) })
+    }
+
+    /// The Mac's notifyTarget: the asker when it is exactly a live session's name next to the drawer, else the
+    /// drawer's own session. Always a plain name: dch --notify refuses "host:name". The asker is compared only.
+    static func notifyTarget(asker: String?, drawer: String, live: Set<String>) -> String {
+        if let a = asker, !a.isEmpty, !a.hasPrefix("-"), live.contains(a) { return a }
+        return host(of: drawer).map { String(drawer.dropFirst($0.count + 1)) } ?? drawer
     }
 }
 

@@ -834,26 +834,60 @@ final class XrayListsTests: XCTestCase {
     @MainActor
     func testAnswerOnlyAfterConfirm() async {
         var a = XrayAnswer(qid: "OQ-7")
-        XCTAssertNil(a.argv(name: "api"), "nothing to send while editing")
+        XCTAssertNil(a.argv(name: "api", live: []), "nothing to send while editing")
         a.text = " \n "
         a.review()
         XCTAssertEqual(a.phase, .editing, "blanks are not an answer")
         a.text = "Yes, ship it."
-        XCTAssertNil(a.argv(name: "api"))
+        XCTAssertNil(a.argv(name: "api", live: []))
         a.review()
         XCTAssertEqual(a.phase, .confirming)
-        let argv = a.argv(name: "api")
-        XCTAssertEqual(argv, ["--xray", "api", "--answer", "OQ-7", "Yes, ship it.", "--json"])
+        let argv = a.argv(name: "api", live: [])
+        XCTAssertEqual(argv, ["--xray", "api", "--answer", "OQ-7", "Yes, ship it.", "--json", "--notify", "api"])
 
         let f = Fake()
-        f.replies["--answer"] = (Data(#"{"answered":true,"id":"OQ-7"}"#.utf8), 0)
+        f.replies["--answer"] = (Data(#"{"answered":true,"id":"OQ-7","told":{"session":"api","via":"say","ok":true}}"#.utf8), 0)
         let r = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(f.asked, [argv!])
         XCTAssertEqual(r.ok, true)
+        XCTAssertEqual(r.text, "Answered. Told api.")
         f.replies["--answer"] = (Data(#"{"answered":false,"id":"OQ-7","why":"not_open","detail":"answered elsewhere"}"#.utf8), 5)
         let no = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(no.ok, false)
         XCTAssertEqual(no.text, "Not answered: not_open: answered elsewhere")
+    }
+
+    // #2298: --notify's target is the Mac's notifyTarget.
+    func testAnswerNotifyTarget() {
+        func target(_ asker: String?, _ drawer: String, _ live: Set<String>) -> String? {
+            var a = XrayAnswer(qid: "OQ-1", text: "Yes", asker: asker)
+            a.review()
+            guard let v = a.argv(name: drawer, live: live), v.count == 8, v[6] == "--notify" else { return nil }
+            return v[7]
+        }
+        XCTAssertEqual(target("civ2", "api", ["api", "civ2"]), "civ2", "a live asker is told")
+        XCTAssertEqual(target("civ2", "api", ["api"]), "api", "an asker not live: the drawer's session")
+        XCTAssertEqual(target("", "api", ["", "api"]), "api", "no asker")
+        XCTAssertEqual(target(nil, "api", ["api"]), "api")
+        XCTAssertEqual(target("-x", "api", ["-x", "api"]), "api", "never a flag")
+        XCTAssertEqual(target("civ2", "mini:api", ["mini:api"]), "api", "a host:name drawer gives a plain name")
+        XCTAssertEqual(target("civ2", "mini:api", ["mini:api", "mini:civ2"]), "civ2", "the asker on the drawer's host")
+        XCTAssertEqual(target("civ2", "mini:api", ["mini:api", "civ2", "other:civ2"]), "api", "not next to the drawer")
+        XCTAssertEqual(target("civ2", "api", ["api", "mini:civ2"]), "api", "a remote row is not a local session")
+        XCTAssertEqual(XrayItem(title: "Q", detail: "", asker: "civ2").asker, "civ2")
+        XCTAssertEqual(XrayLists.decode(.questions, lines([#"{"question":{"id":"OQ-9","title":"T","status":"pending","asker":"civ2"}}"#]))[0].asker, "civ2")
+    }
+
+    // #2298: dch's told, worded as the Mac's toldLine.
+    func testAnswerToldWording() {
+        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": true], notify: "civ2"), "Answered. Told civ2.")
+        XCTAssertEqual(XrayLists.told(["ok": true], notify: "api"), "Answered. Told api.")
+        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": false, "why": "no_session"], notify: "civ2"),
+                       "Answered; civ2 not told (no_session): it reads the ledger on its next heartbeat.")
+        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": false], notify: "civ2"),
+                       "Answered; civ2 not told (no reason given): it reads the ledger on its next heartbeat.")
+        XCTAssertEqual(XrayLists.told(nil, notify: "api"), "Answered; api not told (dch said nothing): it reads the ledger on its next heartbeat.")
+        XCTAssertEqual(XrayLists.told(nil, notify: nil), "Answered.")
     }
 
     // MARK: #2178 question details
