@@ -43,7 +43,7 @@ final class SessionMetaTests: XCTestCase {
 
     /// #2315: menu display glue: no break inside a login or owner/repo#N; the copied string stays plain.
     func testUnbroken() {
-        XCTAssertEqual(SessionMeta.unbroken("qa-fake/qa2299#51"), "qa\u{2011}fake/\u{2060}qa2299#51")
+        XCTAssertEqual(SessionMeta.unbroken("qa-fake/qa2299#51"), "qa\u{2011}fake/\u{2060}qa2299\u{2060}#51")
         XCTAssertEqual(SessionMeta.unbroken("alice"), "alice")
     }
 

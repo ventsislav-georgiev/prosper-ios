@@ -207,9 +207,9 @@ struct SessionMeta: Hashable {
 
 
     /// #2315: display only (never copied): a login or "owner/repo#N" glued so the system menu never wraps inside it:
-    /// U+2011 for "-", U+2060 after "/".
+    /// U+2011 for "-", U+2060 after "/" and before "#" (QA: "qa2299" / "#51" at the largest size).
     static func unbroken(_ s: String) -> String {
-        s.replacingOccurrences(of: "-", with: "\u{2011}").replacingOccurrences(of: "/", with: "/\u{2060}")
+        s.replacingOccurrences(of: "-", with: "\u{2011}").replacingOccurrences(of: "/", with: "/\u{2060}").replacingOccurrences(of: "#", with: "\u{2060}#")
     }
 
     /// #1518: what VoiceOver reads for a count, the Mac's words: "1 merged pull request",
