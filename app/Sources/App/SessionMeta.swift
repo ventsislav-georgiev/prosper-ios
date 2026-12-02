@@ -19,6 +19,7 @@ struct SessionMeta: Hashable {
         var threads: Int? = nil     // unresolved review threads; nil when 0 or unknown
         var approvals: Int? = nil   // #2269 (kit 0.4.5): approving reviewers; nil when 0 or unknown
         var comments: Int? = nil    // #2269: conversation and inline comments; nil when 0 or unknown
+        var approvers: [String] = []   // #2299 (Mac #2289): the approvers' GitHub logins, at most 20; [] when unknown
         var draft = false
         var conflict = false
         var autoMerge = false
@@ -53,6 +54,20 @@ struct SessionMeta: Hashable {
             }
         }
 
+        /// #2299: the Mac's approvals tooltip (#2289): "2 approvals: alice, bob"; nil with no approvals badge or no logins.
+        var approversText: String? {
+            guard let n = approvals, !approvers.isEmpty else { return nil }
+            return SessionMeta.words(n, "approval") + ": " + approvers.joined(separator: ", ")
+        }
+
+        /// #2229/#2299: CI and review are GitHub's answer at the Mac's last status read: dimmed once that read is old.
+        static func fromStatus(_ b: Badge) -> Bool {
+            switch b {
+            case .ci, .review: return true
+            default: return false
+            }
+        }
+
         /// "CI failing, changes requested, 2 unresolved threads, conflict"; "" with no badge.
         var statusWords: String { badges.map(Self.words).joined(separator: ", ") }
 
@@ -79,18 +94,21 @@ struct SessionMeta: Hashable {
     /// #2243: the Mac sent `prs: {open: []}`: a session known to have no PRs, not one not reported.
     /// Set only when nothing else is left to draw, so the row and the bar stay as they were.
     var knownEmpty = false
+    /// #2299 (Mac #2229): when the Mac's kit last read every listed PR's status (epoch seconds); nil from an older Mac.
+    var checked: Int?
 
     static let maxChips = 3
     static let maxRepo = 18    // the Mac's cut
 
     /// nil when `json` is not an object or leaves nothing to draw. A field of the wrong
     /// type or a negative count is dropped on its own; it never costs the row.
-    init?(json: Any?) {
+    init?(json: Any?, now: TimeInterval = Date().timeIntervalSince1970) {
         guard let o = json as? [String: Any] else { return nil }
         var listed = false
         if let p = o["prs"] as? [String: Any] {
             merged = Self.count(p["merged"])
             openTotal = Self.count(p["open_total"])
+            checked = Self.count(p["checked"]).flatMap { TimeInterval($0) <= now + 3600 ? $0 : nil }   // #2299: the Mac's bound
             // ponytail: at most 50 listed; open_total covers counts beyond that cap.
             open = Array(((p["open"] as? [Any]) ?? []).lazy.compactMap { e -> PR? in
                 guard let e = e as? [String: Any], let repo = e["repo"] as? String, !repo.isEmpty else { return nil }
@@ -101,6 +119,7 @@ struct SessionMeta: Hashable {
                           threads: Self.count(e["threads"]).flatMap { $0 > 0 ? $0 : nil },
                           approvals: Self.count(e["approvals"]).flatMap { $0 > 0 ? $0 : nil },
                           comments: Self.count(e["comments"]).flatMap { $0 > 0 ? $0 : nil },
+                          approvers: Self.logins(e["approvers"]),
                           draft: Self.isTrue(e["draft"]), conflict: e["mergeable"] as? String == "conflict",
                           autoMerge: Self.isTrue(e["autoMerge"]))
             }.prefix(50))
@@ -112,8 +131,8 @@ struct SessionMeta: Hashable {
         }
     }
 
-    init(open: [PR] = [], merged: Int? = nil, openTotal: Int? = nil) {
-        (self.open, self.merged, self.openTotal) = (open, merged, openTotal)
+    init(open: [PR] = [], merged: Int? = nil, openTotal: Int? = nil, checked: Int? = nil) {
+        (self.open, self.merged, self.openTotal, self.checked) = (open, merged, openTotal, checked)
     }
 
     /// A JSON integer >= 0; nil for anything else (bools included: JSONSerialization
@@ -122,6 +141,26 @@ struct SessionMeta: Hashable {
         guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
               let i = v as? Int, i >= 0 else { return nil }
         return i
+    }
+
+    /// #2299 (Mac #2289): the valid GitHub logins of a JSON array (1-39 letters, digits, hyphens), others dropped, at most 20.
+    static func logins(_ v: Any?) -> [String] {
+        guard let a = v as? [Any] else { return [] }
+        let ok = a.compactMap { $0 as? String }.filter {
+            (1...39).contains($0.utf8.count) && $0.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+        }
+        return Array(ok.prefix(20))
+    }
+
+    /// #2299 (Mac #2229): past this the PRs tab says "Status from <age> ago" and dims CI and review.
+    static let staleAfter: TimeInterval = 300
+
+    /// #2299 (Mac #2229): the status read's age at `now` once past `staleAfter` ("10m", "10 minutes ago"); nil when fresh or unknown.
+    func statusAge(now: TimeInterval) -> (short: String, spoken: String)? {
+        guard let checked, now - TimeInterval(checked) > Self.staleAfter else { return nil }
+        let s = Int(min(now - TimeInterval(checked), 1e10))
+        let (n, unit) = s < 3600 ? (max(1, s / 60), "minute") : s < 86400 ? (s / 3600, "hour") : (s / 86400, "day")
+        return ("\(n)\(unit.prefix(1))", "\(Self.words(n, unit)) ago")
     }
 
     /// A real JSON `true`; a number or string never counts.

@@ -203,6 +203,7 @@ struct XrayDrawer: View {
     @State private var folds: [String: Bool] = [:]   // #2242: "<tab>/<group>" opened or shut this drawer run; never stored
     @State private var filter = ""   // #2253: one for the drawer, on whichever list tab is shown; gone when it closes, never stored
     @State private var filterFolds: [String: Bool] = [:]   // #2253: taps while filtering; forgotten when the filter clears
+    @State private var prNow = Date()   // #2299: the PRs tab's clock for "Status from <age> ago"
     @Environment(\.openURL) private var openURL
 
     private var xray: Bool { transport != nil && ops.contains(.ctl) && ops.contains(.xray) }
@@ -229,6 +230,14 @@ struct XrayDrawer: View {
                         }
                     }
                     .modifier(TightTop())
+                    // #2299: the status age moves while the PRs tab shows a stamped meta (the stale lines' 30 s pace)
+                    .task(id: tab == .prs && session.meta?.checked != nil) {
+                        guard tab == .prs && session.meta?.checked != nil else { return }
+                        while !Task.isCancelled {
+                            prNow = Date()
+                            try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        }
+                    }
                     .safeAreaInset(edge: .top, spacing: 0) {
                         VStack(alignment: .leading, spacing: 4) {
                             tabBar(tabs, tab)
@@ -285,11 +294,17 @@ struct XrayDrawer: View {
     @ViewBuilder private var prSection: some View {
         if let meta = session.meta, meta.openCount > 0 || (meta.merged ?? 0) > 0 {
             Section {
+                // #2299 (Mac #2229): one quiet line above the rows while the status read is old
+                let age = meta.statusAge(now: prNow.timeIntervalSince1970)
+                if let age, !meta.open.isEmpty {
+                    Text(verbatim: "Status from \(age.short) ago").font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityLabel("Status from \(age.spoken)")
+                }
                 ForEach(Array(meta.open.enumerated()), id: \.offset) { _, pr in
                     if let url = pr.url {
-                        Button { openURL(url) } label: { row(pr) }
+                        Button { openURL(url) } label: { row(pr, stale: age?.spoken) }
                     } else {
-                        row(pr)
+                        row(pr, stale: age?.spoken)
                     }
                 }
                 // #2160: open_total past the listed PRs (or with none listed): say how many more there are.
@@ -671,7 +686,8 @@ struct XrayDrawer: View {
         }
     }
 
-    private func row(_ pr: SessionMeta.PR) -> some View {
+    /// #2299: `stale` ("10 minutes ago") dims CI and review and is the row's AX value, as the Mac's PR row.
+    private func row(_ pr: SessionMeta.PR, stale: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: pr.chip).font(.caption.monospaced().weight(.medium))
                 .foregroundStyle(SessionStateStyle.blocked.tint)
@@ -679,15 +695,27 @@ struct XrayDrawer: View {
             let badges = pr.badges
             if !badges.isEmpty {
                 // Wrapped greedily (up to eight badges, any count or text size); never cut, never hidden.
-                FlowLayout(spacing: 6) { ForEach(badges, id: \.self) { Self.badge($0) } }
+                FlowLayout(spacing: 6) {
+                    ForEach(badges, id: \.self) { b in
+                        // #2299 (Mac #2289 tooltip): a long-press on the approvals badge lists the approvers
+                        if case .approvals = b, let who = pr.approversText {
+                            Self.badge(b, dim: stale != nil).contextMenu { Text(verbatim: who) }
+                        } else {
+                            Self.badge(b, dim: stale != nil)
+                        }
+                    }
+                }
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([pr.chip, pr.title, pr.statusWords].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(stale.map { "Status from \($0)" } ?? "")   // #2299 (Mac #2229)
+        .accessibilityHint(pr.approversText ?? "")   // #2299: the approvers, as the Mac's approvals tooltip
     }
 
-    private static func badge(_ b: SessionMeta.PR.Badge) -> some View {
-        let (symbol, text, tint): (String, String, Color) = switch b {
+    /// #2299 (Mac #2229): `dim` draws CI and review in the neutral ink, never green or red.
+    static func badge(_ b: SessionMeta.PR.Badge, dim: Bool = false) -> some View {
+        let (symbol, text, hue): (String, String, Color) = switch b {
         case .ci(.pass): ("checkmark.circle.fill", "CI", .green)
         case .ci(.fail): ("xmark.circle.fill", "CI", .red)
         case .ci(.pending): ("clock", "CI", .orange)
@@ -701,6 +729,7 @@ struct XrayDrawer: View {
         case .draft: ("pencil", "Draft", .secondary)
         case .autoMerge: ("arrow.triangle.merge", "Auto-merge", .purple)
         }
+        let tint = dim && SessionMeta.PR.fromStatus(b) ? Color.secondary : hue
         return BadgePill(symbol: symbol, text: text, tint: tint)
     }
 

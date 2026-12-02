@@ -41,6 +41,62 @@ final class SessionMetaTests: XCTestCase {
         }
     }
 
+    /// #2299: the Mac relay's keys (prosper #2300) as it sends them: every status key, threads 0 (known, no badge),
+    /// approvers and prs.checked.
+    func testRelayStatusKeys() {
+        let now: TimeInterval = 1_800_000_000
+        let json = #"{"prs":{"open_total":2,"merged":3,"checked":1799999400,"open":[{"url":"https://github.com/o/r/pull/7","repo":"o/r","num":7,"title":"Add it","ci":"pending","review":"required","threads":0,"approvals":2,"approvers":["alice","bob"],"comments":4,"threads_total":3,"draft":true,"autoMerge":true,"mergeable":"conflict"},{"url":"https://github.com/o/r/pull/8","repo":"o/r","num":8,"title":"Fix it","ci":"pass","review":"approved","threads":1}]}}"#
+        let m = SessionMeta(json: try! JSONSerialization.jsonObject(with: Data(json.utf8)), now: now)!
+        XCTAssertEqual(m.checked, 1_799_999_400)
+        XCTAssertEqual(m.openCount, 2)
+        XCTAssertEqual(m.open[0].badges, [.ci(.pending), .review(.required), .approvals(2), .comments(4), .conflict, .draft, .autoMerge])
+        XCTAssertEqual(m.open[0].approvers, ["alice", "bob"])
+        XCTAssertEqual(m.open[0].approversText, "2 approvals: alice, bob")
+        XCTAssertEqual(m.open[1].badges, [.ci(.pass), .review(.approved), .threads(1)])
+        XCTAssertNil(m.open[1].approversText)
+        XCTAssertEqual(m.statusAge(now: now)?.short, "10m")
+        XCTAssertEqual(m.statusAge(now: now)?.spoken, "10 minutes ago")
+    }
+
+    /// #2299 (Mac #2229): a whole number in 0...now + 1 h only; anything else is nil and leaves the PRs alone.
+    func testCheckedIsStrict() {
+        let now: TimeInterval = 1_800_000_000
+        func checked(_ v: String) -> Int?? {
+            let json = #"{"prs":{"checked":"# + v + #","open":[{"repo":"o/r","num":1,"title":"T"}]}}"#
+            return SessionMeta(json: try! JSONSerialization.jsonObject(with: Data(json.utf8)), now: now).map(\.checked)
+        }
+        XCTAssertEqual(checked("0"), .some(0))
+        XCTAssertEqual(checked("1800003600"), .some(1_800_003_600), "an hour ahead: kept")
+        for bad in ["true", "\"1799999400\"", "1799999400.5", "-1", "1800003601", "1e30", "null", "{}"] {
+            XCTAssertEqual(checked(bad), .some(nil), bad)
+        }
+        XCTAssertNil(meta(#"{"prs":{"merged":1}}"#)?.checked, "an older Mac")
+    }
+
+    /// #2299 (Mac #2229): past 5 minutes only; minutes, hours, days floored, as the Mac's age.
+    func testStatusAge() {
+        let now: TimeInterval = 1_800_000_000
+        func age(_ ago: Int?) -> String? { SessionMeta(checked: ago.map { Int(now) - $0 }).statusAge(now: now).map { "\($0.short)|\($0.spoken)" } }
+        XCTAssertNil(age(nil))
+        XCTAssertNil(age(240))
+        XCTAssertNil(age(300), "exactly 5 minutes: fresh")
+        XCTAssertNil(age(-60), "a little ahead")
+        XCTAssertEqual(age(301), "5m|5 minutes ago")
+        XCTAssertEqual(age(7200), "2h|2 hours ago")
+        XCTAssertEqual(age(3600), "1h|1 hour ago")
+        XCTAssertEqual(age(90_000), "1d|1 day ago")
+        XCTAssertEqual([SessionMeta.PR.Badge.ci(.fail), .review(.approved), .approvals(1), .threads(1), .comments(1), .conflict, .draft, .autoMerge]
+            .filter(SessionMeta.PR.fromStatus), [.ci(.fail), .review(.approved)])
+    }
+
+    /// #2299 (Mac #2289): logins re-checked; junk entries dropped, at most 20; a non-array is none.
+    func testApproversAreLogins() {
+        XCTAssertEqual(SessionMeta.logins(["alice", "bob-2", "", "x y", "<b>", 5, String(repeating: "a", count: 40)]), ["alice", "bob-2"])
+        XCTAssertEqual(SessionMeta.logins((0..<25).map { "u\($0)" }).count, 20)
+        XCTAssertEqual(SessionMeta.logins("alice"), [])
+        XCTAssertNil(firstPR(#""approvers":["alice"]"#)?.approversText, "no approvals count: no list")
+    }
+
     func testStatusBadgesNone() {
         let p = firstPR(#""url":"https://github.com/o/r/pull/1""#)!
         XCTAssertEqual(p.badges, [])
