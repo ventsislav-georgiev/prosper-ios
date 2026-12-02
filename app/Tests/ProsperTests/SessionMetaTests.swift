@@ -100,6 +100,9 @@ final class SessionMetaTests: XCTestCase {
     /// #2299 (Mac #2289): logins re-checked; junk entries dropped, at most 20; a non-array is none.
     func testApproversAreLogins() {
         XCTAssertEqual(SessionMeta.logins(["alice", "bob-2", "", "x y", "<b>", 5, String(repeating: "a", count: 40)]), ["alice", "bob-2"])
+        // #2320: each row below is red on the old [A-Za-z0-9-]-only line where noted.
+        XCTAssertEqual(SessionMeta.logins(["renovate[bot]", "octo-alice"]), ["renovate[bot]", "octo-alice"], "red on old: [ and ] rejected")
+        XCTAssertEqual(SessionMeta.logins(["[bot]", "-a", "a-", "a--b", "a[bot]x"]), [], "old line kept -a, a-, a--b")
         XCTAssertEqual(SessionMeta.logins((0..<25).map { "u\($0)" }).count, 20)
         XCTAssertEqual(SessionMeta.logins("alice"), [])
         XCTAssertNil(firstPR(#""approvers":["alice"]"#)?.approversText, "no approvals count: no list")

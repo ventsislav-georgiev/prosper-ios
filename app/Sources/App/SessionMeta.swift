@@ -157,11 +157,14 @@ struct SessionMeta: Hashable {
         return i
     }
 
-    /// #2299 (Mac #2289): the valid GitHub logins of a JSON array (1-39 letters, digits, hyphens), others dropped, at most 20.
+    /// #2299 (Mac #2289), #2320 (Mac #2312): the valid GitHub logins of a JSON array (1-39 letters or digits, single inner hyphens, none leading, trailing or doubled, plus an optional "[bot]" suffix), others dropped, at most 20.
     static func logins(_ v: Any?) -> [String] {
         guard let a = v as? [Any] else { return [] }
         let ok = a.compactMap { $0 as? String }.filter {
-            (1...39).contains($0.utf8.count) && $0.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+            let b = Array(($0.hasSuffix("[bot]") ? String($0.dropLast(5)) : $0).utf8)
+            return (1...39).contains(b.count) && b.first != 45 && b.last != 45
+                && !zip(b, b.dropFirst()).contains { $0 == 45 && $1 == 45 }
+                && b.allSatisfy { $0 == 45 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
         }
         return Array(ok.prefix(20))
     }
