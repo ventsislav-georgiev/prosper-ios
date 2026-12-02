@@ -372,6 +372,7 @@ struct XrayDetailView: View {
 /// owner's dialog), the sending spinner and the result; says why Send… is off for control characters.
 struct XrayAnswerEditor: View {
     @Binding var answer: XrayAnswer?
+    var cancelled: () -> Void = {}   // #2298: the drawer clears its answer line (the next action)
 
     var body: some View {
         if let a = answer {
@@ -383,7 +384,7 @@ struct XrayAnswerEditor: View {
                     Text("Remove control characters").font(.footnote).foregroundStyle(.red)
                 }
                 HStack {
-                    Button("Cancel", role: .cancel) { answer = nil }
+                    Button("Cancel", role: .cancel) { answer = nil; cancelled() }
                     Spacer()
                     Button("Send…") { answer?.review() }.disabled(!a.sendable)
                 }
@@ -421,8 +422,9 @@ struct XrayQuestionView: View {
             let live = Set(((try? await transport.listSessions()) ?? []).map(\.name))
             guard let argv = a.argv(name: name, live: live) else { return }
             let r = await XrayLists.answer(argv, over: transport)
-            answer?.phase = .done(ok: r.ok, text: r.text)
-            if r.ok { await reload() }
+            answer?.phase = .done(ok: r.ok, text: r.text)   // #2298: the drawer's words; the card stays open, so in the card
+            UIAccessibility.post(notification: .announcement, argument: r.text)
+            if r.reread { await reload() }   // #2298: also after exit 5, as the Mac
         }
     }
 

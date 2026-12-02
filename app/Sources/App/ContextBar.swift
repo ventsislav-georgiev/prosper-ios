@@ -199,6 +199,7 @@ struct XrayDrawer: View {
     @State private var query = ""
     @State private var search = SearchState()   // #2259: a rerun keeps the shown hits under "Updating…"
     @State private var answer: XrayAnswer?
+    @State private var answerLine = XrayAnswerLine()   // #2298: the Questions tab's one result line, not tied to a row
     @State private var folds: [String: Bool] = [:]   // #2242: "<tab>/<group>" opened or shut this drawer run; never stored
     @State private var filter = ""   // #2253: one for the drawer, on whichever list tab is shown; gone when it closes, never stored
     @State private var filterFolds: [String: Bool] = [:]   // #2253: taps while filtering; forgotten when the filter clears
@@ -229,9 +230,16 @@ struct XrayDrawer: View {
                     }
                     .modifier(TightTop())
                     .safeAreaInset(edge: .top, spacing: 0) {
-                        tabBar(tabs, tab)
-                            .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4)   // 16: clears the grabber (QA R2120)
-                            .background(Color(.systemGroupedBackground))
+                        VStack(alignment: .leading, spacing: 4) {
+                            tabBar(tabs, tab)
+                            // #2298: the answer's line, pinned under the tabs: a long list never scrolls it away
+                            if tab == .questions, let l = answerLine.text {
+                                Text(verbatim: l).font(.footnote).foregroundStyle(answerLine.failed ? Color.red : Color.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4)   // 16: clears the grabber (QA R2120)
+                        .background(Color(.systemGroupedBackground))
                     }
                     .ignoresSafeArea(.container, edges: Self.clearBar ? .top : [])
                 } else {
@@ -515,11 +523,6 @@ struct XrayDrawer: View {
                 }
             }
         }
-        // The answered question left the list on its reread: its result stays here.
-        if tab == .questions, let a = answer, case .done(let ok, let text) = a.phase,
-           !(lists[.questions] ?? []).contains(where: { $0.key == a.qid }) {
-            Text(verbatim: "\(a.qid): \(text)").foregroundStyle(ok ? Color.secondary : Color.red)
-        }
         if groups.isEmpty || note == .cut {   // #2181/#2184: loading, failed, or answered empty
             Self.noteView(Self.filterNote(tab: tab, note: note, filtering: filtering, rows: !all.isEmpty, matches: !groups.isEmpty))
         }
@@ -573,8 +576,8 @@ struct XrayDrawer: View {
         }
     }
 
-    /// #2097: a question row; Answer opens a field under it, Send asks before anything goes out,
-    /// and the result stays under the row.
+    /// #2097: a question row; Answer opens a field under it, Send asks before anything goes out.
+    /// #2298: the result is the drawer's answerLine (a row moves to Answered on the re-read).
     @ViewBuilder private func question(_ item: XrayItem) -> some View {
         // #2178: a tap opens the details with the suggested answers.
         NavigationLink {
@@ -591,9 +594,9 @@ struct XrayDrawer: View {
         } label: { XrayRow(item: item) }
         if let qid = item.key, transport != nil {
             if let a = answer, a.qid == qid {
-                XrayAnswerEditor(answer: $answer)
+                XrayAnswerEditor(answer: $answer) { answerLine.clear() }
             } else if item.open {   // #2257: answered and dropped rows have nothing to answer
-                Button("Answer") { answer = XrayAnswer(qid: qid, asker: item.asker) }
+                Button("Answer") { answerLine.clear(); answer = XrayAnswer(qid: qid, asker: item.asker) }
             }
         }
     }
@@ -607,13 +610,18 @@ struct XrayDrawer: View {
     private func send() {
         guard let transport, let a = answer else { return }
         answer?.phase = .sending
+        answerLine.sending()
         Task {
             // #2298: the Mac's sessions now, for the asker check (none listed: the drawer's own session is told)
             let live = Set(((try? await transport.listSessions()) ?? []).map(\.name))
             guard let argv = a.argv(name: session.name, live: live) else { return }
             let r = await XrayLists.answer(argv, over: transport)
-            answer?.phase = .done(ok: r.ok, text: r.text)
-            if r.ok {   // the follow has no questions: read them again
+            // #2298: the Mac's way: a success closes the editor and its line goes after 6 s; a failure keeps the text
+            answerLine.took(ok: r.ok, text: r.text, now: Date())
+            UIAccessibility.post(notification: .announcement, argument: r.text)
+            if r.ok { answer = nil } else { answer?.phase = .editing }
+            if r.ok { Task { try? await Task.sleep(nanoseconds: UInt64(XrayAnswerLine.life * 1e9)); answerLine.expire(now: Date()) } }
+            if r.reread {   // the follow has no questions: read them again (#2298: also after exit 5, as the Mac)
                 await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: [.questions],
                                      failed: { Self.failed($0, shown: &shown, unavailable: &unavailable) },
                                      settled: { shown.settle($0, final: $1, partial: $2) },   // #2259

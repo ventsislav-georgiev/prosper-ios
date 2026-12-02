@@ -850,11 +850,85 @@ final class XrayListsTests: XCTestCase {
         let r = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(f.asked, [argv!])
         XCTAssertEqual(r.ok, true)
-        XCTAssertEqual(r.text, "Answered. Told api.")
+        XCTAssertEqual(r.text, "Told api")
         f.replies["--answer"] = (Data(#"{"answered":false,"id":"OQ-7","why":"not_open","detail":"answered elsewhere"}"#.utf8), 5)
         let no = await XrayLists.answer(argv!, over: f)
         XCTAssertEqual(no.ok, false)
-        XCTAssertEqual(no.text, "Not answered: not_open: answered elsewhere")
+        XCTAssertEqual(no.text, "Already answered elsewhere: not sent")
+    }
+
+    // #2298: the failure lines are the Mac's tookAnswer table, word for word.
+    @MainActor
+    func testAnswerFailureWording() async {
+        func said(_ json: String, _ exit: Int, drawer: String = "api") async -> (ok: Bool, text: String, reread: Bool) {
+            let f = Fake()
+            f.replies["--answer"] = (Data(json.utf8), exit)
+            return await XrayLists.answer(["--xray", drawer, "--answer", "OQ-7", "Yes", "--json", "--notify", "api"], over: f)
+        }
+        var r = await said(#"{"answered":false,"why":"no_question"}"#, 5)
+        XCTAssertEqual(r.text, "No such question any more")
+        XCTAssertFalse(r.ok)
+        XCTAssertTrue(r.reread, "exit 5: the list changed under it, read it again (the Mac)")
+        r = await said(#"{"answered":false,"why":"not_open"}"#, 5)
+        XCTAssertEqual(r.text, "Already answered elsewhere: not sent")
+        XCTAssertTrue(r.reread)
+        r = await said(#"{"answered":false,"why":"command_failed","detail":"exit 9"}"#, 3)
+        XCTAssertEqual(r.text, "Not answered: exit 9")
+        XCTAssertFalse(r.reread, "a failed command changed nothing")
+        r = await said(#"{"answered":false}"#, 3)
+        XCTAssertEqual(r.text, "Not answered: the answer command failed")
+        r = await said("", 2)
+        XCTAssertEqual(r.text, "Not answered: dch refused the request")
+        r = await said("", 1)
+        XCTAssertEqual(r.text, "Not answered: dch found no such session")
+        r = await said(#"{"why":"no_command"}"#, 1)
+        XCTAssertEqual(r.text, "Answering is off: no answer_command on this Mac")
+        r = await said(#"{"why":"no_command"}"#, 1, drawer: "mini:api")
+        XCTAssertEqual(r.text, "Answering is off: no answer_command on mini")
+        r = await said("", 1, drawer: "mini:api")
+        XCTAssertEqual(r.text, "The host's dch cannot answer (too old or --allow-answer off)")
+        r = await said("", 4)
+        XCTAssertEqual(r.text, "Host unreachable: not answered")
+        r = await said("", 9)
+        XCTAssertEqual(r.text, "Not answered: dch did not answer")
+        let f = Fake()   // no reply: ctl throws (the Mac's ctl gate refused)
+        r = await XrayLists.answer(["--xray", "api", "--answer", "OQ-7", "Yes", "--json", "--notify", "api"], over: f)
+        XCTAssertFalse(r.ok)
+        XCTAssertTrue(r.text.hasPrefix("Not answered: "), r.text)
+    }
+
+    // #2298: the drawer's line (the Mac's answerLine): a success's goes after 6 s, a failure's stays until the next action.
+    func testAnswerLineLifetime() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        var l = XrayAnswerLine()
+        XCTAssertNil(l.text)
+        l.sending()
+        XCTAssertEqual(l.text, "Sending\u{2026}")
+        XCTAssertNil(l.until)
+        l.expire(now: t0.addingTimeInterval(100))
+        XCTAssertEqual(l.text, "Sending\u{2026}", "sending never expires")
+        l.took(ok: true, text: "Told api", now: t0)
+        XCTAssertEqual(l.until, t0.addingTimeInterval(6))
+        XCTAssertFalse(l.failed)
+        l.expire(now: t0.addingTimeInterval(5.9))
+        XCTAssertEqual(l.text, "Told api")
+        l.expire(now: t0.addingTimeInterval(6))
+        XCTAssertNil(l.text, "a success's line goes after 6 s")
+        l.took(ok: false, text: "No such question any more", now: t0)
+        XCTAssertNil(l.until)
+        XCTAssertTrue(l.failed)
+        l.expire(now: t0.addingTimeInterval(3600))
+        XCTAssertEqual(l.text, "No such question any more", "a failure stays")
+        l.clear()   // the next action: an Answer opened, a Cancel
+        XCTAssertEqual(l, XrayAnswerLine())
+        l.took(ok: false, text: "Not answered: dch did not answer", now: t0)
+        l.sending()   // a new send replaces it
+        XCTAssertEqual(l.text, "Sending\u{2026}")
+        XCTAssertFalse(l.failed)
+        l.took(ok: true, text: "Told api", now: t0)
+        l.took(ok: true, text: "Told civ2", now: t0.addingTimeInterval(4))
+        l.expire(now: t0.addingTimeInterval(6))
+        XCTAssertEqual(l.text, "Told civ2", "an older success's expiry never clears a newer line")
     }
 
     // #2298: --notify's target is the Mac's notifyTarget.
@@ -880,14 +954,16 @@ final class XrayListsTests: XCTestCase {
 
     // #2298: dch's told, worded as the Mac's toldLine.
     func testAnswerToldWording() {
-        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": true], notify: "civ2"), "Answered. Told civ2.")
-        XCTAssertEqual(XrayLists.told(["ok": true], notify: "api"), "Answered. Told api.")
-        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": false, "why": "no_session"], notify: "civ2"),
-                       "Answered; civ2 not told (no_session): it reads the ledger on its next heartbeat.")
+        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": true], notify: "civ2"), "Told civ2")
+        XCTAssertEqual(XrayLists.told(["ok": true], notify: "api"), "Told api")
+        XCTAssertEqual(XrayLists.told(["session": "", "ok": true], notify: "api"), "Told api", "an empty session: the target")
+        XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": false, "why": "busy"], notify: "civ2"),
+                       "Ruled; civ2 not told (busy): it reads the ledger on its next heartbeat")
         XCTAssertEqual(XrayLists.told(["session": "civ2", "ok": false], notify: "civ2"),
-                       "Answered; civ2 not told (no reason given): it reads the ledger on its next heartbeat.")
-        XCTAssertEqual(XrayLists.told(nil, notify: "api"), "Answered; api not told (dch said nothing): it reads the ledger on its next heartbeat.")
-        XCTAssertEqual(XrayLists.told(nil, notify: nil), "Answered.")
+                       "Ruled; civ2 not told (no reason given): it reads the ledger on its next heartbeat")
+        XCTAssertEqual(XrayLists.told(nil, notify: "api"), "Ruled; api not told (dch said nothing): it reads the ledger on its next heartbeat")
+        XCTAssertEqual(XrayLists.told(["session": String(repeating: "s", count: 80), "ok": false, "why": String(repeating: "w", count: 80)], notify: "api"),
+                       "Ruled; \(String(repeating: "s", count: 64)) not told (\(String(repeating: "w", count: 60))): it reads the ledger on its next heartbeat")
     }
 
     // MARK: #2178 question details

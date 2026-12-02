@@ -716,31 +716,58 @@ enum XrayLists {
 
     // MARK: - Answering (#2097)
 
-    /// One line for what `--answer` did (README "Answering"): its JSON line, else the error.
-    static func answer(_ argv: [String], over t: SessionTransport) async -> (ok: Bool, text: String) {
+    /// One line for what `--answer` did, in the Mac's words (XrayPanelModel.tookAnswer, #2298): its exit and JSON line,
+    /// else the error (the Mac's ctl gate refusing throws: "Not answered: <message>").
+    /// `reread`: the Questions list changed under it (0, and 5: answered elsewhere or gone), so read it again, as the Mac.
+    static func answer(_ argv: [String], over t: SessionTransport) async -> (ok: Bool, text: String, reread: Bool) {
         do {
             let r = try await t.ctl(argv: argv)
             let o = r.stdout.split(separator: UInt8(ascii: "\n")).lazy
                 .compactMap { (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any] }.first
-            if r.exit == 0, o?["answered"] as? Bool == true {
-                return (true, told(o?["told"] as? [String: Any], notify: argv.firstIndex(of: "--notify").flatMap { argv.indices.contains($0 + 1) ? argv[$0 + 1] : nil }))
+            func s(_ k: String) -> String? { (o?[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+            let host = argv.count > 1 ? XrayAnswer.host(of: argv[1]) : nil
+            switch r.exit {
+            case 4, 7: return (false, "Host unreachable: not answered", false)
+            case 0: return (true, told(o?["told"] as? [String: Any], notify: argv.firstIndex(of: "--notify").flatMap { argv.indices.contains($0 + 1) ? argv[$0 + 1] : nil } ?? ""), true)
+            case 5: return (false, s("why") == "no_question" ? "No such question any more" : "Already answered elsewhere: not sent", true)
+            case 1 where s("why") == "no_command" || host != nil:
+                return (false, s("why") == "no_command" ? "Answering is off: no answer_command on \(host ?? "this Mac")"
+                        : "The host's dch cannot answer (too old or --allow-answer off)", false)
+            case 3: return (false, "Not answered: " + String(SessionMeta.plain(s("detail") ?? "the answer command failed").prefix(160)), false)
+            case 2: return (false, "Not answered: dch refused the request", false)
+            case 1: return (false, "Not answered: dch found no such session", false)
+            default: return (false, "Not answered: dch did not answer", false)
             }
-            let why = [o?["why"] as? String, o?["detail"] as? String].compactMap { $0 }.filter { !$0.isEmpty }
-            return (false, "Not answered: " + (why.isEmpty ? "exit \(r.exit)" : SessionMeta.plain(why.joined(separator: ": "))))
         } catch {
-            return (false, "Not answered: " + error.localizedDescription)
+            return (false, "Not answered: " + error.localizedDescription, false)
         }
     }
 
-    /// #2298: dch's `told {session, via, ok, why}` worded as the Mac's toldLine. No `--notify`: plain "Answered.".
-    static func told(_ t: [String: Any]?, notify: String?) -> String {
-        guard let notify else { return "Answered." }
+    /// #2298: dch's `told {session, via, ok, why}` worded as the Mac's toldLine.
+    static func told(_ t: [String: Any]?, notify: String) -> String {
         func s(_ k: String, max: Int) -> String? { (t?[k] as? String).map { String(SessionMeta.plain($0).prefix(max)) }.flatMap { $0.isEmpty ? nil : $0 } }
-        let who = s("session", max: 64) ?? notify
-        if t?["ok"] as? Bool == true { return "Answered. Told \(who)." }
+        let who = s("session", max: 64) ?? String(notify.prefix(64))
+        if t?["ok"] as? Bool == true { return "Told \(who)" }
         let why = s("why", max: 60) ?? (t == nil ? "dch said nothing" : "no reason given")
-        return "Answered; \(who) not told (\(why)): it reads the ledger on its next heartbeat."
+        return "Ruled; \(who) not told (\(why)): it reads the ledger on its next heartbeat"
     }
+}
+
+/// #2298: the drawer's one answer status line, in its own slot (the Mac's answerLine and answerLineUntil): not tied to
+/// a row, so the re-read moving the answered row to Answered keeps it. "Sending…" while sending; a success's line goes
+/// after `life`; a failure's stays until the next action (an Answer opened, a Cancel, a send).
+struct XrayAnswerLine: Equatable {
+    static let life: TimeInterval = 6
+    private(set) var text: String?
+    private(set) var until: Date?
+    private(set) var failed = false
+
+    mutating func sending() { (text, until, failed) = ("Sending\u{2026}", nil, false) }
+    mutating func took(ok: Bool, text: String, now: Date) { (self.text, until, failed) = (text, ok ? now.addingTimeInterval(Self.life) : nil, !ok) }
+    /// The next action.
+    mutating func clear() { (text, until, failed) = (nil, nil, false) }
+    /// The 6 s line, once its time came.
+    mutating func expire(now: Date) { if let u = until, now >= u { clear() } }
 }
 
 /// #2097: one question's answer as it is written, confirmed and sent. Nothing can be sent
