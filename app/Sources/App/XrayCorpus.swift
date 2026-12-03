@@ -115,11 +115,21 @@ enum XrayCorpus {
     static func stale(_ d: Data, now: Date = Date()) -> Date?? {
         for line in d.split(separator: UInt8(ascii: "\n")) {
             guard let o = object(Data(line)), o["block"] != nil else { continue }
-            guard o["stale"] as? Bool == true else { return nil }
+            // #2381 (dch #856): a "refreshing" answer shows its age as stale does; each key is read on its own
+            guard o["stale"] as? Bool == true || SessionMeta.isTrue(o["refreshing"]) else { return nil }
             guard let age = (o["age"] as? NSNumber)?.doubleValue, age >= 0 else { return .some(nil) }
             return .some(now.addingTimeInterval(-age))
         }
         return nil
+    }
+
+    /// #2381 (dch #856): a questions header's `refreshing: true` (a kept answer being rewritten). A real JSON true only;
+    /// a string, a number, false or no key reads false.
+    static func refreshing(_ d: Data) -> Bool {
+        for line in d.split(separator: UInt8(ascii: "\n")) {
+            if let o = object(Data(line)), o["block"] != nil { return SessionMeta.isTrue(o["refreshing"]) }
+        }
+        return false
     }
 
     private static func light(_ d: Data, block: String, row: String, _ item: ([String: Any]) -> XrayItem?) -> [XrayItem]? {

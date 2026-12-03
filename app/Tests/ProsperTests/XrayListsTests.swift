@@ -217,6 +217,7 @@ final class XrayListsTests: XCTestCase {
     private final class Fake: SessionTransport {
         var asked: [[String]] = []
         var replies: [String: (Data, Int)] = [:]
+        var sequence: [String: [(Data, Int)]] = [:]
         /// #2097: the follow's stdout chunks, then exit 0; nil refuses it.
         var follow: [Data]?
         var follows: [[String]] = []
@@ -244,6 +245,11 @@ final class XrayListsTests: XCTestCase {
             await MainActor.run { asked.append(argv) }
             let key = argv.count > 2 ? argv[2] : argv[0]   // #2082: `--ls-json` alone
             while await MainActor.run(body: { held.contains(key) }) { try await Task.sleep(nanoseconds: 10_000_000) }
+            // #2381: a flag's queued replies go first, in order; the last one repeats
+            if let q = await MainActor.run(body: { () -> (Data, Int)? in
+                guard let n = sequence[key], !n.isEmpty else { return nil }
+                return n.count > 1 ? sequence[key]!.removeFirst() : n[0]
+            }) { return q }
             guard let r = replies[key] else { throw TransportError.server("no") }
             return r
         }
@@ -751,6 +757,105 @@ final class XrayListsTests: XCTestCase {
         await run(#"{"block":"questions","stale":true}"#, &unknown)
         XCTAssertNotNil(unknown.stale(.questions))
         XCTAssertNil(unknown.stale(.questions)!)
+    }
+
+    // MARK: #2381 (dch #856): a "refreshing" Questions answer shows at once, then is read again
+
+    private static func qa(_ extra: String, _ rows: [String] = ["Q one"]) -> (Data, Int) {
+        let h = #"{"schema":1,"block":"questions""# + (extra.isEmpty ? "" : "," + extra) + "}"
+        let lines = [h] + rows.map { #"{"question":{"id":"\#($0)","title":"\#($0)"}}"# } + [#"{"done":true}"#]
+        return (Data(lines.joined(separator: "\n").utf8), 0)
+    }
+    private static let refreshing = qa(#""cached":true,"age":300,"refreshing":true"#)
+
+    /// Header parse: true / false / absent / malformed, beside stale alone.
+    func testRefreshingParse() {
+        func r(_ h: String) -> Bool { XrayCorpus.refreshing(Self.qa(h).0) }
+        XCTAssertTrue(r(#""refreshing":true"#))
+        XCTAssertFalse(r(#""refreshing":false"#))
+        XCTAssertFalse(r(#""cached":true,"age":7"#), "absent: an exact cached answer is current")
+        XCTAssertFalse(r(#""refreshing":"true""#), "a string reads false")
+        XCTAssertFalse(r(#""refreshing":1"#), "a number reads false")
+        XCTAssertFalse(r(#""stale":true"#), "stale alone is not refreshing")
+        XCTAssertFalse(XrayCorpus.refreshing(Data("garbage".utf8)))
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func st(_ h: String) -> Date?? { XrayCorpus.stale(Self.qa(h).0, now: now) }
+        XCTAssertEqual(st(#""cached":true,"age":300,"refreshing":true"#), .some(now.addingTimeInterval(-300)), "refreshing: its age line")
+        XCTAssertEqual(st(#""refreshing":true"#), .some(nil), "no age: Updated earlier")
+        XCTAssertEqual(st(#""age":"7","refreshing":true"#), .some(nil), "a bad age keeps the line")
+        XCTAssertNil(st(#""cached":true,"age":300,"refreshing":false"#))
+        XCTAssertNil(st(#""cached":true,"age":300,"refreshing":"yes""#), "malformed: current")
+        XCTAssertNil(st(#""cached":true,"age":300"#), "exact cached: no age line")
+        XCTAssertEqual(st(#""age":300,"stale":true"#), .some(now.addingTimeInterval(-300)), "stale alone as before")
+    }
+
+    /// One load of Questions; returns the delays asked of the sleep seam, the reads made and the shown state.
+    @MainActor
+    private func refreshLoad(_ replies: [(Data, Int)], cancelAfter: Int? = nil) async -> (delays: [TimeInterval], reads: Int, shown: XrayLists.Shown, failed: [XrayTab]) {
+        let was = XrayLists.refreshSleep
+        defer { XrayLists.refreshSleep = was }
+        var delays: [TimeInterval] = []
+        var task: Task<Void, Never>?
+        XrayLists.refreshSleep = { d in
+            await MainActor.run {
+                delays.append(d)
+                if delays.count == cancelAfter { task?.cancel() }
+            }
+            try Task.checkCancellation()
+        }
+        let f = Fake()
+        f.sequence["--questions"] = replies
+        var s = XrayLists.Shown()
+        var failed: [XrayTab] = []
+        task = Task { @MainActor in
+            await XrayLists.load(name: "r", ops: [.ctl, .xray], over: f, tabs: [.questions], failed: { failed.append($0) },
+                                 staleAnswer: { s.markStale($0, landed: $1) }) { s.got($0, $1, whole: true) }
+        }
+        await task?.value
+        return (delays, f.asked.filter { $0.contains("--questions") }.count, s, failed)
+    }
+
+    func testRefreshingShownAtOnceThenReadAgain() async {
+        let fresh = Self.qa(#""cached":true,"age":0"#, ["Q one", "Q two"])
+        let r = await refreshLoad([Self.refreshing, Self.qa(#""cached":true,"age":90,"refreshing":true"#, ["Q one"]), fresh])
+        XCTAssertEqual(r.delays, [0.5, 1], "0.5 s then 1 s, stopping at the first answer without refreshing")
+        XCTAssertEqual(r.reads, 3)
+        XCTAssertEqual(r.shown.lists[.questions]?.map(\.title), ["Q one", "Q two"], "the fresh answer's rows")
+        XCTAssertNil(r.shown.stale(.questions), "the fresh answer drops the age line")
+        let one = await refreshLoad([Self.refreshing, Self.qa("", ["Q one"])])
+        XCTAssertEqual(one.delays, [0.5])
+        XCTAssertNil(one.shown.stale(.questions), "an old header answer: current")
+        let cur = await refreshLoad([Self.qa(#""cached":true,"age":300"#)])
+        XCTAssertEqual(cur.delays, [], "an exact cached answer is current: no re-read")
+        XCTAssertEqual(cur.reads, 1)
+        XCTAssertNil(cur.shown.stale(.questions), "no age line")
+        let stale = await refreshLoad([Self.qa(#""cached":true,"age":300,"stale":true"#)])
+        XCTAssertEqual(stale.delays, [], "stale alone: no re-read")
+        XCTAssertNotNil(stale.shown.stale(.questions), "its age line as before")
+    }
+
+    func testRefreshingAtOnceShowsAgeLineAndCapOfThree() async {
+        let r = await refreshLoad([Self.refreshing])   // refreshing for ever
+        XCTAssertEqual(r.delays, [0.5, 1, 3], "the schedule")
+        XCTAssertEqual(r.reads, 4, "the first read and at most 3 re-reads")
+        XCTAssertEqual(r.shown.lists[.questions]?.map(\.title), ["Q one"], "shown")
+        let landed = (r.shown.stale(.questions) ?? nil)?.flatMap { $0 }
+        XCTAssertEqual(landed?.timeIntervalSinceNow ?? 0, -300, accuracy: 5, "refreshing: the age line")
+        XCTAssertEqual(XrayLists.refreshDelays, [0.5, 1, 3])
+    }
+
+    func testRefreshingFailureAndCancelEndTheChain() async {
+        let failed = await refreshLoad([Self.refreshing, (Data(), 1)])
+        XCTAssertEqual(failed.delays, [0.5], "a failed re-read ends the chain")
+        XCTAssertEqual(failed.shown.lists[.questions]?.map(\.title), ["Q one"], "and keeps the rows shown")
+        let cut = await refreshLoad([Self.refreshing], cancelAfter: 1)
+        XCTAssertEqual(cut.delays, [0.5], "a cancel (hide, leaving the list) leaves no re-read")
+        XCTAssertEqual(cut.reads, 1)
+        XCTAssertEqual(cut.shown.lists[.questions]?.map(\.title), ["Q one"], "the shown rows stay")
+        XCTAssertEqual(cut.failed, [], "a cancel after the rows were shown does not mark Questions failed")
+        XCTAssertEqual(failed.failed, [], "nor does a failed re-read")
+        let partial = await refreshLoad([Self.qa(#""partial":true,"cached":true,"age":1,"refreshing":true"#)])
+        XCTAssertEqual(partial.delays, [], "a partial answer is not read again")
     }
 
     /// Waits up to 3 s on the main actor for `ok`.

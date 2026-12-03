@@ -255,6 +255,10 @@ enum XrayGroup: Hashable {
 
 enum XrayLists {
     static let maxRows = 500
+    /// #2381 (dch #856): a refreshing Questions answer is read again after these delays; at most as many re-reads.
+    static let refreshDelays: [TimeInterval] = [0.5, 1, 3]
+    /// #2381: the wait before a re-read (a seam: tests record the delay and return at once). Throws when cancelled.
+    static var refreshSleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) }
     private static let log = Logger(subsystem: "eu.illegible.prosper", category: "xray")
 
     /// #2083: each list read once, in parallel, `each` called as one lands. Nothing is sent unless
@@ -301,10 +305,13 @@ enum XrayLists {
             for tab in XrayTab.allCases where tabs.contains(tab) {
                 guard let kind = tab.kind else { continue }
                 g.addTask {
+                    var again = 0, delivered = false   // #2381: re-reads of a refreshing Questions answer so far; rows already handed over
+                    while true {
                     do {
                         let r = try await t.ctl(argv: ["--xray", name, kind.flag, "--json"])
-                        guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); await failed(tab); return [] }
-                        guard XrayCorpus.hasHeader(r.stdout) else { log.error("xray \(kind.flag, privacy: .public) no header"); await failed(tab); return [] }   // #2259
+                        // #2381: once rows were delivered, a failed re-read or a cancel keeps them and ends the chain (no failed(tab))
+                        guard r.exit == 0 else { log.error("xray \(kind.flag, privacy: .public) exit \(r.exit)"); if !delivered { await failed(tab) }; return [] }
+                        guard XrayCorpus.hasHeader(r.stdout) else { log.error("xray \(kind.flag, privacy: .public) no header"); if !delivered { await failed(tab) }; return [] }   // #2259
                         // #2268: dch's "tasks_command:" warn is a failed read, never a list; the command's cut-short rows go as partial
                         if tab == .tasks, let w = XrayCorpus.commandWarn(r.stdout) {
                             log.error("xray --tasks tasks_command failed")
@@ -313,11 +320,25 @@ enum XrayLists {
                             if cut.isEmpty { await failed(tab); return [] }
                             return [(tab, cut, true, nil)]
                         }
-                        return [(tab, decode(tab, r.stdout), XrayCorpus.partial(r.stdout), tab == .questions ? XrayCorpus.stale(r.stdout) : nil)]
+                        let rows = decode(tab, r.stdout), partial = XrayCorpus.partial(r.stdout)
+                        let stale = tab == .questions ? XrayCorpus.stale(r.stdout) : nil
+                        // #2381 (dch #856): a whole refreshing answer shows at once (its age line), then is read again after
+                        // 0.5 s, 1 s, 3 s (each after the previous answer), at most 3, none after one without refreshing.
+                        // The sleep throws when the drawer's task is cancelled (hide, leaving the list): no re-read.
+                        if tab == .questions, !partial, again < refreshDelays.count, XrayCorpus.refreshing(r.stdout) {
+                            delivered = true
+                            await each(tab, rows, partial)
+                            if let stale { await staleAnswer?(tab, stale) }
+                            try await refreshSleep(refreshDelays[again])
+                            again += 1
+                            continue
+                        }
+                        return [(tab, rows, partial, stale)]
                     } catch {
                         log.error("xray \(kind.flag, privacy: .public) failed: \(error, privacy: .public)")
-                        await failed(tab)
+                        if !delivered { await failed(tab) }
                         return []
+                    }
                     }
                 }
             }
