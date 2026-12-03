@@ -111,7 +111,7 @@ struct TerminalScreen: View {
                 // #2157: only the counts the list row doesn't carry; keep looping, a later row can drop a key.
                 let tabs = Self.inboxTabs(for: live)
                 if !tabs.isEmpty {
-                    await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: tabs) { inbox[$0] = $1 }
+                    await XrayLists.load(name: session.name, ops: ops, over: transport, tabs: tabs, rereads: false) { inbox[$0] = $1 }
                 }
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
             }

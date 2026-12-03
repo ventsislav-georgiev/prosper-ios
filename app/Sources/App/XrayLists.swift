@@ -271,17 +271,19 @@ enum XrayLists {
                      partialRows: (@MainActor (XrayTab, [XrayItem]) -> Void)? = nil,
                      replayed: (@MainActor (XrayTab, [XrayItem], Date?) -> Void)? = nil,
                      staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
+                     rereads: Bool = true,   // #2383: false takes the first answer (the bar's counts loop)
                      each: @escaping @MainActor (XrayTab, [XrayItem]) -> Void) async {
         guard ops.contains(.ctl), ops.contains(.xray) else { return }
         let shown = await cached(name, t, tabs.contains(.prompts) ? tabs.union([.refs]) : tabs, each, partialRows, replayed)
         // #2184: a cached replay never settles a tab; its read's answer (list or failure) does.
-        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, warned: warned, staleAnswer: staleAnswer, each: { shown($0, $1, !$2); settled($0, true, $2) })
+        await read(name: name, over: t, tabs: tabs, failed: { failed($0); settled($0, true, false) }, warned: warned, staleAnswer: staleAnswer, rereads: rereads, each: { shown($0, $1, !$2); settled($0, true, $2) })
     }
 
     private static func read(name: String, over t: SessionTransport, tabs: Set<XrayTab>,
                              failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                              warned: @escaping @MainActor (_ why: String, _ block: [XrayItem]?) -> Void = { _, _ in },
                              staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
+                             rereads: Bool = true,
                              each: @escaping @MainActor (XrayTab, [XrayItem], _ partial: Bool) -> Void) async {
         await withTaskGroup(of: [(XrayTab, [XrayItem], Bool, Date??)].self) { g in
             if tabs.contains(.prompts) {
@@ -325,7 +327,7 @@ enum XrayLists {
                         // #2381 (dch #856): a whole refreshing answer shows at once (its age line), then is read again after
                         // 0.5 s, 1 s, 3 s (each after the previous answer), at most 3, none after one without refreshing.
                         // The sleep throws when the drawer's task is cancelled (hide, leaving the list): no re-read.
-                        if tab == .questions, !partial, again < refreshDelays.count, XrayCorpus.refreshing(r.stdout) {
+                        if tab == .questions, rereads, !partial, again < refreshDelays.count, XrayCorpus.refreshing(r.stdout) {
                             delivered = true
                             await each(tab, rows, partial)
                             if let stale { await staleAnswer?(tab, stale) }

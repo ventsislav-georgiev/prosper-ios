@@ -791,7 +791,7 @@ final class XrayListsTests: XCTestCase {
 
     /// One load of Questions; returns the delays asked of the sleep seam, the reads made and the shown state.
     @MainActor
-    private func refreshLoad(_ replies: [(Data, Int)], cancelAfter: Int? = nil) async -> (delays: [TimeInterval], reads: Int, shown: XrayLists.Shown, failed: [XrayTab]) {
+    private func refreshLoad(_ replies: [(Data, Int)], cancelAfter: Int? = nil, rereads: Bool? = nil) async -> (delays: [TimeInterval], reads: Int, shown: XrayLists.Shown, failed: [XrayTab]) {
         let was = XrayLists.refreshSleep
         defer { XrayLists.refreshSleep = was }
         var delays: [TimeInterval] = []
@@ -808,8 +808,13 @@ final class XrayListsTests: XCTestCase {
         var s = XrayLists.Shown()
         var failed: [XrayTab] = []
         task = Task { @MainActor in
-            await XrayLists.load(name: "r", ops: [.ctl, .xray], over: f, tabs: [.questions], failed: { failed.append($0) },
-                                 staleAnswer: { s.markStale($0, landed: $1) }) { s.got($0, $1, whole: true) }
+            if let rereads {
+                await XrayLists.load(name: "r", ops: [.ctl, .xray], over: f, tabs: [.questions], failed: { failed.append($0) },
+                                     staleAnswer: { s.markStale($0, landed: $1) }, rereads: rereads) { s.got($0, $1, whole: true) }
+            } else {   // #2383: the drawer's callers (ContextBar) pass no rereads: the default keeps the chain
+                await XrayLists.load(name: "r", ops: [.ctl, .xray], over: f, tabs: [.questions], failed: { failed.append($0) },
+                                     staleAnswer: { s.markStale($0, landed: $1) }) { s.got($0, $1, whole: true) }
+            }
         }
         await task?.value
         return (delays, f.asked.filter { $0.contains("--questions") }.count, s, failed)
@@ -832,6 +837,17 @@ final class XrayListsTests: XCTestCase {
         let stale = await refreshLoad([Self.qa(#""cached":true,"age":300,"stale":true"#)])
         XCTAssertEqual(stale.delays, [], "stale alone: no re-read")
         XCTAssertNotNil(stale.shown.stale(.questions), "its age line as before")
+    }
+
+    /// #2383: the bar's counts loop (rereads: false) takes the first answer: one read, no sleep, rows and age line as read.
+    func testCountsLoadMakesOneReadOnRefreshingAnswer() async {
+        let r = await refreshLoad([Self.refreshing], rereads: false)   // refreshing for ever
+        XCTAssertEqual(r.reads, 1, "exactly one --questions read")
+        XCTAssertEqual(r.delays, [], "no re-read wait")
+        XCTAssertEqual(r.shown.lists[.questions]?.map(\.title), ["Q one"], "the first answer's rows")
+        XCTAssertNotNil(r.shown.stale(.questions), "its age line as read")
+        let tab = await refreshLoad([Self.refreshing])
+        XCTAssertEqual(tab.reads, 4, "the default (tab, drawer) keeps the chain")
     }
 
     func testRefreshingAtOnceShowsAgeLineAndCapOfThree() async {
