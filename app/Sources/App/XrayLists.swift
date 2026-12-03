@@ -283,7 +283,7 @@ enum XrayLists {
                              failed: @escaping @MainActor (XrayTab) -> Void = { _ in },
                              warned: @escaping @MainActor (_ why: String, _ block: [XrayItem]?) -> Void = { _, _ in },
                              staleAnswer: (@MainActor (XrayTab, Date?) -> Void)? = nil,
-                             rereads: Bool = true,
+                             rereads: Bool,   // #2383 (QA v1196 n1): no default here; load's is the one
                              each: @escaping @MainActor (XrayTab, [XrayItem], _ partial: Bool) -> Void) async {
         await withTaskGroup(of: [(XrayTab, [XrayItem], Bool, Date??)].self) { g in
             if tabs.contains(.prompts) {
@@ -505,7 +505,7 @@ enum XrayLists {
             failed(tab)
             if s.answered(tab, partial: false) { settled(tab, true, false) }
         }, warned: { why, block in if !s.tabs.contains(.tasks) { warned(why, block) } },
-           staleAnswer: staleAnswer) { tab, items, partial in
+           staleAnswer: staleAnswer, rereads: true) { tab, items, partial in   // #2383: the drawer keeps the chain
             guard !s.tabs.contains(tab) else { return }
             each(tab, items, !partial)
             if s.answered(tab, partial: partial) { settled(tab, true, partial) }
