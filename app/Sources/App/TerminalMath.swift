@@ -54,6 +54,11 @@ enum TerminalMath {
     /// The row is measured whole (fill, indent, last token) but only the selection is output.
     /// `trail`: the last row's unselected rest, when a selection ends mid-row (#1053); its
     /// head token is measured whole against the row above.
+    /// #2354: the columns Claude Code leaves free right of a wrapped "! cmd" echo, measured on a
+    /// v2.1.332 capture at 107 columns (the Mac's XrayGridMarksView.wrapMargin): the widest echo
+    /// row is 106, and a 98-column row wrapped before a word that would have ended at 107.
+    static let claudeWrapMargin = 1
+
     static func oneLine(_ text: String, cols: Int, widths: Set<Int> = [], lead: String = "", trail: String = "") -> String {
         var out = ""
         var glue = ""
@@ -99,7 +104,12 @@ enum TerminalMath {
             // it exactly, read as drawn there (its smaller box glues two long tokens); a width
             // the terminal never had (another client's, Claude Code's maxProseWidth) is
             // unknown, and a token split there gets a space.
-            let fill = max(cols > 0 && right.count % cols == 0 ? cols : 0, drawn.contains(right.count) ? right.count : 0)
+            // #2354: Claude Code wraps a "! cmd" echo in cols - 1 (claudeWrapMargin), so a row
+            // that wide is full too; a word-wrapped row ending there with two tokens too long
+            // for the box glues, the same ceiling as above. Only the current cols, not `widths`.
+            let box = cols - claudeWrapMargin
+            let fill = max(cols > 0 && right.count % cols == 0 ? cols : 0, box > 0 && right.count == box ? box : 0,
+                           drawn.contains(right.count) ? right.count : 0)
             if fill > 0 {
                 let tail = right.reversed().prefix(while: { !$0.isWhitespace }).count
                 full = (tail, fill - (right.count - right.drop(while: \.isWhitespace).count))

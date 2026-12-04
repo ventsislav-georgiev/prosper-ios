@@ -449,6 +449,57 @@ final class TerminalMathTests: XCTestCase {
                        "⏺ scp build/out/release-2026-11-13/app-arm64.tgz ci-runner-europe-west1-b-primary-7781:/srv/rel && ssh ci-runner-europe-west1-b-primary-7781 systemctl restart app")
     }
 
+    /// #2354: two "!" commands Claude Code v2.1.332 itself wrapped at 107 columns and their
+    /// ⎿ output, as captured from a live screen (rows as read; "\u{A0}" is the no-break space
+    /// after ⎿). The rows end 1 to 9 columns short of 107 at word breaks (Claude Code's box
+    /// is 106) under a 2-column continuation indent. The same fixture pins the Mac's join
+    /// (XrayCommandPillTests.capture).
+    private let capture = [
+        "!  echo wrap-capture-2354 alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike",
+        "  november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four",
+        "  five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen",
+        "  nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight",
+        "  twentynine thirty end-of-line",
+        "  ⎿ \u{A0}wrap-capture-2354 alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike",
+        "     november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three",
+        "     four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen",
+        "     nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven",
+        "     twentyeight twentynine thirty end-of-line",
+        "",
+        "! echo wrap-clean-2354 alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike",
+        "  november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four",
+        "  five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen",
+        "  end-of-line",
+        "  ⎿ \u{A0}wrap-clean-2354 alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november",
+        "     oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four five",
+        "     six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen",
+        "     end-of-line",
+        "",
+    ]
+
+    /// #2354: red if a long-press on the captured wrap copies less than the whole command
+    /// as one line, takes in its ⎿ output, or a token Claude Code split at its 106-column
+    /// box (not at 107) gets a space.
+    func testOneLineJoinsTheCapturedClaudeCodeWrap() {
+        let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa "
+            + "quebec romeo sierra tango uniform victor whiskey xray yankee zulu one two three four five six seven eight nine "
+            + "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen"
+        let copy = { (row: Int) in
+            TerminalMath.oneLine(TerminalMath.commandBlock(self.capture, at: row).joined(separator: "\n"), cols: 107)
+        }
+        for row in 0...4 {
+            XCTAssertEqual(copy(row), "!  echo wrap-capture-2354 " + words
+                           + " nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven"
+                           + " twentyeight twentynine thirty end-of-line", "row \(row)")
+        }
+        for row in 11...14 {
+            XCTAssertEqual(copy(row), "! echo wrap-clean-2354 " + words + " end-of-line", "row \(row)")
+        }
+        XCTAssertEqual(capture[12].count, 107 - TerminalMath.claudeWrapMargin)
+        XCTAssertEqual(TerminalMath.oneLine("! https://ex.com/abc\n  /d/e", cols: 21), "! https://ex.com/abc/d/e")
+        XCTAssertEqual(TerminalMath.oneLine("! https://ex.com/abc\n  /d/e", cols: 22), "! https://ex.com/abc /d/e")
+    }
+
     // MARK: commandBlock — the long-press copy's block (#458)
 
     private let claude = [
