@@ -122,7 +122,7 @@ struct TerminalScreen: View {
             live = row
         }
         .onAppear { handle.offersXray = xray }
-        .onChange(of: xray) { on in
+        .onChange(of: xray) { _, on in
             handle.offersXray = on
             if !on { handle.drawerShown = false }
         }

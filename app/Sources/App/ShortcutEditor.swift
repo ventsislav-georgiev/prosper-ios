@@ -76,7 +76,7 @@ struct ShortcutEditor: View {
                     }
                     Button("Reset text size") { fontSize = Double(TerminalPrefs.defaultSize) }
                 }
-                .onChange(of: fontSize) { v in TerminalPrefs.fontSize = CGFloat(v) }
+                .onChange(of: fontSize) { _, v in TerminalPrefs.fontSize = CGFloat(v) }
             }
             Section {
                 ForEach(keys) { k in

@@ -232,7 +232,7 @@ struct SettingsView: View {
                 Picker("Updates", selection: $updateMode) {
                     ForEach(UpdateMode.allCases) { Text($0.title).tag($0) }
                 }
-                .onChange(of: updateMode) { _ in LiveStatus.shared.modeChanged() }   // the Worker paces pushes by it
+                .onChange(of: updateMode) { LiveStatus.shared.modeChanged() }   // the Worker paces pushes by it
             } footer: {
                 Text("Real-time checks the host every 5 to 30 seconds while the session list is open, more often while it changes. Battery saver checks every 15 seconds to 2 minutes. Low Power Mode uses Battery saver while it's on.")
             }
@@ -346,7 +346,7 @@ struct SettingsView: View {
             Section {
                 Toggle("Save Copies Automatically", isOn: $saveCopies)
                 Toggle("Sync with Mac", isOn: $syncClips)   // #621
-                    .onChange(of: syncClips) { on in if on { ClipboardSync.kick() } }
+                    .onChange(of: syncClips) { _, on in if on { ClipboardSync.kick() } }
                 Button("Open Prosper in iOS Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }

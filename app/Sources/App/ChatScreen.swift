@@ -162,7 +162,7 @@ struct ChatScreen: View {
                     .padding()
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: chat.turns) { _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: chat.turns) { proxy.scrollTo("end", anchor: .bottom) }
             }
             .safeAreaInset(edge: .bottom) { inputBar }
             .navigationTitle(chat.model?.name ?? "Chat")
@@ -206,7 +206,7 @@ struct ChatScreen: View {
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
-        .onChange(of: draft) { _ in chat.tooLong = false }
+        .onChange(of: draft) { chat.tooLong = false }
     }
 }
 

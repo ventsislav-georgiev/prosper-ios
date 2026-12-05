@@ -262,7 +262,7 @@ struct XrayDrawer: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .onChange(of: XrayItem.filterText(filter) == nil) { cleared in if cleared { filterFolds = [:] } }
+        .onChange(of: XrayItem.filterText(filter) == nil) { _, cleared in if cleared { filterFolds = [:] } }
         .confirmationDialog("Send this answer to \(session.name)?", isPresented: confirming, titleVisibility: .visible) {
             if answer?.phase == .confirming {
                 Button("Send") { send() }

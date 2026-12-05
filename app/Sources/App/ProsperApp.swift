@@ -495,7 +495,7 @@ struct SessionListView: View {
             }
         }
         // The chosen group's last session gone (or the group removed): back to Sessions for good.
-        .onChange(of: grouped.sections.contains { $0.group.id == chosenTab }) { has in
+        .onChange(of: grouped.sections.contains { $0.group.id == chosenTab }) { _, has in
             if !has { chosenTab = nil }
         }
         .navigationTitle("Sessions")
