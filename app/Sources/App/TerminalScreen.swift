@@ -694,6 +694,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         if key.id == Shortcuts.quicklinks.id { return showQuicklinks(quicklinksPanel == nil) }
         if key.id == Shortcuts.dictate.id { return dictate() }
         if key.id == Shortcuts.menu.id { return showMenu(menuPanel == nil) }
+        if key.id == Shortcuts.camera.id { return capturePhoto() }
         if ["copyLine", "cutLine"].contains(key.id) { copyCaretLine(cut: key.id == "cutLine") }   // cut's bytes then delete it
         if key.kind == .bytes, key.bytes.isEmpty { return }
         switch key.kind {
@@ -985,12 +986,35 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     ///
     /// ponytail: sends the image at full size. Downscale if big screenshots ever feel
     /// slow over the tailnet.
-    func pasteImage(then keystroke: [UInt8]) {
+    func pasteImage(then keystroke: [UInt8]) { pasteImage(copiedImagePNG, then: keystroke) }
+
+    /// #2428: `image`'s bytes, read only once the host takes them, to the host's clipboard,
+    /// then `keystroke`: the paste key's copied image or the camera's photo.
+    func pasteImage(_ image: () -> Data?, then keystroke: [UInt8]) {
         // #779: a host without image paste gets neither the image nor a lone ctrl-V, which sends
         // a TUI to an empty clipboard; the pasteboard isn't even read.
         guard conn.pastesImages else { return conn.refuseImagePaste() }
-        if let png = copiedImagePNG() { conn.putClipboard(png) }
+        if let data = image() { conn.putClipboard(data) }
         conn.send(ArraySlice(keystroke))
+    }
+
+    /// The camera key (#2428): the system camera, Use Photo pasting its photo as the paste
+    /// key pastes an image, Cancel the terminal back as it was. A host without image paste
+    /// says so before the camera opens (#779).
+    func capturePhoto(access: CameraCapture.Access = CameraCapture.access) {
+        guard conn.pastesImages else { return conn.refuseImagePaste() }
+        switch access {
+        case .noCamera: return showToast("No camera on this device")
+        case .denied: return showToast("Camera is off for Prosper\nTurn it on in Settings, Prosper")
+        case .ready: break
+        }
+        let typing = tv.isFirstResponder
+        CameraCapture.present(from: self) { [weak self] data in
+            guard let self else { return }
+            if typing { _ = self.tv.becomeFirstResponder() }
+            guard let data else { return }
+            self.pasteImage({ data }, then: [0x16])
+        }
     }
 
     /// The copied image as PNG, whatever the pasteboard is holding it as. Photos hands

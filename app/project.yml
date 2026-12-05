@@ -80,6 +80,7 @@ targets:
         # to keep the mic ready) is in Sources/Info.plist, merged into the generated one.
         INFOPLIST_FILE: Sources/Info.plist
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "Prosper turns the mic on when you dictate with a Prosper mic key, in the keyboard or the terminal's bar, and keeps it ready for the time you choose in Settings."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Prosper opens the camera when you tap the camera key, so you can paste a photo into the terminal."
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Prosper turns what you dictate with a Prosper mic key, in the keyboard or the terminal's bar, into text."
         SWIFT_VERSION: "5.9"
         # Catalyst gives same-app e2e on the Mac (PLAN §8). Client is connect-only;

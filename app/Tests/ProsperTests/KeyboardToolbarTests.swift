@@ -653,7 +653,7 @@ final class KeyboardToolbarTests: XCTestCase {
         XCTAssertFalse(Shortcuts.Bar.terminal.locks(try key("esc")))
         XCTAssertFalse(Shortcuts.Bar.toolbar.locks(try key(Shortcuts.sendID)), "the toolbar's send can go")
         XCTAssertEqual(Shortcuts.Bar.terminal.catalog.map(\.id), Shortcuts.catalog.map(\.id)
-                       + Shortcuts.hostOnly.map(\.id) + ["clips", "snips", "qlinks", "mic", "menu"])
+                       + Shortcuts.hostOnly.map(\.id) + ["clips", "snips", "qlinks", "mic", "menu", "camera"])
     }
 
     /// The toolbar's Paste is the system's control, pasting into the toolbar: its clip goes

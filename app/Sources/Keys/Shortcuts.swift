@@ -110,18 +110,23 @@ enum Shortcuts {
     /// The system keyboard toggle's menu (#691), in the terminal: `TerminalHostVC.showMenu`.
     /// In the default bar since #1521.
     static let menu = ShortcutKey(id: "menu", label: "menu", kind: .bytes, systemImage: "command")
+    /// A quick photo pasted as an image (#2428): `TerminalHostVC.capturePhoto`. The terminal's
+    /// only: a keyboard extension can't open the camera (`hostKey` has none). Added in the
+    /// editor: the default bar is a full two rows of eight.
+    static let camera = ShortcutKey(id: "camera", label: "camera", kind: .bytes, systemImage: "camera")
 
     /// The terminal bar's own keys with no bytes, which `TerminalHostVC.handleKey` acts on by
     /// id. None on the Mac: no Prosper keyboard there fills the history, dictation is off there
     /// (#598), and the Mac's own Prosper expands its snippets in any window, this one too (#609),
     /// and opens its quicklinks (#613).
     /// The mic only where SpeechAnalyzer runs, iOS 26, as the toolbar's.
+    /// The camera (#2428) not on the Mac either: no capture-and-review camera there.
     static var terminalActions: [ShortcutKey] {
         #if targetEnvironment(macCatalyst)
         []
         #else
-        guard #available(iOS 26, *) else { return [clipboard, snippets, quicklinks, menu] }
-        return [clipboard, snippets, quicklinks, dictate, menu]
+        guard #available(iOS 26, *) else { return [clipboard, snippets, quicklinks, menu, camera] }
+        return [clipboard, snippets, quicklinks, dictate, menu, camera]
         #endif
     }
 
