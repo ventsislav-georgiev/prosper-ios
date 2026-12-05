@@ -237,8 +237,8 @@ final class DictationClient {
         if let s, !live {   // over: Done's end, the mic off, or the app gone
             if s.phase != .ended {
                 if case .finishing(let shown) = strip, !shown.isEmpty { insert(shown) }   // Done's, never finalized
-                hint(s.note ?? "The mic stopped — tap it to start again")
-                return end()
+                end()   // #2417: the strip gone first, so a hint shown in it (the terminal's) stays
+                return hint(s.note ?? "The mic stopped — tap it to start again")
             }
             return end(cleaning: clean())   // #1080: Done's, or the app's own on silence (`quiet`): both clean up
         }
@@ -334,13 +334,21 @@ final class DictationStrip: UIView {
     let cancelButton = UIButton(configuration: .plain())
     let spinner = UIActivityIndicatorView(style: .medium)
     private let dot = UIView()
+    /// #2417: in the dot's place while a note shows (`note`), as the app's "The mic is off".
+    private let micOff = UIImageView(image: UIImage(systemName: "mic.slash"))
     private let middle = UIView()
     /// What the strip says, whole; the label shows its newest words that fit (`fit`, #2412).
     private var text = ""
+    /// #2417: how long a note stays up; till then a tap on the strip or the next `show` clears it.
+    static var noteShown: TimeInterval = 4
+    private(set) var noting = false
+    private var noteTimer: Timer?
 
     init(done: @escaping () -> Void, cancel: @escaping () -> Void) {
         super.init(frame: .zero)
         isHidden = true
+        micOff.isHidden = true
+        micOff.isAccessibilityElement = false
         dot.backgroundColor = .systemRed
         dot.layer.cornerRadius = 5
         dot.isAccessibilityElement = false
@@ -351,11 +359,13 @@ final class DictationStrip: UIView {
         doneButton.addAction(UIAction { _ in done() }, for: .touchUpInside)
         cancelButton.configuration?.image = UIImage(systemName: "xmark")
         cancelButton.accessibilityLabel = "Cancel dictation"
-        cancelButton.addAction(UIAction { _ in cancel() }, for: .touchUpInside)
+        cancelButton.addAction(UIAction { [weak self] _ in
+            if self?.noting == true { self?.show(.idle) } else { cancel() }   // #2417: ✕ on a note dismisses it
+        }, for: .touchUpInside)
         // ✕ and Done hug the edges; the dot and words sit centred between them, a long tail
         // filling the middle (#600).
         spinner.hidesWhenStopped = true
-        let status = UIStackView(arrangedSubviews: [dot, spinner, label])
+        let status = UIStackView(arrangedSubviews: [dot, micOff, spinner, label])
         status.spacing = 8
         status.alignment = .center
         status.translatesAutoresizingMaskIntoConstraints = false
@@ -396,9 +406,14 @@ final class DictationStrip: UIView {
         doneButton.configuration?.baseForegroundColor = TerminalKeyboard.Style.accent
         cancelButton.configuration?.baseForegroundColor = TerminalKeyboard.Style.icon
         spinner.color = TerminalKeyboard.Style.hint
+        micOff.tintColor = TerminalKeyboard.Style.hint
     }
 
     func show(_ strip: DictationClient.Strip) {
+        noteTimer?.invalidate()
+        noteTimer = nil
+        noting = false
+        micOff.isHidden = true
         isHidden = strip == .idle
         doneButton.isHidden = strip == .opening || strip == .cleaning
         cancelButton.accessibilityLabel = strip == .cleaning ? "Keep as spoken" : "Cancel dictation"
@@ -430,6 +445,31 @@ final class DictationStrip: UIView {
             dot.layer.removeAnimation(forKey: "pulse")
         }
         UIAccessibility.post(notification: .layoutChanged, argument: label)
+    }
+
+    /// #2417: the client's hint (`DictationClient.hint`: the mic or Speech Recognition denied,
+    /// the model not loaded) where the dictation was, beside a crossed-out mic, for `noteShown`.
+    func note(_ text: String) {
+        show(.idle)
+        noting = true
+        isHidden = false
+        doneButton.isHidden = true
+        dot.isHidden = true
+        micOff.isHidden = false
+        cancelButton.accessibilityLabel = "Dismiss"
+        self.text = text
+        label.accessibilityLabel = text
+        fit()
+        setNeedsLayout()
+        UIAccessibility.post(notification: .announcement, argument: text)
+        noteTimer = Timer.scheduledTimer(withTimeInterval: Self.noteShown, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.noting == true { self?.show(.idle) } }
+        }
+    }
+
+    /// #2417: a tap on a note clears it.
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if noting { show(.idle) } else { super.touchesEnded(touches, with: event) }
     }
 
     override func layoutSubviews() {

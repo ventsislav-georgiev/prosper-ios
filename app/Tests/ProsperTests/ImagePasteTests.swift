@@ -962,11 +962,29 @@ final class ImagePasteTests: XCTestCase {
         app(nil, .off)
         bar.onKey?(key)
         id = try XCTUnwrap(store.request?.id)
+        // #2417: the note shows in the strip, by the bar, then goes by itself or at a tap.
+        let shown = DictationStrip.noteShown
+        defer { DictationStrip.noteShown = shown }
+        DictationStrip.noteShown = 0.05
         app(id, .off, note: "Microphone access is off — allow it in Settings › Apps › Prosper")
         c.sync()
-        XCTAssertTrue(strip.isHidden)
-        let note = vc.view.subviews.flatMap(\.subviews).compactMap { ($0 as? UILabel)?.text }.first { $0.hasPrefix("Microphone") }
-        XCTAssertNotNil(note, "the service's note")
+        XCTAssertEqual(c.strip, .idle)
+        XCTAssertFalse(strip.isHidden, "the service's note, in the strip")
+        XCTAssertTrue(strip.noting)
+        XCTAssertEqual(strip.label.accessibilityLabel, "Microphone access is off — allow it in Settings › Apps › Prosper")
+        XCTAssertTrue(strip.doneButton.isHidden)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(strip.isHidden, "gone after a few seconds")
+        XCTAssertFalse(strip.noting)
+        DictationStrip.noteShown = 60
+        bar.onKey?(key)
+        app(try XCTUnwrap(store.request?.id), .off, note: "The speech model didn't load — tap the mic to try again")
+        c.sync()
+        XCTAssertFalse(strip.isHidden)
+        let before = pings
+        strip.cancelButton.sendActions(for: .touchUpInside)
+        XCTAssertTrue(strip.isHidden, "✕ dismisses it")
+        XCTAssertEqual(pings, before, "and cancels nothing")
 
         app(nil, .listening)
         bar.onKey?(key)

@@ -331,7 +331,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
                 self?.dictationStrip.show(strip)
                 if strip == .idle { self?.lastDictated = "" }
             }
-            dictation?.hint = { [weak self] in self?.showToast($0) }
+            dictation?.hint = { [weak self] in self?.dictationStrip.note($0) }   // #2417: by the bar, not up top
         }
     }
     /// The keyboard's strip, over the whole bar while dictating, its keys too (the mic's tap is
