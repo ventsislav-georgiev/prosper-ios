@@ -480,6 +480,34 @@ final class ShortcutCapTests: XCTestCase {
         }
     }
 
+    /// #2431: a key added to the full default bar (a 17th, then an 18th) squeezes into the grid on
+    /// every phone, so it's on screen beside paste and esc with no swipe, and nothing truncates.
+    @MainActor
+    func testAKeyPastTheDefaultSixteenFitsBesidePaste() throws {
+        for extra in [["camera"], ["camera", "slash"]] {
+            for width: CGFloat in [375, 393, 402, 440] {
+                let bar = try makeBar(Shortcuts.defaults.map(\.id) + extra, width: width)
+                XCTAssertEqual(bar.rowCount, 2, "\(width)")
+                let caps = Self.caps(bar)
+                let sv = try XCTUnwrap(caps[0].superview?.superview?.superview as? UIScrollView)
+                XCTAssertLessThanOrEqual(sv.contentSize.width, sv.bounds.width + 0.01, "\(extra) \(width): scrolls")
+                for label in try ["paste", "esc"] + extra.map({ try key($0).label }) {
+                    let cap = try XCTUnwrap(caps.first { $0.accessibilityLabel == label }, label)
+                    XCTAssertTrue(bar.bounds.contains(cap.convert(cap.bounds, to: bar)), "\(extra) \(width): \(label) off screen")
+                }
+                for c in caps {
+                    if let t = c.titleLabel, !(t.text ?? "").isEmpty {
+                        XCTAssertLessThanOrEqual(t.intrinsicContentSize.width, t.bounds.width + 0.5,
+                                                 "\(extra) \(width): \(t.text ?? "") truncates")
+                    }
+                    if let v = c.imageView, let img = v.image {
+                        XCTAssertLessThanOrEqual(img.size.width, v.bounds.width + 0.5, "\(extra) \(width): glyph clipped")
+                    }
+                }
+            }
+        }
+    }
+
     /// QA #279: one bar re-laid out across squeezed widths (Split View, Stage Manager)
     /// keeps every cap's natural width — the squeeze's shrunken insets never feed back.
     @MainActor
@@ -601,12 +629,29 @@ final class ShortcutCapTests: XCTestCase {
         XCTAssertLessThanOrEqual(last.convert(last.bounds, to: over.scroll).maxX, over.scroll.bounds.width - ShortcutBar.glowRoom + 0.01, "end clipped")
     }
 
-    /// #562: the default toolbar plus next word at 402 would need about 0.83 — under
-    /// `minRowScale`, so it keeps natural widths and scrolls.
+    /// #562: a toolbar of the default's count past `minRowScale` keeps natural widths and scrolls.
+    /// #2431: one past it (the default plus camera needs about 0.82 at 402) squeezes as far as
+    /// `paddingFloor` instead, so the added key is on screen with no swipe, nothing truncated.
     @MainActor
-    func testToolbarJustUnderTheFloorScrolls() throws {
-        let next = try XCTUnwrap(Shortcuts.Bar.toolbar.catalog.first { $0.id == "wordNext" })
-        let (bar, _, sv) = try makeToolbar(Shortcuts.Bar.toolbar.defaults + [next], width: 402)
+    func testToolbarPastTheDefaultCountSqueezesToTheFloor() throws {
+        let camera = try XCTUnwrap(Shortcuts.Bar.toolbar.catalog.first { $0.id == "camera" })
+        for width: CGFloat in [375, 402] {
+            let (bar, row, sv) = try makeToolbar(Shortcuts.Bar.toolbar.defaults + [camera], width: width)
+            XCTAssertLessThanOrEqual(sv.contentSize.width, sv.bounds.width + 0.01, "\(width): scrolls")
+            let last = try XCTUnwrap(row.arrangedSubviews.last)
+            XCTAssertEqual(last.accessibilityLabel, "camera")
+            XCTAssertLessThanOrEqual(last.convert(last.bounds, to: sv).maxX, sv.bounds.width - ShortcutBar.glowRoom + 0.01, "\(width): camera clipped")
+            for c in Self.caps(bar) {
+                if let v = c.imageView, let img = v.image {
+                    XCTAssertLessThanOrEqual(img.size.width, v.bounds.width + 0.5, "\(width): \(c.accessibilityLabel ?? "") glyph clipped")
+                }
+            }
+        }
+        // The default's count, its widest keys at 375 (about 0.81): unchanged, it scrolls.
+        let all = Shortcuts.Bar.toolbar.catalog.filter { $0.id != "paste" }
+        let widest = zip(all, Self.caps(try makeToolbar(all, width: 402).bar))
+            .sorted { $0.1.naturalWidth > $1.1.naturalWidth }.prefix(Shortcuts.Bar.toolbar.defaults.count).map(\.0)
+        let (bar, _, sv) = try makeToolbar(widest, width: 375)
         XCTAssertGreaterThan(sv.contentSize.width, sv.bounds.width)
         for c in Self.caps(bar) { XCTAssertEqual(c.frame.width, c.naturalWidth, accuracy: 0.01, "squeezed past the floor") }
     }

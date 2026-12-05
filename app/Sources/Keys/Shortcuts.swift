@@ -442,8 +442,9 @@ final class ShortcutBar: UIView {
     override func layoutSubviews() {
         if bounds.width != arrangedWidth, oneRow {
             arrangedWidth = bounds.width
-            let narrow = bounds.width + 43 < Self.narrowScreen   // the toolbar starts right of the 43 pt toggle
             let items = rows.flatMap(\.arrangedSubviews)
+            // The toolbar starts right of the 43 pt toggle. #2431: past the default's keys, as the terminal's.
+            let deep = bounds.width + 43 < Self.narrowScreen || items.count > Shortcuts.Bar.toolbar.defaults.count
             let k = twoRows ? Self.balancedSplit(items.map { ($0 as? KeyCapButton)?.naturalWidth ?? 44 },
                                                  spacing: Self.spacing) : items.count
             for (i, item) in items.enumerated() { rows[i < k ? 0 : 1].addArrangedSubview(item) }
@@ -456,7 +457,7 @@ final class ShortcutBar: UIView {
                 let natural = split.map { $0.map { ($0 as? KeyCapButton)?.naturalWidth ?? 44 } }
                 let grid = Self.columnWidths(top: natural[0], bottom: natural[1])
                 let cols = Self.filled(grid, spacing: Self.spacing, available: bounds.width - 16,
-                    minScale: narrow ? min(Self.minRowScale, Self.paddingFloor(grid)) : Self.minRowScale, pixel: pixel)
+                    minScale: deep ? min(Self.minRowScale, Self.paddingFloor(grid)) : Self.minRowScale, pixel: pixel)
                 for (r, row) in split.enumerated() {
                     for (i, item) in row.enumerated() {
                         // The shorter row's last cap (Paste too) spans the longer row's remaining columns: every
@@ -474,7 +475,7 @@ final class ShortcutBar: UIView {
                     let available = bounds.width - 16 - fixed * (44 + Self.spacing)
                     let span = natural.reduce(0, +) + Self.spacing * CGFloat(max(0, caps.count - 1))
                     let cols = span <= available && !twoRows ? natural : Self.filled(natural, spacing: Self.spacing,
-                        available: available, minScale: narrow ? min(Self.minRowScale, Self.paddingFloor(natural)) : Self.minRowScale,
+                        available: available, minScale: deep ? min(Self.minRowScale, Self.paddingFloor(natural)) : Self.minRowScale,
                         pixel: 1 / max(1, traitCollection.displayScale))
                     for (cap, w) in zip(caps, cols) { cap.columnWidth = w }
                 }
@@ -487,8 +488,11 @@ final class ShortcutBar: UIView {
             let k = Self.rowSplit(widths: natural, spacing: Self.spacing, available: bounds.width - 16)
             let grid = k == caps.count ? natural
                 : Self.columnWidths(top: Array(natural[..<k]), bottom: Array(natural[k...]))
+            // #2431: a bar past the default's 16 keys squeezes as far as `paddingFloor` too, so an
+            // added key fits beside paste/esc instead of scrolling them off.
+            let deep = bounds.width < Self.narrowScreen || caps.count > Shortcuts.defaultIDs.count
             let cols = Self.filled(grid, spacing: Self.spacing, available: bounds.width - 16,
-                minScale: bounds.width < Self.narrowScreen ? min(Self.minFillScale, Self.paddingFloor(grid)) : Self.minFillScale,
+                minScale: deep ? min(Self.minFillScale, Self.paddingFloor(grid)) : Self.minFillScale,
                 pixel: 1 / max(1, traitCollection.displayScale))
             // addArrangedSubview re-parents: a cap leaves whichever row held it.
             for (i, cap) in caps.enumerated() {
@@ -516,7 +520,8 @@ final class ShortcutBar: UIView {
     /// 31.4 pt). A cap keeps 86% of its glyph plus 16 pt, so a glyph under 98 pt never truncates.
     static let minRowScale: CGFloat = 0.86
     /// #953: the narrowest phone without Display Zoom. Under it (320 pt with Display Zoom,
-    /// Slide Over) a bar squeezes as far as `paddingFloor` before it scrolls.
+    /// Slide Over), or with more keys than the default's (#2431), a bar squeezes as far as
+    /// `paddingFloor` before it scrolls.
     static let narrowScreen: CGFloat = 375
     /// The scale at which the widest of `widths` keeps 1 pt of side padding, so no label truncates.
     static func paddingFloor(_ widths: [CGFloat]) -> CGFloat {
