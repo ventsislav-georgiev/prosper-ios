@@ -11,6 +11,12 @@ import Speech
 /// on the device, in English: `SpeechTranscriber`, or `DictationTranscriber` where the
 /// hardware lacks it. A call, Siri or a route change ends it; the next tap opens Prosper again.
 ///
+/// #2413: with Parakeet downloaded (`ParakeetModel`), the whole dictation is recorded too while
+/// the model loads, and at Done (or the stop on silence) Parakeet's text of it replaces the
+/// preview: Apple's live words where the user's first language is English, else "Listening…".
+/// If Parakeet fails, the preview goes in as heard, or nothing and a note without one. Without
+/// the model it's Apple's, in English, as before.
+///
 /// ponytail: a fresh analyzer per dictation (the model stays loaded, `processLifetime`); keep
 /// one running between dictations if its start lag shows on a device.
 @MainActor
@@ -37,6 +43,29 @@ final class DictationService: ObservableObject {
     private var heardAt = Date()
     /// The running `Transcription` (iOS 26).
     private var transcription: AnyObject?
+    /// #2413: the dictation's engine, its recording at 16 kHz, and Apple's finished preview
+    /// phrases, held back from `phrases` till Parakeet's text replaces them.
+    private var engineChoice = Engine.apple
+    private let recording = Feed()
+    private let audio = Recording()
+    private var held = ""
+
+    enum Engine: Equatable {
+        case apple
+        /// `preview`: Apple's English live words show while it records.
+        case parakeet(preview: Bool)
+    }
+
+    /// Parakeet once it's downloaded, loaded or loading (Done waits for the load, #2413), Apple's
+    /// preview where the user's first language is English; Apple alone otherwise.
+    static func chooseEngine(for model: ParakeetModel.Phase, preferred: [String]) -> Engine {
+        switch model {
+        case .downloaded, .loading, .ready: break
+        case .absent, .downloading, .failed: return .apple
+        }
+        let first = preferred.first ?? ""
+        return .parakeet(preview: first == "en" || first.hasPrefix("en-"))
+    }
 
     private init() {
         let center = NotificationCenter.default
@@ -86,6 +115,7 @@ final class DictationService: ObservableObject {
     func start(_ id: UUID) {
         guard !(warm && state?.id == id), #available(iOS 26, *) else { return }
         halt()
+        ParakeetModel.shared.dictationStarted()   // #2413: its load, alongside the mic's start
         write(Dictation.State(id: id, phase: .preparing, heartbeat: Date()))
         keepAlive()
         Task { await begin(id) }
@@ -97,15 +127,24 @@ final class DictationService: ObservableObject {
         guard await AVAudioApplication.requestRecordPermission() else {
             return end("Microphone access is off — allow it in Settings › Apps › Prosper")
         }
-        status = "Asking for Speech Recognition…"   // #656: the second prompt, its own words
-        guard await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }) == .authorized else {
-            return end("Speech Recognition is off — allow it in Settings › Apps › Prosper")
-        }
+        let choice = Self.chooseEngine(for: ParakeetModel.shared.phase, preferred: Locale.preferredLanguages)
+        engineChoice = choice
+        held = ""
         do {
-            let t = try await Transcription.start(feed: feed, status: { [weak self] in self?.status = $0 },
-                                                  heard: { [weak self] in self?.heard($0, final: $1) })
-            transcription = t
+            if choice != .parakeet(preview: false) {
+                status = "Asking for Speech Recognition…"   // #656: the second prompt, its own words
+                guard await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }) == .authorized else {
+                    return end("Speech Recognition is off — allow it in Settings › Apps › Prosper")
+                }
+                let t = try await Transcription.start(feed: feed, status: { [weak self] in self?.status = $0 },
+                                                      heard: { [weak self] in self?.heard($0, final: $1) })
+                transcription = t
+            }
             guard state?.id == id, warm else { return halt() }   // ended (Done or ✕ too) or replaced meanwhile
+            if choice != .apple {   // #2413
+                audio.reset()
+                recording.attach(Recording.format) { [audio] in audio.append($0) }
+            }
             if !engine.isRunning { try startMic() }
             status = nil
             heardAt = Date()
@@ -122,14 +161,16 @@ final class DictationService: ObservableObject {
         try session.setActive(true)
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0), block: Self.tap(feed))
+        input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0), block: Self.tap(feed, recording))
         engine.prepare()
         try engine.start()
         micOn = true
     }
 
     /// Built off the main actor: the block runs on the audio thread.
-    nonisolated private static func tap(_ feed: Feed) -> AVAudioNodeTapBlock { { buffer, _ in feed.push(buffer) } }
+    nonisolated private static func tap(_ feed: Feed, _ recording: Feed) -> AVAudioNodeTapBlock {
+        { buffer, _ in feed.push(buffer); recording.push(buffer) }
+    }
 
     /// The heartbeat and the keyboards' pings, while a dictation runs.
     private func keepAlive() {
@@ -155,6 +196,7 @@ final class DictationService: ObservableObject {
 
     private func tick() {
         guard let s = state, warm else { return }
+        if let loud = audio.loudAt, loud > heardAt { heardAt = loud }   // #2413: no preview words without Apple's
         if s.phase == .listening, Date().timeIntervalSince(heardAt) >= Dictation.quiet {
             Task { await finish(cancel: false) }
         }
@@ -166,27 +208,47 @@ final class DictationService: ObservableObject {
     /// once its last phrase is read (the session keeps Prosper awake in the background till then).
     /// The next dictation opens Prosper again.
     private func finish(cancel: Bool) async {
-        guard #available(iOS 26, *), let t = transcription as? Transcription else {
-            if var s = state, s.stopPreparing() { micOff(); write(s) }
+        let t: AnyObject? = transcription
+        let recorded = engineChoice != .apple && (state?.phase == .listening || state?.phase == .finishing)
+        guard #available(iOS 26, *), t != nil || recorded else {
+            // #2413: ✕ while Parakeet transcribes drops its text.
+            if var s = state, s.stopPreparing() || (cancel && s.dropTranscribing()) { micOff(); write(s) }
             return
         }
         transcription = nil
+        engineChoice = .apple
+        recording.detach()
         let id = state?.id
         if cancel { micOff() } else { feed.detach(); update { $0.phase = .finishing } }
-        await t.halt(cancel: cancel)
+        if let t = t as? Transcription { await t.halt(cancel: cancel) }
         if !cancel, state?.id == id { micOff() }   // not a newer dictation's mic
         guard state?.id == id, state?.phase == .listening || state?.phase == .finishing else { return }
-        update { s in
-            if !cancel, !s.tail.isEmpty { s.phrases.append(s.tail) }   // no final came: the tail as heard
-            s.tail = ""
-            s.phase = .ended
+        guard !cancel, recorded else {
+            return update { s in
+                if !cancel, !s.tail.isEmpty { s.phrases.append(s.tail) }   // no final came: the tail as heard
+                s.tail = ""
+                s.phase = .ended
+            }
         }
+        // #2413: Parakeet's text of the whole recording replaces the preview; the heartbeat goes
+        // on meanwhile, so the keyboard waits for it, and ✕ still drops it.
+        update { $0.phase = .transcribing }
+        keepAlive()
+        let text = try? await ParakeetModel.shared.transcribe(audio.take())
+        guard state?.id == id, state?.phase == .transcribing else { return }
+        micOff()
+        update { $0.settle(text) }
     }
 
     private func heard(_ text: String, final: Bool) {
         guard let s = state, s.phase == .listening || s.phase == .finishing else { return }
         heardAt = Date()
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if engineChoice != .apple {   // #2413: a preview only, never typed
+            if final { held = (held + " " + words).trimmingCharacters(in: .whitespaces) }
+            let shown = final ? held : (held + " " + words).trimmingCharacters(in: .whitespaces)
+            return update { $0.tail = shown }
+        }
         update { s in
             if final {
                 if !words.isEmpty { s.phrases.append(words) }
@@ -225,6 +287,7 @@ final class DictationService: ObservableObject {
     /// the next one's.
     private func halt() {
         feed.detach()
+        recording.detach()
         if #available(iOS 26, *), let t = transcription as? Transcription { Task { await t.halt(cancel: true) } }
         transcription = nil
     }
@@ -236,6 +299,7 @@ final class DictationService: ObservableObject {
     }
 
     private func write(_ s: Dictation.State) {
+        if !s.isRunning { ParakeetModel.shared.dictationEnded() }   // #2413: its idle release
         state = s
         store?.state = s
         DarwinPings.post(.changed)
@@ -251,6 +315,55 @@ extension Dictation.State {
         phase = .ended
         return true
     }
+
+    /// #2413: ✕ while Parakeet transcribes: nothing goes in. False in any other phase.
+    mutating func dropTranscribing() -> Bool {
+        guard phase == .transcribing else { return false }
+        tail = ""
+        phase = .ended
+        return true
+    }
+
+    /// #2413: Parakeet's text of the whole recording in place of the preview (`tail`), as one
+    /// phrase; nil when it failed, so the preview goes in as heard, as without Parakeet, and
+    /// with no preview, nothing and a note the keyboard shows.
+    mutating func settle(_ text: String?) {
+        let final = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? tail
+        if !final.isEmpty { phrases.append(final) }
+        tail = ""
+        phase = .ended
+        if text == nil, final.isEmpty {
+            phase = .off
+            note = "The speech model didn't load — tap the mic to try again"
+        }
+    }
+}
+
+/// #2413: the whole dictation at 16 kHz mono, as Parakeet takes it, and when it was last loud
+/// (the stop on silence has no preview words to go by without Apple's).
+private final class Recording: @unchecked Sendable {
+    static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+    /// About -40 dBFS: speech near the phone, not a quiet room.
+    private static let loud: Float = 0.01
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var lastLoud: Date?
+
+    var loudAt: Date? { lock.withLock { lastLoud } }
+
+    func reset() { lock.withLock { samples = []; lastLoud = nil } }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard let data = buffer.floatChannelData?[0] else { return }
+        let chunk = UnsafeBufferPointer(start: data, count: Int(buffer.frameLength))
+        let rms = chunk.isEmpty ? 0 : (chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count)).squareRoot()
+        lock.withLock {
+            samples.append(contentsOf: chunk)
+            if rms >= Self.loud { lastLoud = Date() }
+        }
+    }
+
+    func take() -> [Float] { lock.withLock { defer { samples = [] }; return samples } }
 }
 
 /// The mic tap's side, on the audio thread: buffers go on only while a dictation listens,
@@ -377,7 +490,7 @@ struct DictationScreen: View {
                 case .preparing?:
                     Label("Getting the mic ready…", systemImage: "mic")
                         .font(.title2.weight(.semibold))
-                case .listening?, .finishing?:
+                case .listening?, .finishing?, .transcribing?:
                     Label("Listening — now go back", systemImage: "mic.fill")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(.red)

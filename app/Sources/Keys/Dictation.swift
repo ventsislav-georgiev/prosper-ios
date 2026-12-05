@@ -5,7 +5,7 @@ import UIKit
 /// foreground and keeps it on in the background till Done or ✕ (`DictationService`). Back in the host,
 /// the keyboard drives it over the App Group: its `Request` file and Darwin pings one way,
 /// the app's `State` file (a heartbeat, the finished phrases, the unfinished tail) and a
-/// `changed` ping the other. English only, on both keyboards: Apple has no Bulgarian engine.
+/// `changed` ping the other. Apple's English, or Parakeet's 25 languages once downloaded (#2413).
 enum Dictation {
     enum Ping: String, CaseIterable {
         case start, stop, cancel, changed
@@ -36,6 +36,9 @@ enum Dictation {
         enum Phase: String, Codable {
             /// Permissions, the model, the mic: on its way to `listening`.
             case preparing, listening, finishing
+            /// #2413: the mic off, Parakeet turning the whole recording into the text that
+            /// replaces the preview; Done waits for it past `finishLimit`.
+            case transcribing
             /// `id` is over at Done or ✕ (the app's own on silence too), the mic off (#2412).
             case ended
             /// The mic is off: Stop, a call or Siri (`note`).
@@ -247,7 +250,7 @@ final class DictationClient {
         case .listening:
             if let s { strip = .listening(s.tail) } else { end() }   // another request took the mic
         case .finishing(let shown):
-            if t.timeIntervalSince(since) > Dictation.finishLimit {
+            if t.timeIntervalSince(since) > Dictation.finishLimit, s?.phase != .transcribing {   // #2413
                 if !shown.isEmpty { insert(shown) }
                 end(cleaning: clean())
             } else if let s, !s.tail.isEmpty {

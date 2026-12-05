@@ -2,7 +2,8 @@ name: Prosper
 options:
   bundleIdPrefix: eu.illegible
   deploymentTarget:
-    iOS: "16.0"
+    # FluidAudio (#2413) needs iOS 17.
+    iOS: "17.0"
 # Project-wide so the app and the keyboards always carry the same version: App Store
 # validation rejects an extension whose version drifts from its container.
 settings:
@@ -15,6 +16,10 @@ packages:
     # Pinned: a release build should not pick up whatever landed on upstream main
     # since the last one (a build plugin did, and broke CI). Bump on purpose.
     exactVersion: 1.20.0
+  # #2413: Parakeet speech-to-text on the Neural Engine (ParakeetModel), the app only.
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.5
 schemes:
   Prosper:
     build:
@@ -34,6 +39,7 @@ targets:
         excludes: ["**/.omc/**"]
     dependencies:
       - package: SwiftTerm
+      - package: FluidAudio
       # Live Activities need a widget extension to draw them (Dynamic Island + Lock
       # Screen). Catalyst has no Live Activities, so the extension compiles to a stub
       # there (see Widgets/ProsperWidgets.swift), and is an iPhone-only dependency like
@@ -93,7 +99,7 @@ targets:
   ProsperWidgets:
     type: app-extension
     platform: iOS
-    deploymentTarget: "16.2"
+    deploymentTarget: "17.0"
     sources:
       - path: Widgets
       - path: Sources/Shared

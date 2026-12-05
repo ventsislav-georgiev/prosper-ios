@@ -126,6 +126,7 @@ struct SettingsView: View {
     /// A new preview each time the list shows again: a page under it may have changed the keys.
     @State private var previewID = UUID()
     @ObservedObject private var dictation = DictationService.shared
+    @ObservedObject private var parakeet = ParakeetModel.shared   // #2413
     @AppStorage(AgentCommand.key) private var agentCommand = ""
     @AppStorage(DchSession.sidekickKey) private var sidekickPattern = DchSession.sidekickDefault
     @AppStorage(SidekickSync.groupsKey) private var groupsData: Data?   // #1769
@@ -400,10 +401,11 @@ struct SettingsView: View {
                     Button("Stop the Mic", role: .destructive) { dictation.stop() }
                 }
                 if #available(iOS 26, *) { Toggle("Clean Up Dictation", isOn: $cleansDictation) }   // #612
+                SpeechModelRow(model: parakeet)   // #2413
             } header: {
                 Text("Dictation")
             } footer: {
-                Text("Add Dictate to the System Keyboard Toolbar, then tap it in any app to type what you say, in English. Each tap opens Prosper to turn the mic on; tap ◀ to go back and keep talking. Done or ✕ turns the mic off. Needs Full Access and iOS 26.\n\nClean Up Dictation: when you tap Done, Apple Intelligence on this iPhone fixes the punctuation, capitals and misheard words and drops fillers like “um”, keeping your words. If you edit the text before it finishes, your text stays as you said it. Needs Apple Intelligence.")
+                Text("Add Dictate to the System Keyboard Toolbar, then tap it in any app to type what you say: in English, or in any of 25 languages, Bulgarian among them, once the speech model is on this iPhone. Each tap opens Prosper to turn the mic on; tap ◀ to go back and keep talking. Done or ✕ turns the mic off. Needs Full Access and iOS 26.\n\nClean Up Dictation: when you tap Done, Apple Intelligence on this iPhone fixes the punctuation, capitals and misheard words and drops fillers like “um”, keeping your words. If you edit the text before it finishes, your text stays as you said it. Needs Apple Intelligence.\n\nSpeech model: NVIDIA Parakeet TDT 0.6B v3, post-trained by Moondream, Core ML by FluidInference, under CC BY 4.0; run with FluidAudio, under the Apache License 2.0.")
             }
             #endif
 
@@ -851,5 +853,38 @@ struct DeleteAccountSheet: View {
             }
         }
         .interactiveDismissDisabled(busy)
+    }
+}
+
+/// #2413: Settings › Dictation's Parakeet row: download (progress, cancel), delete, its size.
+private struct SpeechModelRow: View {
+    @ObservedObject var model: ParakeetModel
+
+    var body: some View {
+        LabeledContent("Speech model", value: "Parakeet (25 languages, ~600 MB)")
+        switch model.phase {
+        case .absent:
+            download
+        case .downloading(let done):
+            ProgressView(value: done) { Text("Downloading… \(Int(done * 100))%") }
+            Button("Cancel Download", role: .cancel) { model.cancelDownload() }
+        case .downloaded, .loading, .ready, .failed:
+            if case .failed(let why) = model.phase { Text(why).font(.footnote).foregroundStyle(.red) }
+            if model.phase == .loading { Text("Getting it ready…").foregroundStyle(.secondary) }
+            if ParakeetModel.isDownloaded() {
+                LabeledContent("On This iPhone", value: ByteCountFormatter.string(fromByteCount: model.sizeOnDisk, countStyle: .file))
+            } else {
+                download
+            }
+            Button("Delete Speech Model", role: .destructive) { model.delete() }
+        }
+    }
+
+    /// shortcut: a foreground URLSession, cut when Prosper leaves the foreground; a background
+    /// URLSession if users hit it (#2413).
+    @ViewBuilder private var download: some View {
+        Button("Download") { model.download() }
+        Text("Downloads over Wi-Fi or cellular data. Keep Prosper open until it finishes.")
+            .font(.footnote).foregroundStyle(.secondary)
     }
 }
