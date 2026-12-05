@@ -17,6 +17,9 @@ import Speech
 /// If Parakeet fails, the preview goes in as heard, or nothing and a note without one. Without
 /// the model it's Apple's, in English, as before.
 ///
+/// #2414: once the model is loaded, Parakeet's own live words, in any of its languages, take over
+/// the preview (`LivePreview`) and Apple's stops; till then it's as above.
+///
 /// ponytail: a fresh analyzer per dictation (the model stays loaded, `processLifetime`); keep
 /// one running between dictations if its start lag shows on a device.
 @MainActor
@@ -49,6 +52,8 @@ final class DictationService: ObservableObject {
     private let recording = Feed()
     private let audio = Recording()
     private var held = ""
+    /// #2414: Parakeet's live words once the model is ready; nil with Apple alone.
+    private var live: LivePreview?
 
     enum Engine: Equatable {
         case apple
@@ -144,6 +149,7 @@ final class DictationService: ObservableObject {
             if choice != .apple {   // #2413
                 audio.reset()
                 recording.attach(Recording.format) { [audio] in audio.append($0) }
+                live = LivePreview(ParakeetModel.shared)
             }
             if !engine.isRunning { try startMic() }
             status = nil
@@ -199,6 +205,10 @@ final class DictationService: ObservableObject {
         if let loud = audio.loudAt, loud > heardAt { heardAt = loud }   // #2413: no preview words without Apple's
         if s.phase == .listening, Date().timeIntervalSince(heardAt) >= Dictation.quiet {
             Task { await finish(cancel: false) }
+        } else if s.phase == .listening, let live,
+                  ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,   // #2414: a hot phone skips the preview; Done's pass still runs
+                  live.tick(read: { [audio] in audio.samples(from: $0) }, show: { [weak self] in self?.showLive($0, id: s.id) }) {
+            stopApple()
         }
         update { $0.heartbeat = Date() }
     }
@@ -218,6 +228,9 @@ final class DictationService: ObservableObject {
         transcription = nil
         engineChoice = .apple
         recording.detach()
+        let preview = live
+        live = nil
+        preview?.stop()
         let id = state?.id
         if cancel { micOff() } else { feed.detach(); update { $0.phase = .finishing } }
         if let t = t as? Transcription { await t.halt(cancel: cancel) }
@@ -234,10 +247,24 @@ final class DictationService: ObservableObject {
         // on meanwhile, so the keyboard waits for it, and ✕ still drops it.
         update { $0.phase = .transcribing }
         keepAlive()
+        await preview?.settled()   // #2414: never two passes at once
         let text = try? await ParakeetModel.shared.transcribe(audio.take())
         guard state?.id == id, state?.phase == .transcribing else { return }
         micOff()
         update { $0.settle(text) }
+    }
+
+    /// #2414: Parakeet previews now: Apple's English preview off for this dictation.
+    private func stopApple() {
+        guard transcription != nil else { return }
+        feed.detach()
+        if #available(iOS 26, *), let t = transcription as? Transcription { Task { await t.halt(cancel: true) } }
+        transcription = nil
+    }
+
+    private func showLive(_ text: String, id: UUID?) {
+        guard state?.id == id else { return }
+        update { $0.preview(text) }
     }
 
     private func heard(_ text: String, final: Bool) {
@@ -290,6 +317,8 @@ final class DictationService: ObservableObject {
         recording.detach()
         if #available(iOS 26, *), let t = transcription as? Transcription { Task { await t.halt(cancel: true) } }
         transcription = nil
+        live?.stop()   // #2414
+        live = nil
     }
 
     private func update(_ change: (inout Dictation.State) -> Void) {
@@ -362,6 +391,9 @@ private final class Recording: @unchecked Sendable {
             if rms >= Self.loud { lastLoud = Date() }
         }
     }
+
+    /// #2414: the samples from `offset` on, kept for the final pass.
+    func samples(from offset: Int) -> [Float] { lock.withLock { offset < samples.count ? Array(samples[offset...]) : [] } }
 
     func take() -> [Float] { lock.withLock { defer { samples = [] }; return samples } }
 }
@@ -537,5 +569,88 @@ struct DictationScreen: View {
             .navigationTitle("Dictation")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+}
+
+/// #2414: what the live preview transcribes with; `ParakeetModel` in the app, a fake in tests.
+@MainActor
+protocol PreviewTranscriber: AnyObject {
+    var isReady: Bool { get }
+    func transcribe(_ samples: [Float]) async throws -> String
+}
+
+extension ParakeetModel: PreviewTranscriber {
+    var isReady: Bool { phase == .ready }
+}
+
+/// #2414: Parakeet's live words while a dictation listens, in any of its languages. Each tick
+/// (the heartbeat, about 1 s) re-transcribes the audio since the last commit, one pass at a time:
+/// a tick while one runs is skipped. Once that span reaches `window` its text is committed and
+/// the next span starts after it, so a tick costs at most `window` of audio, however long the
+/// dictation. Only a preview: the whole recording's pass at Done replaces it.
+/// shortcut: a commit cuts at a fixed length, maybe mid-word (the final pass mends it); cut at a
+/// quiet stretch if the preview's seams show.
+@MainActor
+final class LivePreview {
+    nonisolated static let window = 20 * 16_000   // 20 s at 16 kHz
+    private let transcriber: PreviewTranscriber
+    private let window: Int
+    private var committed = ""
+    private var committedTo = 0
+    private var stopped = false
+    private(set) var pass: Task<Void, Never>?
+
+    init(_ transcriber: PreviewTranscriber, window: Int = LivePreview.window) {
+        self.transcriber = transcriber
+        self.window = window
+    }
+
+    var busy: Bool { pass != nil }
+
+    /// A pass over `read(offset)`, the samples from `offset` on, its text (committed words first)
+    /// handed to `show`. False, nothing run: stopped, the model not ready, or a pass running.
+    @discardableResult
+    func tick(read: (Int) -> [Float], show: @escaping (String) -> Void) -> Bool {
+        guard !stopped, transcriber.isReady, pass == nil else { return false }
+        let from = committedTo
+        let samples = read(from)
+        guard !samples.isEmpty else { return false }
+        pass = Task { [weak self, transcriber, window] in
+            let text = (try? await transcriber.transcribe(samples)) ?? ""
+            guard let self else { return }
+            self.pass = nil
+            guard !self.stopped, !Task.isCancelled else { return }
+            if samples.count >= window, self.committedTo == from {
+                self.committed = Self.join(self.committed, text)
+                self.committedTo = from + samples.count
+                show(self.committed)
+            } else {
+                show(Self.join(self.committed, text))
+            }
+        }
+        return true
+    }
+
+    /// Done or ✕: no more ticks, no more `show`.
+    func stop() {
+        stopped = true
+        pass?.cancel()
+    }
+
+    /// Once a running pass is over, so the final pass never runs beside it.
+    func settled() async {
+        await pass?.value
+    }
+
+    private static func join(_ a: String, _ b: String) -> String {
+        (a + " " + b).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension Dictation.State {
+    /// #2414: Parakeet's live words: the strip's `tail` while listening, never `phrases`.
+    mutating func preview(_ text: String) {
+        guard phase == .listening else { return }
+        tail = text
     }
 }

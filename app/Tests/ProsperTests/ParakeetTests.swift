@@ -221,3 +221,96 @@ final class ParakeetTests: XCTestCase {
         XCTAssertEqual(c.strip, .idle)
     }
 }
+
+// MARK: #2414 live preview
+
+/// A transcriber that answers only when told: its calls counted, each answering "w<count of samples>".
+@MainActor
+private final class FakeTranscriber: PreviewTranscriber {
+    var isReady = true
+    private(set) var calls: [Int] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func transcribe(_ samples: [Float]) async throws -> String {
+        calls.append(samples.count)
+        await withCheckedContinuation { waiting.append($0) }
+        return "w\(samples.count)"
+    }
+
+    /// Lets the waiting pass answer, then lets its task run.
+    func answer() async {
+        while waiting.isEmpty { await Task.yield() }
+        waiting.removeFirst().resume()
+        for _ in 0..<5 { await Task.yield() }
+    }
+}
+
+extension ParakeetTests {
+    /// One pass at a time, nothing before the model is ready, nothing after Done or ✕.
+    func testLivePreviewTicksSkipWhileBusyAndStop() async {
+        let fake = FakeTranscriber()
+        let live = LivePreview(fake, window: 100)
+        var audio = [Float](repeating: 0, count: 10)
+        var shown: [String] = []
+        let read: (Int) -> [Float] = { Array(audio[min($0, audio.count)...]) }
+
+        fake.isReady = false
+        XCTAssertFalse(live.tick(read: read) { shown.append($0) }, "no work while the model loads")
+        fake.isReady = true
+        XCTAssertTrue(live.tick(read: read) { shown.append($0) })
+        audio += [Float](repeating: 0, count: 10)
+        XCTAssertFalse(live.tick(read: read) { shown.append($0) }, "skipped: a pass runs")
+        await fake.answer()
+        XCTAssertEqual(shown, ["w10"])
+        XCTAssertTrue(live.tick(read: read) { shown.append($0) })
+        live.stop()   // Done or ✕ mid-pass
+        await fake.answer()
+        await live.settled()
+        XCTAssertEqual(shown, ["w10"], "a pass ending after Done shows nothing")
+        XCTAssertFalse(live.tick(read: read) { shown.append($0) })
+        XCTAssertEqual(fake.calls, [10, 20])
+    }
+
+    /// Past `window`, a span's text is committed and the next pass starts after it, so a pass
+    /// never re-reads more than the window.
+    func testLivePreviewCommitsPastTheWindow() async {
+        let fake = FakeTranscriber()
+        let live = LivePreview(fake, window: 100)
+        var audio = [Float](repeating: 0, count: 120)
+        var shown: [String] = []
+        let read: (Int) -> [Float] = { Array(audio[min($0, audio.count)...]) }
+
+        XCTAssertTrue(live.tick(read: read) { shown.append($0) })
+        await fake.answer()
+        XCTAssertEqual(shown.last, "w120")
+        audio += [Float](repeating: 0, count: 30)
+        XCTAssertTrue(live.tick(read: read) { shown.append($0) })
+        await fake.answer()
+        XCTAssertEqual(shown.last, "w120 w30", "committed words, then the live span's")
+        audio += [Float](repeating: 0, count: 50)
+        XCTAssertTrue(live.tick(read: read) { shown.append($0) })
+        await fake.answer()
+        XCTAssertEqual(shown.last, "w120 w80")
+        XCTAssertEqual(fake.calls, [120, 30, 80])
+        XCTAssertFalse(live.tick(read: { _ in [] }) { shown.append($0) }, "no new audio: no pass")
+    }
+
+    /// The preview is the strip's tail only while listening, never typed; Done's pass replaces it.
+    func testLivePreviewIsTailOnlyAndTheFinalPassReplacesIt() {
+        var s = Dictation.State(id: UUID(), phase: .listening, heartbeat: Date(), phrases: [], tail: "", note: nil)
+        s.preview("Здравей, как")
+        s.preview("Здравей, как си")
+        XCTAssertEqual(s.tail, "Здравей, как си")
+        XCTAssertEqual(s.phrases, [])
+        for phase in [Dictation.State.Phase.finishing, .transcribing, .ended, .off] {
+            var t = s
+            t.phase = phase
+            t.preview("late")
+            XCTAssertEqual(t.tail, "Здравей, как си", "\(phase): no preview after Done or ✕")
+        }
+        s.phase = .transcribing
+        s.settle("Здравей, как си?")
+        XCTAssertEqual(s.phrases, ["Здравей, как си?"])
+        XCTAssertEqual(s.tail, "")
+    }
+}
