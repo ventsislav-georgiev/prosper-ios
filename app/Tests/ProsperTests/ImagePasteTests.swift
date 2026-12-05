@@ -914,7 +914,8 @@ final class ImagePasteTests: XCTestCase {
         vc.view.layoutIfNeeded()
         XCTAssertFalse(strip.isHidden)
         XCTAssertEqual(strip.frame, bar.frame, "over the bar: no mic cap, edge to edge")
-        // A bar with the mic cap (#654): the strip stops short of it, so its tap still stops.
+        // #2412: with the mic cap too, the strip covers the whole bar, the cap under it: the
+        // words get the bar's width, and the strip's Done is the cap's tap.
         let saved = Shortcuts.shared().string(forKey: Shortcuts.storageKey)
         defer {
             if let saved { Shortcuts.shared().set(saved, forKey: Shortcuts.storageKey) }
@@ -926,53 +927,19 @@ final class ImagePasteTests: XCTestCase {
         vc.view.layoutIfNeeded()
         let mic = try XCTUnwrap(bar.capByID[Shortcuts.dictate.id])
         let micFrame = mic.convert(mic.bounds, to: vc.view)
-        XCTAssertEqual(strip.frame.minX, bar.frame.minX)
-        XCTAssertEqual(strip.frame.height, bar.frame.height)
-        XCTAssertEqual(strip.frame.maxX, micFrame.minX - 6, accuracy: 0.5, "up to the mic cap, still tappable")
-        XCTAssertNil(strip.hitTest(vc.view.convert(CGPoint(x: micFrame.midX, y: micFrame.midY), to: strip), with: nil))
+        XCTAssertEqual(strip.frame, bar.frame)
+        XCTAssertNotNil(strip.hitTest(vc.view.convert(CGPoint(x: micFrame.midX, y: micFrame.midY), to: strip), with: nil))
         XCTAssertEqual(strip.label.text, "Starting the mic…", "taken up, not opening Prosper")
-        // The mic cap first (#654): the strip takes the wider side, after the cap, not 0 pt.
-        Shortcuts.save([Shortcuts.dictate, try catalogKey("esc"), try catalogKey("tab")])
-        bar.reload()
-        vc.view.setNeedsLayout()
-        vc.view.layoutIfNeeded()
-        let lead = try XCTUnwrap(bar.capByID[Shortcuts.dictate.id])
-        let leadFrame = lead.convert(lead.bounds, to: vc.view)
-        XCTAssertLessThan(leadFrame.midX, bar.frame.midX, "the cap leads")
-        XCTAssertEqual(strip.frame.minX, leadFrame.maxX + 6, accuracy: 0.5, "after the mic cap")
-        XCTAssertEqual(strip.frame.maxX, bar.frame.maxX, accuracy: 0.5)
-        XCTAssertGreaterThan(strip.frame.width, strip.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width,
-                             "wide enough for its controls")
-        XCTAssertNil(strip.hitTest(vc.view.convert(CGPoint(x: leadFrame.midX, y: leadFrame.midY), to: strip), with: nil))
-        XCTAssertEqual(strip.label.text, "Starting the mic…")
-        // #971: a long bar scrolled so the mic cap is cut by the bar's trailing edge. What
-        // shows of it stays clear of the strip, and its tap below is Done.
-        let rest = Shortcuts.Bar.terminal.catalog.filter { $0.id != Shortcuts.dictate.id }
-        Shortcuts.save(Array(rest.prefix(rest.count / 2)) + [Shortcuts.dictate] + rest.dropFirst(rest.count / 2))
-        bar.reload()
-        vc.view.setNeedsLayout()
-        vc.view.layoutIfNeeded()
-        let cut = try XCTUnwrap(bar.capByID[Shortcuts.dictate.id] as? UIControl)
-        let scroll = try XCTUnwrap(cut.superview?.superview?.superview as? UIScrollView)
-        scroll.contentOffset.x = cut.convert(cut.bounds, to: scroll).midX - scroll.bounds.width + 1
-        vc.view.setNeedsLayout()
-        vc.view.layoutIfNeeded()
-        let cutFrame = cut.convert(cut.bounds, to: vc.view)
-        let shown = cutFrame.intersection(bar.frame)
-        XCTAssertLessThan(bar.frame.maxX, cutFrame.maxX, "the cap runs past the bar's end")
-        XCTAssertGreaterThan(shown.width, 10, "half of it shows")
-        XCTAssertEqual(strip.frame.maxX, cutFrame.minX - 6, accuracy: 0.5, "up to the cut cap, still tappable")
-        XCTAssertNil(strip.hitTest(vc.view.convert(CGPoint(x: shown.midX, y: shown.midY), to: strip), with: nil))
         app(id, .listening, ["Hello there."], tail: "how")
         c.sync()
         XCTAssertEqual(strip.label.text, "how")
         app(id, .listening, ["Hello there.", "How are you?\nls", "Fine."], tail: "bye")
         c.sync()
         XCTAssertEqual(spy.sent, [paste("Hello there."), paste(" How are you? ls Fine.")])
-        cut.sendActions(for: .touchUpInside)   // #971: the cut cap's own tap
-        XCTAssertEqual(pings, [.stop], "the key again: Done")
+        strip.doneButton.sendActions(for: .touchUpInside)
+        XCTAssertEqual(pings, [.stop], "Done")
         XCTAssertEqual(strip.label.text, "bye…")
-        app(id, .ready, ["Hello there.", "How are you?\nls", "Fine.", "Bye."])
+        app(id, .ended, ["Hello there.", "How are you?\nls", "Fine.", "Bye."])
         c.sync()
         XCTAssertEqual(spy.sent.last, paste(" Bye."), "Done: the final goes in")
         XCTAssertTrue(strip.isHidden)
@@ -1001,7 +968,7 @@ final class ImagePasteTests: XCTestCase {
         let note = vc.view.subviews.flatMap(\.subviews).compactMap { ($0 as? UILabel)?.text }.first { $0.hasPrefix("Microphone") }
         XCTAssertNotNil(note, "the service's note")
 
-        app(nil, .ready)
+        app(nil, .listening)
         bar.onKey?(key)
         app(try XCTUnwrap(store.request?.id), .listening, tail: "x")
         c.sync()

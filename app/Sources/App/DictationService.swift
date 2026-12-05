@@ -5,8 +5,9 @@ import Speech
 /// Prosper's side of the keyboards' speech-to-text (#598). A keyboard can't record, and an app
 /// can start the mic only in the foreground, so the keyboard's mic key opens Prosper
 /// (`prosper://dictate?id=`): it starts the mic here, keeps it running in the background
-/// (`UIBackgroundModes` audio) for the ready period after the last dictation, with the orange
-/// dot showing, and the keyboard drives it over the App Group (`Dictation`). Apple's engine,
+/// (`UIBackgroundModes` audio) while the dictation runs, and the keyboard drives it over the
+/// App Group (`Dictation`). Done and ✕ turn the mic off (#2412): a live session keeps the
+/// orange dot and mutes the keys' haptics. Apple's engine,
 /// on the device, in English: `SpeechTranscriber`, or `DictationTranscriber` where the
 /// hardware lacks it. A call, Siri or a route change ends it; the next tap opens Prosper again.
 ///
@@ -22,19 +23,17 @@ final class DictationService: ObservableObject {
     @Published private(set) var state: Dictation.State?
     /// Permissions and the model's download, while they hold up the start.
     @Published private(set) var status: String?
-    /// #656: the engine runs. A Done or ✕ while preparing writes `.ready` before the mic is
-    /// on (the keyboards key off that), so the screen waits for this to say so.
-    @Published private(set) var micOn = false
+    /// The engine runs.
+    private var micOn = false
 
-    var warm: Bool { state.map { $0.phase != .off } ?? false }
+    /// A dictation runs: preparing, listening or finishing.
+    var warm: Bool { state?.isRunning ?? false }
 
     private let store = Dictation.Store.shared()
     private let engine = AVAudioEngine()
     private let feed = Feed()
     private var pings: DarwinPings?
     private var beat: Timer?
-    /// The ready period counts from the last dictation's end, or the mic's start.
-    private var lastUse = Date()
     private var heardAt = Date()
     /// The running `Transcription` (iOS 26).
     private var transcription: AnyObject?
@@ -53,6 +52,7 @@ final class DictationService: ObservableObject {
             // restart it in the foreground if that bites.
             Task { @MainActor in
                 let me = DictationService.shared
+                guard me.micOn else { return }   // #2412: our own stop at Done or ✕
                 me.micOn = me.engine.isRunning
                 if !me.engine.isRunning, me.state?.phase != .preparing { me.end("The audio route changed — tap the mic to start again") }
             }
@@ -105,10 +105,9 @@ final class DictationService: ObservableObject {
             let t = try await Transcription.start(feed: feed, status: { [weak self] in self?.status = $0 },
                                                   heard: { [weak self] in self?.heard($0, final: $1) })
             transcription = t
-            guard state?.id == id, warm else { return halt() }   // ended or replaced meanwhile
+            guard state?.id == id, warm else { return halt() }   // ended (Done or ✕ too) or replaced meanwhile
             if !engine.isRunning { try startMic() }
             status = nil
-            guard state?.phase == .preparing else { return halt() }   // Done or ✕ meanwhile: the mic ready, not listening
             heardAt = Date()
             update { $0.phase = .listening }
         } catch {
@@ -127,13 +126,12 @@ final class DictationService: ObservableObject {
         engine.prepare()
         try engine.start()
         micOn = true
-        lastUse = Date()
     }
 
     /// Built off the main actor: the block runs on the audio thread.
     nonisolated private static func tap(_ feed: Feed) -> AVAudioNodeTapBlock { { buffer, _ in feed.push(buffer) } }
 
-    /// The heartbeat, the ready period, and the keyboards' pings, while the mic is on.
+    /// The heartbeat and the keyboards' pings, while a dictation runs.
     private func keepAlive() {
         if pings == nil {
             pings = DarwinPings([.start, .stop, .cancel]) { [weak self] in self?.ping($0) }
@@ -156,34 +154,33 @@ final class DictationService: ObservableObject {
     }
 
     private func tick() {
-        guard let s = state, s.phase != .off else { return }
-        let period = Dictation.ReadyPeriod.stored()
+        guard let s = state, warm else { return }
         if s.phase == .listening, Date().timeIntervalSince(heardAt) >= Dictation.quiet {
             Task { await finish(cancel: false) }
-        } else if s.phase == .ready, period.expired(since: lastUse, now: Date()) {
-            return end(nil)
         }
         update { $0.heartbeat = Date() }
     }
 
-    /// Done (the last phrase finalized and kept) or ✕ (the tail dropped); the mic stays ready.
+    /// Done (the last phrase finalized and kept) or ✕ (the tail dropped). #2412: then the mic and
+    /// the audio session off, the orange dot gone and the keys' haptics back; ✕'s at once, Done's
+    /// once its last phrase is read (the session keeps Prosper awake in the background till then).
+    /// The next dictation opens Prosper again.
     private func finish(cancel: Bool) async {
         guard #available(iOS 26, *), let t = transcription as? Transcription else {
-            if var s = state, s.stopPreparing() { write(s); lastUse = Date() }
+            if var s = state, s.stopPreparing() { micOff(); write(s) }
             return
         }
         transcription = nil
-        feed.detach()
         let id = state?.id
-        if !cancel { update { $0.phase = .finishing } }
+        if cancel { micOff() } else { feed.detach(); update { $0.phase = .finishing } }
         await t.halt(cancel: cancel)
+        if !cancel, state?.id == id { micOff() }   // not a newer dictation's mic
         guard state?.id == id, state?.phase == .listening || state?.phase == .finishing else { return }
         update { s in
             if !cancel, !s.tail.isEmpty { s.phrases.append(s.tail) }   // no final came: the tail as heard
             s.tail = ""
-            s.phase = .ready
+            s.phase = .ended
         }
-        lastUse = Date()
     }
 
     private func heard(_ text: String, final: Bool) {
@@ -203,6 +200,16 @@ final class DictationService: ObservableObject {
     /// The mic off, the session given back, the keyboards told (`note`, the reason shown).
     func end(_ note: String?) {
         guard warm else { return }
+        micOff()
+        update { s in
+            s.phase = .off
+            s.tail = ""
+            s.note = note
+        }
+    }
+
+    /// The engine stopped, its tap gone, the session given back; no heartbeat, no pings.
+    private func micOff() {
         halt()
         if engine.isRunning { engine.stop() }
         micOn = false
@@ -212,11 +219,6 @@ final class DictationService: ObservableObject {
         beat = nil
         pings = nil
         status = nil
-        update { s in
-            s.phase = .off
-            s.tail = ""
-            s.note = note
-        }
     }
 
     /// The running dictation dropped: its input cut here, at once, so a late stop never cuts
@@ -240,32 +242,13 @@ final class DictationService: ObservableObject {
     }
 }
 
-extension Dictation {
-    /// How long Prosper keeps the mic ready after the last dictation (Settings › Dictation).
-    enum ReadyPeriod: Int, CaseIterable, Identifiable {
-        case two = 2, ten = 10, thirty = 30, untilStopped = 0
-        static let key = "dictation.readyMinutes"
-        var id: Int { rawValue }
-
-        /// The stored choice; absent or unknown reads as `.ten`, the Settings default.
-        static func stored(in defaults: UserDefaults = .standard) -> ReadyPeriod {
-            (defaults.object(forKey: key) as? Int).flatMap(ReadyPeriod.init) ?? .ten
-        }
-        var title: String { self == .untilStopped ? "Until Stopped" : "\(rawValue) min" }
-
-        func expired(since: Date, now: Date) -> Bool {
-            self != .untilStopped && now.timeIntervalSince(since) >= TimeInterval(rawValue) * 60
-        }
-    }
-}
-
 extension Dictation.State {
-    /// Done or ✕ before it listens (nothing transcribing yet): `id` over there, the mic left
-    /// ready as after a Done, and `begin`, no longer preparing, doesn't go on to listen.
-    /// False, nothing changed, in any other phase.
+    /// Done or ✕ before it listens (nothing transcribing yet): `id` over there, and `begin`,
+    /// no longer running, never turns the mic on (#2412). False, nothing changed, in any
+    /// other phase.
     mutating func stopPreparing() -> Bool {
         guard phase == .preparing else { return false }
-        phase = .ready
+        phase = .ended
         return true
     }
 }
@@ -390,7 +373,7 @@ struct DictationScreen: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                switch Self.shown(service.state?.phase, micOn: service.micOn) {
+                switch service.state?.phase {
                 case .preparing?:
                     Label("Getting the mic ready…", systemImage: "mic")
                         .font(.title2.weight(.semibold))
@@ -400,12 +383,7 @@ struct DictationScreen: View {
                         .foregroundStyle(.red)
                     Text("Keep talking: the Prosper keyboard types what you say.")
                         .foregroundStyle(.secondary)
-                case .ready?:
-                    Label("The mic is ready", systemImage: "mic")
-                        .font(.title2.weight(.semibold))
-                    Text("Tap the Prosper keyboard's mic in any app to dictate. Settings › Dictation sets how long the mic stays ready.")
-                        .foregroundStyle(.secondary)
-                case .off?, nil:
+                case .ended?, .off?, nil:
                     Label("The mic is off", systemImage: "mic.slash")
                         .font(.title2.weight(.semibold))
                     if let note = service.state?.note { Text(note).foregroundStyle(.secondary) }
@@ -446,11 +424,5 @@ struct DictationScreen: View {
             .navigationTitle("Dictation")
             .navigationBarTitleDisplayMode(.inline)
         }
-    }
-
-    /// #656: the phase the screen shows: ready only once the mic is on, until then still
-    /// getting ready (a Done or ✕ under a permission alert writes `.ready` early).
-    static func shown(_ phase: Dictation.State.Phase?, micOn: Bool) -> Dictation.State.Phase? {
-        phase == .ready && !micOn ? .preparing : phase
     }
 }

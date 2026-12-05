@@ -2,7 +2,7 @@ import UIKit
 
 /// Speech-to-text from the system keyboards' toolbar (#598). A keyboard has no microphone,
 /// so its mic key hops to Prosper (`prosper://dictate?id=`), which starts the mic in the
-/// foreground and keeps it ready in the background (`DictationService`). Back in the host,
+/// foreground and keeps it on in the background till Done or ✕ (`DictationService`). Back in the host,
 /// the keyboard drives it over the App Group: its `Request` file and Darwin pings one way,
 /// the app's `State` file (a heartbeat, the finished phrases, the unfinished tail) and a
 /// `changed` ping the other. English only, on both keyboards: Apple has no Bulgarian engine.
@@ -12,7 +12,7 @@ enum Dictation {
         var name: String { "eu.illegible.prosperios.dictation." + rawValue }
     }
 
-    /// The app writes its state every second while the mic is ready; older than this, it's gone.
+    /// The app writes its state every second while a dictation runs; older than this, it's gone.
     static let stale: TimeInterval = 3
     /// A warm start the app hasn't taken up by then: it's gone after all, so the key hops.
     static let ackLimit: TimeInterval = 1.5
@@ -36,9 +36,9 @@ enum Dictation {
         enum Phase: String, Codable {
             /// Permissions, the model, the mic: on its way to `listening`.
             case preparing, listening, finishing
-            /// `id` is over; the mic stays ready for the next.
-            case ready
-            /// The mic is off: the ready period ran out, Stop, a call or Siri (`note`).
+            /// `id` is over at Done or ✕ (the app's own on silence too), the mic off (#2412).
+            case ended
+            /// The mic is off: Stop, a call or Siri (`note`).
             case off
         }
         var id: UUID?
@@ -48,9 +48,12 @@ enum Dictation {
         var tail = ""
         var note: String?
 
-        /// The app is running with the mic on: a start needs no hop.
+        /// Preparing, listening or finishing: the mic on, or on its way.
+        var isRunning: Bool { phase != .ended && phase != .off }
+
+        /// The app is running a dictation with the mic on: a start needs no hop.
         func warm(at now: Date) -> Bool {
-            phase != .off && abs(now.timeIntervalSince(heartbeat)) < Dictation.stale
+            isRunning && abs(now.timeIntervalSince(heartbeat)) < Dictation.stale
         }
     }
 
@@ -227,9 +230,9 @@ final class DictationClient {
         guard request != nil else { return }
         let s = mine(), t = now()
         if let s { apply(s) }
-        let live = s.map { $0.warm(at: t) && $0.phase != .ready } ?? false
+        let live = s?.warm(at: t) ?? false
         if let s, !live {   // over: Done's end, the mic off, or the app gone
-            if s.phase != .ready {
+            if s.phase != .ended {
                 if case .finishing(let shown) = strip, !shown.isEmpty { insert(shown) }   // Done's, never finalized
                 hint(s.note ?? "The mic stopped — tap it to start again")
                 return end()
@@ -328,6 +331,9 @@ final class DictationStrip: UIView {
     let cancelButton = UIButton(configuration: .plain())
     let spinner = UIActivityIndicatorView(style: .medium)
     private let dot = UIView()
+    private let middle = UIView()
+    /// What the strip says, whole; the label shows its newest words that fit (`fit`, #2412).
+    private var text = ""
 
     init(done: @escaping () -> Void, cancel: @escaping () -> Void) {
         super.init(frame: .zero)
@@ -337,6 +343,7 @@ final class DictationStrip: UIView {
         dot.isAccessibilityElement = false
         label.font = .systemFont(ofSize: 16)
         label.lineBreakMode = .byTruncatingHead   // the latest words show
+        label.numberOfLines = 3
         doneButton.configuration?.title = "Done"
         doneButton.addAction(UIAction { _ in done() }, for: .touchUpInside)
         cancelButton.configuration?.image = UIImage(systemName: "xmark")
@@ -349,7 +356,6 @@ final class DictationStrip: UIView {
         status.spacing = 8
         status.alignment = .center
         status.translatesAutoresizingMaskIntoConstraints = false
-        let middle = UIView()
         middle.addSubview(status)
         let row = UIStackView(arrangedSubviews: [cancelButton, middle, doneButton])
         row.spacing = 4
@@ -394,13 +400,16 @@ final class DictationStrip: UIView {
         doneButton.isHidden = strip == .opening || strip == .cleaning
         cancelButton.accessibilityLabel = strip == .cleaning ? "Keep as spoken" : "Cancel dictation"
         switch strip {
-        case .idle: label.text = nil
-        case .opening: label.text = "Opening Prosper…"
-        case .starting: label.text = "Starting the mic…"
-        case .listening(let tail): label.text = tail.isEmpty ? "Listening…" : tail
-        case .finishing(let tail): label.text = tail + "…"
-        case .cleaning: label.text = "Cleaning up…"
+        case .idle: text = ""
+        case .opening: text = "Opening Prosper…"
+        case .starting: text = "Starting the mic…"
+        case .listening(let tail): text = tail.isEmpty ? "Listening…" : tail
+        case .finishing(let tail): text = tail + "…"
+        case .cleaning: text = "Cleaning up…"
         }
+        label.accessibilityLabel = text
+        fit()
+        setNeedsLayout()
         dot.isHidden = strip == .idle || strip == .opening || strip == .cleaning
         if strip == .cleaning { spinner.startAnimating() } else { spinner.stopAnimating() }
         if case .listening = strip {
@@ -418,5 +427,39 @@ final class DictationStrip: UIView {
             dot.layer.removeAnimation(forKey: "pulse")
         }
         UIAccessibility.post(notification: .layoutChanged, argument: label)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fit()
+    }
+
+    /// #2412: the words wrap to as many lines as the strip's height holds (three at most), the
+    /// newest always showing; unlaid out, the text whole.
+    private func fit() {
+        let font = label.font ?? .systemFont(ofSize: 16)
+        let width = middle.bounds.width - 30   // the dot or spinner and the gap
+        let lines = max(1, min(3, Int(bounds.height / font.lineHeight)))
+        guard width > 0 else { label.text = text; return }
+        if label.preferredMaxLayoutWidth != width { label.preferredMaxLayoutWidth = width }
+        if label.numberOfLines != lines { label.numberOfLines = lines }
+        let shown = Self.newest(text) { t in
+            (t as NSString).boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin,
+                                         attributes: [.font: font], context: nil).height <= CGFloat(lines) * font.lineHeight + 0.5
+        }
+        if label.text != shown { label.text = shown }
+    }
+
+    /// `text` whole when it fits, else "…" and its newest words that do, cut at a word (#2412).
+    /// One word too long for it all still comes back, for the label to cut at its head.
+    static func newest(_ text: String, fits: (String) -> Bool) -> String {
+        guard !fits(text) else { return text }
+        var words = text.split(whereSeparator: \.isWhitespace)[...]
+        while words.count > 1 {
+            words = words.dropFirst()
+            let t = "…" + words.joined(separator: " ")
+            if fits(t) { return t }
+        }
+        return "…" + (words.first.map(String.init) ?? "")
     }
 }

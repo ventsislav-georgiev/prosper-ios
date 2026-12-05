@@ -329,47 +329,26 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             dictation?.insert = { [weak self] in self?.dictated($0) }
             dictation?.onStrip = { [weak self] strip in
                 self?.dictationStrip.show(strip)
-                self?.view.setNeedsLayout()   // #654: `fitDictationStrip`
                 if strip == .idle { self?.lastDictated = "" }
             }
             dictation?.hint = { [weak self] in self?.showToast($0) }
         }
     }
-    /// The keyboard's strip, over the bar while dictating.
+    /// The keyboard's strip, over the whole bar while dictating, its keys too (the mic's tap is
+    /// the strip's Done): room for the words heard (#2412).
     private(set) lazy var dictationStrip: DictationStrip = {
         let strip = DictationStrip(done: { [weak self] in self?.dictation?.done() },
                                    cancel: { [weak self] in self?.dictation?.cancel() })
         strip.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(strip)
         if let bar = shortcutBar {
-            let stripLeading = strip.leadingAnchor.constraint(equalTo: bar.leadingAnchor)
-            let stripTrailing = strip.trailingAnchor.constraint(equalTo: bar.trailingAnchor)
-            (self.stripLeading, self.stripTrailing) = (stripLeading, stripTrailing)
             NSLayoutConstraint.activate([
                 strip.topAnchor.constraint(equalTo: bar.topAnchor), strip.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
-                stripLeading, stripTrailing,
+                strip.leadingAnchor.constraint(equalTo: bar.leadingAnchor), strip.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
             ])
         }
         return strip
     }()
-    /// The strip's ends: clear of the bar's mic cap, so its tap still stops (#654).
-    private var stripLeading: NSLayoutConstraint?
-    private var stripTrailing: NSLayoutConstraint?
-    /// Fits the strip to the wider side of the mic cap, less the bar's gap: after a leading
-    /// cap, before a trailing one; edge to edge with no cap. On every layout pass, so a
-    /// rotation or a bar re-split moves it too (#654).
-    private func fitDictationStrip() {
-        guard let bar = shortcutBar, let stripLeading, let stripTrailing, !dictationStrip.isHidden else { return }
-        bar.layoutIfNeeded()
-        let b = bar.bounds
-        let mic = bar.capByID[Shortcuts.dictate.id].map { $0.convert($0.bounds, to: bar) }
-        var (start, end) = (b.minX, b.maxX)
-        if let mic, b.intersects(mic) {   // #971: a cap the bar's edge cuts too
-            if b.maxX - mic.maxX > mic.minX - b.minX { start = mic.maxX + 6 } else { end = mic.minX - 6 }
-        }
-        if stripLeading.constant != start - b.minX { stripLeading.constant = start - b.minX }
-        if stripTrailing.constant != end - b.maxX { stripTrailing.constant = end - b.maxX }
-    }
     /// This dictation's last send, for the next phrase's spacing.
     private var lastDictated = ""
     /// Shows the Copy menu at a point in `tv`. Tests swap it to see when it would show.
@@ -1439,7 +1418,6 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// off the keyboard top until the keyboard next rose (#607): re-glue on every layout.
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        fitDictationStrip()
         fitBar()   // the bar's height after a turn
         if !kbAnimating { clipPartialRow() }
         guard kbOverlap > 0, let f = kbFrame else { return }

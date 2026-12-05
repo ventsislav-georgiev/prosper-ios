@@ -3,7 +3,7 @@ import UIKit
 @testable import Prosper
 
 /// The keyboards' speech-to-text (#598): the App Group files and link, the heartbeat rule, the
-/// ready period, spacing, and the keyboard's client: each phrase typed once (a reload too),
+/// mic off at Done and ✕ (#2412), the strip's words, spacing, and the keyboard's client: each phrase typed once (a reload too),
 /// the hop, Done and ✕, leaving. A throwaway directory, a fixed clock and recorded pings
 /// throughout: no mic, no permission, no URL opened.
 @MainActor
@@ -61,46 +61,24 @@ final class DictationTests: XCTestCase {
         XCTAssertNil(Dictation.id(from: try XCTUnwrap(URL(string: "other://dictate?id=\(r.id)"))))
     }
 
-    /// Warm: the app beat within `stale` and its mic is on; `off` never is.
+    /// Warm: the app beat within `stale` and a dictation runs; `ended` and `off` never are.
     func testHeartbeatFreshness() {
-        let s = Dictation.State(id: nil, phase: .ready, heartbeat: clock)
+        let s = Dictation.State(id: nil, phase: .listening, heartbeat: clock)
         XCTAssertTrue(s.warm(at: clock + 2.9))
         XCTAssertFalse(s.warm(at: clock + Dictation.stale), "stale: the app is gone")
         XCTAssertFalse(Dictation.State(id: nil, phase: .off, heartbeat: clock).warm(at: clock))
+        XCTAssertFalse(Dictation.State(id: nil, phase: .ended, heartbeat: clock).warm(at: clock), "#2412: the mic off after Done or ✕")
     }
 
-    /// The ready period counts from the last dictation; Until Stopped never runs out.
-    func testReadyPeriodExpiry() {
-        XCTAssertEqual(Dictation.ReadyPeriod.allCases.map(\.title), ["2 min", "10 min", "30 min", "Until Stopped"])
-        XCTAssertFalse(Dictation.ReadyPeriod.ten.expired(since: clock, now: clock + 599))
-        XCTAssertTrue(Dictation.ReadyPeriod.ten.expired(since: clock, now: clock + 600))
-        XCTAssertFalse(Dictation.ReadyPeriod.two.expired(since: clock, now: clock + 119))
-        XCTAssertTrue(Dictation.ReadyPeriod.two.expired(since: clock, now: clock + 120))
-        XCTAssertFalse(Dictation.ReadyPeriod.thirty.expired(since: clock, now: clock + 1799))
-        XCTAssertFalse(Dictation.ReadyPeriod.untilStopped.expired(since: clock, now: clock + 86_400))
-    }
-
-    func testStoredReadyPeriodDefaultsToTen() throws {
-        let suite = "dictation.readyPeriod.test"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.removePersistentDomain(forName: suite)
-        XCTAssertEqual(Dictation.ReadyPeriod.stored(in: defaults), .ten)
-        defaults.set(0, forKey: Dictation.ReadyPeriod.key)
-        XCTAssertEqual(Dictation.ReadyPeriod.stored(in: defaults), .untilStopped)
-        defaults.set(2, forKey: Dictation.ReadyPeriod.key)
-        XCTAssertEqual(Dictation.ReadyPeriod.stored(in: defaults), .two)
-        defaults.set(7, forKey: Dictation.ReadyPeriod.key)
-        XCTAssertEqual(Dictation.ReadyPeriod.stored(in: defaults), .ten)
-    }
-
-    /// Done or ✕ while the mic is still getting ready wins: over there, ready, never listening.
-    /// Once it listens, `finish` halts the transcription first, so nothing changes here.
+    /// Done or ✕ while the mic is still getting ready wins: over there, ended (#2412: the mic
+    /// never turns on, not left ready), never listening. Once it listens, `finish` halts the
+    /// transcription first, so nothing changes here.
     func testStopWhilePreparing() {
         var s = Dictation.State(id: UUID(), phase: .preparing, heartbeat: clock)
         XCTAssertTrue(s.stopPreparing())
-        XCTAssertEqual(s.phase, .ready)
-        for phase in [Dictation.State.Phase.listening, .finishing, .ready, .off] {
+        XCTAssertEqual(s.phase, .ended)
+        XCTAssertFalse(s.isRunning)
+        for phase in [Dictation.State.Phase.listening, .finishing, .ended, .off] {
             var other = Dictation.State(id: UUID(), phase: phase, heartbeat: clock, tail: "two")
             XCTAssertFalse(other.stopPreparing(), "\(phase)")
             XCTAssertEqual(other.phase, phase)
@@ -108,15 +86,34 @@ final class DictationTests: XCTestCase {
         }
     }
 
-    /// #656: that early `.ready` reads as still getting ready on the screen until the mic is
-    /// on; every other phase shows as written.
-    func testScreenSaysReadyOnlyWithTheMicOn() {
-        XCTAssertEqual(DictationScreen.shown(.ready, micOn: false), .preparing)
-        XCTAssertEqual(DictationScreen.shown(.ready, micOn: true), .ready)
-        for phase in [Dictation.State.Phase.preparing, .listening, .finishing, .off] {
-            XCTAssertEqual(DictationScreen.shown(phase, micOn: false), phase, "\(phase)")
-        }
-        XCTAssertNil(DictationScreen.shown(nil, micOn: false))
+    /// #2412: ✕ ends the dictation for good: the keyboard's strip goes, and the app's state
+    /// after it (`ended`) is no warm mic, so the next tap opens Prosper to turn it on again.
+    func testCancelLeavesNoWarmMic() throws {
+        app(nil, .listening)
+        let c = client()
+        c.appear()
+        c.tap()
+        let id = try XCTUnwrap(store.request?.id)
+        app(id, .listening, ["One."], tail: "two")
+        c.sync()
+        c.cancel()
+        XCTAssertEqual(pings, [.start, .cancel])
+        XCTAssertEqual(c.strip, .idle)
+        app(id, .ended, ["One."])   // the service's answer to the ping
+        XCTAssertEqual(store.state?.warm(at: clock), false)
+        c.tap()
+        XCTAssertEqual(pings, [.start, .cancel], "no warm start")
+        XCTAssertEqual(opened, [Dictation.url(try XCTUnwrap(store.request?.id))], "the hop")
+    }
+
+    /// #2412: the strip's words whole when they fit; else the newest that do, cut at a word.
+    func testStripKeepsTheNewestWords() {
+        let fits10 = { (t: String) in t.count <= 10 }
+        XCTAssertEqual(DictationStrip.newest("Listening…", fits: fits10), "Listening…")
+        XCTAssertEqual(DictationStrip.newest("one two three four", fits: fits10), "…four")
+        XCTAssertEqual(DictationStrip.newest("one two three fo", fits: { $0.count <= 12 }), "…three fo")
+        XCTAssertEqual(DictationStrip.newest("supercalifragilistic", fits: fits10), "…supercalifragilistic", "one word: the label cuts it")
+        XCTAssertEqual(DictationStrip.newest("", fits: fits10), "")
     }
 
     func testSpacingAndEnglish() {
@@ -133,7 +130,7 @@ final class DictationTests: XCTestCase {
     /// A warm start goes straight to the app; each finished phrase goes in once, a reloaded
     /// keyboard reading the count back; Done waits for the last phrase.
     func testWarmStartTypesEachPhraseOnceAcrossAReload() throws {
-        app(nil, .ready)
+        app(nil, .listening)
         let c = client()
         c.appear()
         c.tap()
@@ -164,7 +161,7 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(pings, [.start, .stop])
         XCTAssertEqual(reloaded.strip, .finishing("bye"))
         clock += 0.5
-        app(id, .ready, ["Hello there.", "How are you?", "Fine.", "Bye."])
+        app(id, .ended, ["Hello there.", "How are you?", "Fine.", "Bye."])
         reloaded.sync()
         XCTAssertEqual(typed.last, "Bye.", "Done: the tail, finalized, goes in")
         XCTAssertEqual(reloaded.strip, .idle)
@@ -210,7 +207,7 @@ final class DictationTests: XCTestCase {
 
     /// A heartbeat that looked fresh but no answer: the app is gone after all, so it hops.
     func testUnansweredWarmStartHops() {
-        app(nil, .ready)
+        app(nil, .listening)
         let c = client()
         c.appear()
         c.tap()
@@ -224,7 +221,7 @@ final class DictationTests: XCTestCase {
 
     /// ✕: finished phrases go in, the tail doesn't; Done with no answer: the tail as shown.
     func testCancelDropsTheTailAndDoneFallsBackToIt() throws {
-        app(nil, .ready)
+        app(nil, .listening)
         let c = client()
         c.appear()
         c.tap()
@@ -237,7 +234,7 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(pings.last, .cancel)
         XCTAssertEqual(c.strip, .idle)
 
-        app(id, .ready, ["First."])
+        app(id, .ended, ["First."])
         c.tap()
         id = try XCTUnwrap(store.request?.id)
         app(id, .listening, tail: "almost there")
@@ -256,7 +253,7 @@ final class DictationTests: XCTestCase {
     /// Leaving mid-dictation (not for the hop) is ✕; the app stopping (a call, Siri) or going
     /// away ends it with a hint, its finished phrases in.
     func testLeavingCancelsAndTheAppStoppingEnds() throws {
-        app(nil, .ready)
+        app(nil, .listening)
         let c = client()
         c.appear()
         c.tap()
@@ -267,7 +264,7 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(pings, [.start, .cancel])
         XCTAssertNil(store.request)
 
-        app(id, .ready)
+        app(id, .ended)
         c.appear()
         c.tap()
         id = try XCTUnwrap(store.request?.id)
@@ -279,7 +276,7 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(hints, ["The mic stopped for a call or Siri — tap the mic to start again"])
         XCTAssertEqual(c.strip, .idle)
 
-        app(nil, .ready)
+        app(nil, .listening)
         c.tap()
         id = try XCTUnwrap(store.request?.id)
         app(id, .listening)
@@ -297,7 +294,7 @@ final class DictationTests: XCTestCase {
         let c = client()
         c.clean = { cleans += 1; return nil }
         func listen() throws -> UUID {
-            app(nil, .ready)
+            app(nil, .listening)
             c.appear()
             c.tap()
             let id = try XCTUnwrap(store.request?.id)
@@ -306,13 +303,13 @@ final class DictationTests: XCTestCase {
             return id
         }
         var id = try listen()
-        app(id, .ready, ["One."])
+        app(id, .ended, ["One."])
         c.sync()
         c.sync()
         XCTAssertEqual(cleans, 1, "silence")
         id = try listen()
         c.done()
-        app(id, .ready, ["One."])
+        app(id, .ended, ["One."])
         c.sync()
         XCTAssertEqual(cleans, 2, "Done")
         id = try listen()
@@ -378,7 +375,7 @@ final class DictationTests: XCTestCase {
     /// The key starts it; the strip covers the bar with the words not yet typed; phrases go in
     /// at the cursor, spaced; the strip's ✕ ends it.
     func testKeyStripAndTyping() throws {
-        app(nil, .ready)
+        app(nil, .listening)
         let c = client()
         let (kb, bar, doc) = rig("Note:", dictation: c)
         c.appear()
@@ -419,5 +416,20 @@ final class DictationTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(label.minX, cancel.maxX)
             XCTAssertLessThanOrEqual(label.maxX, done.minX)
         }
+        // #2412: a taller strip (the terminal's two-row bar) wraps to three lines, the newest
+        // words last; a short status is never cut.
+        strip.frame = CGRect(x: 0, y: 0, width: 402, height: 88)
+        let long = (1...60).map { "word\($0)" }.joined(separator: " ")
+        strip.show(.listening(long))
+        strip.layoutIfNeeded()
+        let shown = strip.label.text ?? ""
+        XCTAssertEqual(strip.label.numberOfLines, 3)
+        XCTAssertTrue(shown.hasPrefix("…word"), shown)
+        XCTAssertTrue(shown.hasSuffix("word60"), shown)
+        XCTAssertGreaterThan(shown.count, 60, "more than one line's worth")
+        XCTAssertLessThanOrEqual(strip.label.frame.height, 88)
+        strip.show(.listening(""))
+        strip.layoutIfNeeded()
+        XCTAssertEqual(strip.label.text, "Listening…")
     }
 }

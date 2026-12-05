@@ -68,7 +68,7 @@ final class DictationCleanupTests: XCTestCase {
         bar.attach(kb)
         bar.host(kb, in: view)
         kept += [kb, doc, view]
-        app(nil, .ready)
+        app(nil, .listening)
         c.appear()
         c.tap()
         let id = try XCTUnwrap(store.request?.id)
@@ -90,7 +90,7 @@ final class DictationCleanupTests: XCTestCase {
     /// Done, then the app's last phrase and its end: the cleanup under way, if any.
     private func done(_ r: Rig, _ phrases: [String]) -> Task<Void, Never>? {
         r.client.done()
-        app(r.id, .ready, phrases)
+        app(r.id, .ended, phrases)
         r.client.sync()
         return r.client.cleaning
     }
@@ -316,7 +316,7 @@ final class DictationCleanupTests: XCTestCase {
         say(r, ["um one"])
         app(r.id, .finishing, ["um one"], tail: "uh two")
         r.client.sync()
-        app(r.id, .ready, ["um one", "uh two"])
+        app(r.id, .ended, ["um one", "uh two"])
         r.client.sync()
         let task = try XCTUnwrap(r.client.cleaning, "cleaning on its own stop")
         XCTAssertEqual(r.client.strip, .cleaning)
@@ -337,7 +337,7 @@ final class DictationCleanupTests: XCTestCase {
         model.holds = true
         let r = try rig("Note:", model: model)
         say(r, ["um one"])
-        app(r.id, .ready, ["um one", "uh two"])
+        app(r.id, .ended, ["um one", "uh two"])
         let task = try XCTUnwrap(done(r, ["um one", "uh two"]))
         r.client.sync()
         while model.pending == nil { await Task.yield() }
@@ -356,7 +356,7 @@ final class DictationCleanupTests: XCTestCase {
         let model = Model()
         let r = try rig("Note:", model: model, cleans: false)
         say(r, ["um one"])
-        app(r.id, .ready, ["um one", "uh two"])
+        app(r.id, .ended, ["um one", "uh two"])
         r.client.sync()
         XCTAssertNil(r.client.cleaning)
         XCTAssertEqual(r.client.strip, .idle)
