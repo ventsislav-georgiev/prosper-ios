@@ -891,7 +891,7 @@ final class KeyboardToolbarTests: XCTestCase {
         let toolbar = Shortcuts.Bar.toolbar.catalog.map(\.id)
         XCTAssertEqual(toolbar, ["tab", "up", "down", "left", "right", "home", "end", "slash", "pipe", "paste", "snl",
                                  "enter", "wordNext", "wordEnd", "wordBack", "delWord", "delHome", "delEnd", "delLine",
-                                 "delAll", "copyLine", "cutLine", "clips", "snips", "qlinks", "mic", "rewrite"])
+                                 "delAll", "copyLine", "cutLine", "clips", "snips", "qlinks", "mic", "rewrite", "camera"])
         XCTAssertEqual(Set(toolbar).count, toolbar.count, "no duplicate ids")
 
         let store = try suiteStore(".terminalEdits")
@@ -912,7 +912,8 @@ final class KeyboardToolbarTests: XCTestCase {
         #if targetEnvironment(macCatalyst)
         // No Prosper keyboard on the Mac; dictation off there; the Mac's Prosper expands snippets
         // and opens quicklinks.
-        notOnTerminal.formUnion([Shortcuts.clipboard.id, Shortcuts.dictate.id, Shortcuts.snippets.id, Shortcuts.quicklinks.id])
+        notOnTerminal.formUnion([Shortcuts.clipboard.id, Shortcuts.dictate.id, Shortcuts.snippets.id, Shortcuts.quicklinks.id,
+                                 Shortcuts.camera.id])
         #endif
         if #unavailable(iOS 26) { notOnTerminal.insert(Shortcuts.dictate.id) }   // no SpeechAnalyzer
         let terminal = Set(Shortcuts.Bar.terminal.catalog.map(\.id))

@@ -165,13 +165,14 @@ struct HomeView: View {
         }
     }
 
-    /// A link the app is opened on: the mic, one session (`Route.opening`), or the Live
+    /// A link the app is opened on: the mic, the camera, one session (`Route.opening`), or the Live
     /// Activity's link and a tapped "needs you" alert: that Mac's sessions (and the
     /// session, for an alert), or just home when no saved Mac matches.
     private func open(_ url: URL) {
         // Not on the Mac: no Prosper keyboard there, and a link mustn't turn its mic on.
         #if !targetEnvironment(macCatalyst)
         if dictation.open(url) { return }   // the keyboard's mic key (#598): its screen, listening
+        if CameraCapture.open(url) { return }   // the keyboard's camera key (#2429): the photo to the history
         #endif
         if let r = Route.opening(url) { return go(r) }
         if let t = LiveTarget(url: url) { live.target = t }

@@ -59,6 +59,7 @@ final class KeyboardViewController: UIInputViewController {
         bar.snippets = SnippetStore.shared()
         bar.quicklinks = QuicklinkStore.shared()
         bar.commandStore = CommandStore.shared()   // #735
+        bar.openApp = { [weak self] url, done in self?.openApp(url, done) ?? done(false) }   // #2429
         // The stored settings before attach's first refresh: Save Copies is on by default (#601).
         bar.loadSettings(fullAccess: hasFullAccess)   // not attached yet: the bar's alone
         // The memory's store before attach's first refresh too: the clips auto-save checks (#659).

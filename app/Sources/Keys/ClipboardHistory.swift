@@ -258,14 +258,23 @@ final class ClipboardHistory {
         keep(Clip(text: text, date: now()), change: change)
     }
 
+    /// #2429: Prosper's camera's photo on top, as an image clip, the pasteboard left alone:
+    /// its `change` as it was. False if it isn't an image.
+    @discardableResult
+    func keep(photo data: Data) -> Bool {
+        guard let name = storeImage(data: data) else { return false }
+        keep(Clip(image: name, date: now()), change: nil)
+        return true
+    }
+
     /// `clip` on top; the same text or image goes from lower down, its pin with it.
-    private func keep(_ clip: Clip, change: Int) {
+    private func keep(_ clip: Clip, change: Int?) {
         update { i in
             var clip = clip
             clip.pinned = i.clips.contains { $0.pinned && $0.text == clip.text && $0.image == clip.image }
             i.clips.removeAll { $0.text == clip.text && $0.image == clip.image }
             i.clips.insert(clip, at: 0)
-            i.change = change
+            if let change { i.change = change }
         }
     }
 

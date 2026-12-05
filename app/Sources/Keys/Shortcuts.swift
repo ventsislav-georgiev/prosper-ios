@@ -110,10 +110,14 @@ enum Shortcuts {
     /// The system keyboard toggle's menu (#691), in the terminal: `TerminalHostVC.showMenu`.
     /// In the default bar since #1521.
     static let menu = ShortcutKey(id: "menu", label: "menu", kind: .bytes, systemImage: "command")
-    /// A quick photo pasted as an image (#2428): `TerminalHostVC.capturePhoto`. The terminal's
-    /// only: a keyboard extension can't open the camera (`hostKey` has none). Added in the
-    /// editor: the default bar is a full two rows of eight.
+    /// A quick photo pasted as an image (#2428): `TerminalHostVC.capturePhoto`. On the
+    /// keyboard's toolbar (#2429), which can't open the camera, it hops to Prosper
+    /// (`cameraURL`), whose photo goes to the clipboard history only. Added in the editor: the
+    /// default bar is a full two rows of eight.
     static let camera = ShortcutKey(id: "camera", label: "camera", kind: .bytes, systemImage: "camera")
+    /// #2429: the toolbar's camera key's hop (`CameraCapture.open`).
+    static let cameraURL = URL(string: "prosper://camera")!
+    static func isCamera(_ url: URL) -> Bool { url.scheme == "prosper" && url.host == "camera" }
 
     /// The terminal bar's own keys with no bytes, which `TerminalHostVC.handleKey` acts on by
     /// id. None on the Mac: no Prosper keyboard there fills the history, dictation is off there
@@ -233,7 +237,7 @@ enum Shortcuts {
         /// use (`hostKey`).
         var catalog: [ShortcutKey] {
             self == .terminal ? Shortcuts.catalog + hostOnly + terminalActions
-                : (Shortcuts.catalog + hostOnly + [clipboard, snippets, quicklinks, dictate, rewrite]).filter { hostKey($0.id) != nil }
+                : (Shortcuts.catalog + hostOnly + [clipboard, snippets, quicklinks, dictate, rewrite, camera]).filter { hostKey($0.id) != nil }
         }
         /// The toolbar's own (#690). The mic only on iOS 26, where it runs: below it the
         /// keyboard hides it (`SuggestionBar.addToolbar`), so the editor shouldn't list it.
@@ -298,6 +302,8 @@ enum Shortcuts {
         /// Fix, Rewrite and Summarize's panel, or the keys back (#612); only with Full Access, on
         /// iOS 26, the English layout.
         case rewrite
+        /// Prosper's camera, its photo to the clipboard history (#2429); only with Full Access.
+        case camera
     }
 
     /// nvim's motions and deletes, and its yank and cut of a line (`SuggestionBar.edit`).
@@ -329,6 +335,7 @@ enum Shortcuts {
         case snippets.id: return .snippets
         case quicklinks.id: return .quicklinks
         case rewrite.id: return .rewrite
+        case camera.id: return .camera
         case "wordNext": return .edit(.wordNext)
         case "wordEnd": return .edit(.wordEnd)
         case "wordBack": return .edit(.wordBack)

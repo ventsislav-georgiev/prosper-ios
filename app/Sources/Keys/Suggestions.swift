@@ -716,6 +716,8 @@ final class SuggestionBar: UIView {
     /// The clipboard history (#597), the controller's App Group store; nil in the app and
     /// tests that don't set one. Its key shows only with it and Full Access.
     var history: ClipboardHistory?
+    /// Opens a link in Prosper, `done` saying whether it did: the camera key's hop (#2429).
+    var openApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     /// Snippets (#609), the controller's App Group store; nil in the app and tests that don't set
     /// one. Its key shows only with it and Full Access.
     var snippets: SnippetStore?
@@ -916,6 +918,7 @@ final class SuggestionBar: UIView {
                 if action == .quicklinks { return full && self?.quicklinks != nil }
                 if action == .dictate { return full && self?.dictation != nil }
                 if action == .rewrite { return self?.rewrites == true }
+                if action == .camera { return full && self?.history != nil && self?.openApp != nil }
                 return pastes || action != .paste
             }
         }, oneRow: true)
@@ -1008,6 +1011,11 @@ final class SuggestionBar: UIView {
         case .quicklinks: showQuicklinks(quicklinksPanel == nil)
         case .dictate: dictation?.tap()
         case .rewrite: showRewrite(rewritePanel == nil)
+        case .camera:
+            // #2429: Prosper takes the photo; it waits in the clipboard history's panel.
+            openApp?(Shortcuts.cameraURL) { [weak self] opened in
+                if !opened { self?.hint("Open Prosper to take a photo") }
+            }
         }
     }
 

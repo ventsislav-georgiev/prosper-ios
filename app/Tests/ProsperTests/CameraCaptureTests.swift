@@ -38,11 +38,12 @@ final class CameraCaptureTests: XCTestCase {
         XCTAssertEqual(small.size.width * small.scale, 800)
     }
 
-    /// Terminal-only: on the terminal's bar (not the Mac's), never on the keyboard's toolbar,
-    /// not in the default bar.
-    func testCameraKeyIsTheTerminalsOnly() {
-        XCTAssertNil(Shortcuts.hostKey(Shortcuts.camera.id), "the keyboard extension can't open the camera")
-        XCTAssertFalse(Shortcuts.Bar.toolbar.catalog.contains { $0.id == Shortcuts.camera.id })
+    /// On the terminal's bar (not the Mac's), pasting directly (#2428), and on the keyboard's
+    /// toolbar, hopping to Prosper (#2429); in neither default bar.
+    func testCameraKeyIsOnBothBarsAddedInTheEditor() {
+        XCTAssertEqual(Shortcuts.hostKey(Shortcuts.camera.id), .camera)
+        XCTAssertTrue(Shortcuts.Bar.toolbar.catalog.contains(Shortcuts.camera))
+        XCTAssertFalse(Shortcuts.Bar.toolbar.defaults.contains(Shortcuts.camera), "added in the editor")
         #if targetEnvironment(macCatalyst)
         XCTAssertFalse(Shortcuts.Bar.terminal.catalog.contains(Shortcuts.camera))
         #else
@@ -50,6 +51,79 @@ final class CameraCaptureTests: XCTestCase {
         #endif
         XCTAssertFalse(Shortcuts.defaults.contains(Shortcuts.camera), "added in the editor")
         XCTAssertNotNil(UIImage(systemName: Shortcuts.camera.systemImage ?? ""))
+    }
+
+    /// #2429: the camera's link and the mic's never taken for each other.
+    func testCameraURLIsNotDictatesNorTheOtherWayRound() throws {
+        XCTAssertTrue(Shortcuts.isCamera(Shortcuts.cameraURL))
+        XCTAssertNil(Dictation.id(from: Shortcuts.cameraURL))
+        XCTAssertFalse(Shortcuts.isCamera(Dictation.url(UUID())))
+        XCTAssertFalse(Shortcuts.isCamera(try XCTUnwrap(URL(string: "other://camera"))))
+        XCTAssertFalse(Shortcuts.isCamera(try XCTUnwrap(URL(string: "prosper://sessions"))))
+        XCTAssertFalse(CameraCapture.open(Dictation.url(UUID())), "left to the dictation")
+        XCTAssertNil(Route.opening(Shortcuts.cameraURL))
+    }
+
+    /// #2429: Use Photo's bytes are the history's newest clip, an image; Cancel leaves it as it was.
+    func testUsePhotoIsTheNewestImageClipAndCancelKeepsNothing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CameraCaptureTests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let history = ClipboardHistory(dir: dir)
+        let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
+        defer { UIPasteboard.remove(withName: pb.name) }
+        pb.string = "older"
+        history.record("older", from: pb)
+        let before = history.clips
+
+        XCTAssertFalse(CameraCapture.keep(nil, in: history), "Cancel")
+        XCTAssertEqual(history.clips, before)
+
+        let jpeg = try XCTUnwrap(CameraCapture.encode(photo(CGSize(width: 400, height: 300))))
+        XCTAssertTrue(CameraCapture.keep(jpeg, in: history))
+        let clips = history.clips
+        XCTAssertEqual(clips.count, 2)
+        XCTAssertNil(clips[0].text)
+        let name = try XCTUnwrap(clips[0].image)
+        XCTAssertNotNil(UIImage(contentsOfFile: history.url(name).path))
+        XCTAssertEqual(clips[1].text, "older")
+        XCTAssertFalse(history.capturable(pb), "the pasteboard's clip still counts as kept: the photo never went on it")
+    }
+
+    /// #2429: the toolbar's key, with Full Access and the history, hops to Prosper; a failed hop says so.
+    func testToolbarCameraKeyHopsToProsper() throws {
+        func rig(fullAccess: Bool) -> (TerminalKeyboard, SuggestionBar, AnyObject) {
+            let kb = TerminalKeyboard()
+            let doc = KeyboardExtensionTests.FakeProxy()   // held: the keyboard holds it weakly
+            kb.target = doc
+            let bar = SuggestionBar(suggestions: Suggestions(memory: TypingMemory(defaults: UserDefaults(suiteName: "CameraCaptureTests.\(UUID())")!)))
+            let pb = UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true)!
+            if fullAccess { bar.suggestions.pasteboard = { pb } }
+            bar.history = ClipboardHistory(dir: FileManager.default.temporaryDirectory.appendingPathComponent("CameraCaptureTests-\(UUID())"))
+            let view = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 300))
+            bar.attach(kb)
+            bar.host(kb, in: view)
+            bar.addToolbar { [Shortcuts.camera] }
+            view.layoutIfNeeded()
+            return (kb, bar, doc)
+        }
+        func caps(_ v: UIView) -> [KeyCapButton] { v.subviews.flatMap { ($0 as? KeyCapButton).map { [$0] } ?? caps($0) } }
+        let label = Shortcuts.camera.label
+
+        let (kb0, none, doc0) = rig(fullAccess: false)
+        none.openApp = { _, done in done(true) }
+        none.toolbar?.reload()
+        XCTAssertFalse(caps(try XCTUnwrap(none.toolbar)).contains { $0.accessibilityLabel == label }, "no Full Access")
+
+        let (kb, bar, doc) = rig(fullAccess: true)
+        bar.toolbar?.reload()
+        XCTAssertFalse(caps(try XCTUnwrap(bar.toolbar)).contains { $0.accessibilityLabel == label }, "nothing to open Prosper with")
+        var opened: [URL] = []
+        bar.openApp = { url, done in opened.append(url); done(true) }
+        bar.toolbar?.reload()
+        XCTAssertTrue(caps(try XCTUnwrap(bar.toolbar)).contains { $0.accessibilityLabel == label })
+        bar.press(Shortcuts.camera)
+        XCTAssertEqual(opened, [Shortcuts.cameraURL])
+        withExtendedLifetime((kb0, kb, doc0, doc)) {}
     }
 
     private func makeVC(pastesImages: Bool = true) async throws -> (TerminalHostVC, SpyTransport, SessionConnection) {
