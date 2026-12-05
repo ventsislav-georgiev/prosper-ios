@@ -508,6 +508,23 @@ final class ShortcutCapTests: XCTestCase {
         }
     }
 
+    /// #2432: past 16 keys, esc stays in row 2 under paste.
+    @MainActor
+    func testEscStaysUnderPastePastSixteenKeys() throws {
+        for extra in [["camera"], ["camera", "wordEnd"]] {
+            let bar = try makeBar(Shortcuts.defaults.map(\.id) + extra, width: 402)
+            let caps = Self.caps(bar)
+            let paste = try XCTUnwrap(caps.first { $0.accessibilityLabel == "paste" }).convert(CGRect.zero, to: bar)
+            let esc = try XCTUnwrap(caps.first { $0.accessibilityLabel == "esc" }).convert(CGRect.zero, to: bar)
+            XCTAssertEqual(esc.minX, paste.minX, accuracy: 1, "\(extra)")
+            XCTAssertGreaterThan(esc.minY, paste.minY, "\(extra): esc not in row 2")
+        }
+        // Wide enough for one row (iPad, landscape): 17 keys stay one row, in their order.
+        let wide = try makeBar(Shortcuts.defaults.map(\.id) + ["camera"], width: 1366)
+        let ys = Set(Self.caps(wide).map { $0.convert(CGRect.zero, to: wide).minY.rounded() })
+        XCTAssertEqual(ys.count, 1, "17 keys at 1366 pt should be one row")
+    }
+
     /// QA #279: one bar re-laid out across squeezed widths (Split View, Stage Manager)
     /// keeps every cap's natural width — the squeeze's shrunken insets never feed back.
     @MainActor

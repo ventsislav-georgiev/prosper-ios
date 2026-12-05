@@ -484,8 +484,16 @@ final class ShortcutBar: UIView {
         }
         if bounds.width != arrangedWidth, !oneRow {
             arrangedWidth = bounds.width
+            // #2432: past the default's 16 keys in two rows, the added keys fill row 1's free slots
+            // first (half of them, rounded up), so esc stays under paste and every default column
+            // keeps its pair. One row when they all fit, as before.
+            let d = Shortcuts.defaultIDs.count / 2
+            let split = Self.rowSplit(widths: self.caps.map(\.naturalWidth), spacing: Self.spacing, available: bounds.width - 16)
+            let paired = self.caps.count > 2 * d && split < self.caps.count
+            let caps = paired ? Array(self.caps[..<d] + self.caps[(2 * d)..<((self.caps.count + 1) / 2 + d)]
+                + self.caps[d..<(2 * d)] + self.caps[((self.caps.count + 1) / 2 + d)...]) : self.caps
             let natural = caps.map(\.naturalWidth)
-            let k = Self.rowSplit(widths: natural, spacing: Self.spacing, available: bounds.width - 16)
+            let k = paired ? (caps.count + 1) / 2 : split
             let grid = k == caps.count ? natural
                 : Self.columnWidths(top: Array(natural[..<k]), bottom: Array(natural[k...]))
             // #2431: a bar past the default's 16 keys squeezes as far as `paddingFloor` too, so an
