@@ -861,7 +861,7 @@ private struct SpeechModelRow: View {
     @ObservedObject var model: ParakeetModel
 
     var body: some View {
-        LabeledContent("Speech model", value: "Parakeet (25 languages, ~600 MB)")
+        LabeledContent("Speech model", value: "Parakeet (25 languages, ~630 MB)")
         switch model.phase {
         case .absent:
             download

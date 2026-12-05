@@ -27,7 +27,7 @@ final class ParakeetTests: XCTestCase {
             XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/weights/weight.bin" }, model)
         }
         XCTAssertTrue(files.contains { $0.path == "parakeet_vocab.json" })
-        XCTAssertEqual(ParakeetModel.totalBytes, 632_162_964)   // "~600 MB" in Settings
+        XCTAssertEqual(ParakeetModel.totalBytes, 632_162_964)   // "~630 MB" in Settings
         XCTAssertEqual(ParakeetModel.revision.count, 40)
         XCTAssertEqual(ParakeetModel.url(for: files[0]).absoluteString,
                        "https://huggingface.co/FluidInference/parakeet-ultra-coreml/resolve/\(ParakeetModel.revision)/Preprocessor.mlmodelc/analytics/coremldata.bin")
