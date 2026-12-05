@@ -139,11 +139,18 @@ final class ParakeetModel: ObservableObject {
         files.allSatisfy { size(of: directory.appendingPathComponent($0.path)) == $0.size }
     }
 
-    nonisolated static func bytesOnDisk(in directory: URL = directory) -> Int64 {
-        guard let walk = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        var total: Int64 = 0
-        for case let url as URL in walk { total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        return total
+    /// #2425: the manifest's files only, so strays (a cancelled file's `.partial`) don't show in Settings.
+    nonisolated static func bytesOnDisk(in directory: URL = directory, files: [File] = files) -> Int64 {
+        files.reduce(0) { $0 + (size(of: directory.appendingPathComponent($1.path)) ?? 0) }
+    }
+
+    /// #2425: removes every hidden `.*.partial` under `directory`, left by a download that was cut short.
+    nonisolated static func removeStrayPartials(in directory: URL = directory) {
+        let fm = FileManager.default
+        guard let walk = fm.enumerator(at: directory, includingPropertiesForKeys: nil) else { return }
+        for case let url as URL in walk where url.lastPathComponent.hasPrefix(".") && url.pathExtension == "partial" {
+            try? fm.removeItem(at: url)
+        }
     }
 
     /// `downloaded`, fetched for `file`, becomes `destination` only at its size and digest; else it
@@ -259,6 +266,7 @@ final class ParakeetModel: ObservableObject {
             do {
                 let directory = Self.directory
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                Self.removeStrayPartials(in: directory)   // #2425
                 var excluded = URLResourceValues()
                 excluded.isExcludedFromBackup = true
                 var folder = directory
@@ -331,10 +339,12 @@ final class ParakeetModel: ObservableObject {
         let temp = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).partial")
         try FileManager.default.createDirectory(at: temp.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: temp)
+        // #2425: whatever ends this (cancel, bad status, a failed accept or move), no `.partial` stays.
+        // After a good `accept` it's already moved, so this is a no-op.
+        defer { try? FileManager.default.removeItem(at: temp) }
         try FileManager.default.moveItem(at: location, to: temp)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
-            try? FileManager.default.removeItem(at: temp)
             throw ModelError.badStatus(status)
         }
         try await Task.detached(priority: .utility) { try accept(temp, as: file, at: destination) }.value

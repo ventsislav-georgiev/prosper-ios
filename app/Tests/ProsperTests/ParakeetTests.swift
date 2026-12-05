@@ -56,7 +56,21 @@ final class ParakeetTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), body)
         XCTAssertTrue(ParakeetModel.isDownloaded(in: dir, files: [file]))
         XCTAssertFalse(ParakeetModel.isDownloaded(in: dir, files: [file, ParakeetModel.File(path: "c", size: 1, sha256: good)]))
-        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir), 5)
+        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
+    }
+
+    /// #2425: a cancelled download's stray `.partial` is removed, and never counted in the size.
+    func testStrayPartialsAreRemovedAndNotCounted() throws {
+        let file = ParakeetModel.File(path: "a/b.bin", size: 5, sha256: "")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("a"), withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: dir.appendingPathComponent("a/b.bin"))
+        let stray = dir.appendingPathComponent("a/.x.partial")
+        try Data(count: 1000).write(to: stray)
+        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
+        ParakeetModel.removeStrayPartials(in: dir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stray.path))
+        XCTAssertTrue(ParakeetModel.isDownloaded(in: dir, files: [file]))
+        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
     }
 
     /// A cold launch by the keyboard's hop finds it downloaded, not loaded: still Parakeet.
