@@ -152,6 +152,42 @@ final class SidekickSplitTests: XCTestCase {
         }
     }
 
+    // #2444: equal widths while the widest title's segment times the count fits; past that each
+    // segment its own width, spread to fill when they come short, and the row scrolls.
+
+    func testSegmentWidthsSwitchRule() {
+        XCTAssertNil(SegmentPicker.widths([90, 100], in: 402), "fits: equal widths, as before")
+        XCTAssertNil(SegmentPicker.widths([100, 100, 100, 100], in: 400), "exactly fits")
+        XCTAssertEqual(SegmentPicker.widths([60, 60, 60, 120], in: 400), [85, 85, 85, 145], "short of the width: spread")
+        XCTAssertEqual(SegmentPicker.widths([100, 110, 90, 115, 95], in: 402), [100, 110, 90, 115, 95], "scrolls")
+        XCTAssertNil(SegmentPicker.widths([], in: 402))
+    }
+
+    @MainActor func testFiveTabsScrollUntruncatedAt402() {
+        let titles = ["Sessions (3)", "Sidekicks (2)", "Reviewers (1)", "Handpicked (4)", "Badcolor (1)"]
+        let picker = SegmentPicker(titles: titles, enabled: Array(repeating: true, count: 5), selection: .constant(4))
+        let row = SegmentPicker.Row()
+        row.frame = CGRect(x: 0, y: 0, width: 402, height: 31)
+        picker.update(row.control)
+        row.measure(titles)
+        row.layoutIfNeeded()
+        XCTAssertGreaterThan(row.contentSize.width, 402)
+        XCTAssertEqual(row.control.frame.width, row.contentSize.width)
+        for (i, t) in titles.enumerated() {
+            let alone = UISegmentedControl(items: [t]).intrinsicContentSize.width
+            XCTAssertGreaterThanOrEqual(row.control.widthForSegment(at: i), alone, t)
+        }
+        XCTAssertEqual(row.contentOffset.x, row.contentSize.width - 402, accuracy: 0.5, "the chosen last tab in view")
+        // Back to two tabs: equal widths across the row, nothing to scroll.
+        let two = SegmentPicker(titles: ["Sessions (3)", "Sidekicks (2)"], enabled: [true, true], selection: .constant(0))
+        two.update(row.control)
+        row.measure(two.titles)
+        row.layoutIfNeeded()
+        XCTAssertEqual(row.control.frame.width, 402)
+        XCTAssertEqual(row.control.widthForSegment(at: 0), 0, "auto, equal")
+        XCTAssertEqual(row.contentSize.width, 402)
+    }
+
     // #967: the chosen tab is kept per Mac, in the one scene-storage string.
 
     func testTabPerMachine() {

@@ -315,6 +315,7 @@ enum SidekickSync {
 
 /// #1054: the Sessions / Sidekicks switch as a UISegmentedControl. SwiftUI's segmented Picker
 /// ignores `.disabled` on a segment; `setEnabled(_:forSegmentAt:)` dims it and VoiceOver reads it dimmed.
+/// #2444: in a horizontal scroll view, so tabs that don't fit at equal widths scroll instead of truncating.
 struct SegmentPicker: UIViewRepresentable {
     let titles: [String]
     let enabled: [Bool]
@@ -323,19 +324,76 @@ struct SegmentPicker: UIViewRepresentable {
     final class Coordinator { var selection: Binding<Int>?; init() {} }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UISegmentedControl {
-        let c = UISegmentedControl()
-        let coordinator = context.coordinator
-        c.addAction(UIAction { [weak c] _ in
-            guard let c else { return }
-            coordinator.selection?.wrappedValue = c.selectedSegmentIndex
-        }, for: .valueChanged)
-        return c
+    /// #2444: the control's row; lays the control out by `widths(_:in:)` and keeps the chosen segment in view.
+    final class Row: UIScrollView {
+        let control = UISegmentedControl()
+        var natural: [CGFloat] = []   // each title's segment width, alone
+        private var shownTitles: [String] = []
+
+        init() {
+            super.init(frame: .zero)
+            showsHorizontalScrollIndicator = false
+            addSubview(control)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func measure(_ titles: [String]) {
+            guard titles != shownTitles else { return }
+            shownTitles = titles
+            natural = titles.map { UISegmentedControl(items: [$0]).intrinsicContentSize.width }
+            setNeedsLayout()
+        }
+
+        private var laidOut: (width: CGFloat, natural: [CGFloat], selected: Int)?
+
+        /// Only on a new width, titles or choice: a scroll lays out too, and must not be pulled back.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let selected = control.selectedSegmentIndex
+            if let l = laidOut, l.width == bounds.width, l.natural == natural, l.selected == selected { return }
+            laidOut = (bounds.width, natural, selected)
+            let h = control.intrinsicContentSize.height
+            guard let w = SegmentPicker.widths(natural, in: bounds.width), w.count == control.numberOfSegments else {
+                for i in 0..<control.numberOfSegments { control.setWidth(0, forSegmentAt: i) }   // equal, as before
+                control.frame = CGRect(x: 0, y: 0, width: bounds.width, height: h)
+                contentSize = control.frame.size
+                return
+            }
+            for (i, x) in w.enumerated() { control.setWidth(x, forSegmentAt: i) }
+            control.frame = CGRect(x: 0, y: 0, width: w.reduce(0, +), height: h)
+            contentSize = control.frame.size
+            if selected >= 0 {
+                let x = w[..<selected].reduce(0, +)
+                scrollRectToVisible(CGRect(x: x, y: 0, width: w[selected], height: h).insetBy(dx: -24, dy: 0), animated: false)
+            }
+        }
     }
 
-    func updateUIView(_ c: UISegmentedControl, context: Context) {
+    /// #2444: the segment widths when the titles don't fit at equal widths (the widest title's segment
+    /// times the count), each its own, spread to fill `available` when they come short of it; nil when
+    /// they fit, for the control's equal widths across `available` as before.
+    static func widths(_ natural: [CGFloat], in available: CGFloat) -> [CGFloat]? {
+        guard let widest = natural.max(), CGFloat(natural.count) * widest > available else { return nil }
+        let spare = max(0, available - natural.reduce(0, +)) / CGFloat(natural.count)
+        return natural.map { $0 + spare }
+    }
+
+    func makeUIView(context: Context) -> Row {
+        let row = Row()
+        let coordinator = context.coordinator
+        row.control.addAction(UIAction { [weak row] _ in
+            guard let row else { return }
+            coordinator.selection?.wrappedValue = row.control.selectedSegmentIndex
+            row.setNeedsLayout()
+        }, for: .valueChanged)
+        return row
+    }
+
+    func updateUIView(_ row: Row, context: Context) {
         context.coordinator.selection = $selection
-        update(c)
+        update(row.control)
+        row.measure(titles)
+        row.setNeedsLayout()
     }
 
     /// Titles, enabled flags and the selected index onto `c`; apart from the context so a test can call it.
@@ -356,8 +414,8 @@ struct SegmentPicker: UIViewRepresentable {
     var header: some View { listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 10, trailing: 0)) }
 
     /// The full width offered, as the Picker it replaces.
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
-        let size = uiView.intrinsicContentSize
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Row, context: Context) -> CGSize? {
+        let size = uiView.control.intrinsicContentSize
         return CGSize(width: proposal.width ?? size.width, height: size.height)
     }
 }
