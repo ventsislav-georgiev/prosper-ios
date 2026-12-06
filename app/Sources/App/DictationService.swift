@@ -6,7 +6,9 @@ import Speech
 /// can start the mic only in the foreground, so the keyboard's mic key opens Prosper
 /// (`prosper://dictate?id=`): it starts the mic here, keeps it running in the background
 /// (`UIBackgroundModes` audio) while the dictation runs, and the keyboard drives it over the
-/// App Group (`Dictation`). Done and ✕ turn the mic off (#2412): a live session keeps the
+/// App Group (`Dictation`). #2440: Done and ✕ end the dictation only; the mic stays ready, its
+/// input going nowhere (nothing transcribed or kept), so the next mic tap starts at once with no
+/// hop, till Stop or `Dictation.readyMinutes` with none (`MicReady`). A live session keeps the
 /// orange dot and mutes the keys' haptics. Apple's engine,
 /// on the device, in English: `SpeechTranscriber`, or `DictationTranscriber` where the
 /// hardware lacks it. A call, Siri or a route change ends it; the next tap opens Prosper again.
@@ -37,6 +39,10 @@ final class DictationService: ObservableObject {
 
     /// A dictation runs: preparing, listening or finishing.
     var warm: Bool { state?.isRunning ?? false }
+    /// #2440: the mic on: a dictation runs, or it's ready for the next. What Stop turns off.
+    var micLive: Bool { warm || state?.micBeat != nil }
+    /// #2440: since when the mic is ready with no dictation.
+    private var ready = MicReady()
 
     private let store = Dictation.Store.shared()
     private let engine = AVAudioEngine()
@@ -86,7 +92,7 @@ final class DictationService: ObservableObject {
             // restart it in the foreground if that bites.
             Task { @MainActor in
                 let me = DictationService.shared
-                guard me.micOn else { return }   // #2412: our own stop at Done or ✕
+                guard me.micOn else { return }   // #2412: our own stop (#2440: Stop, the idle timeout)
                 me.micOn = me.engine.isRunning
                 if !me.engine.isRunning, me.state?.phase != .preparing { me.end("The audio route changed — tap the mic to start again") }
             }
@@ -201,7 +207,15 @@ final class DictationService: ObservableObject {
     }
 
     private func tick() {
-        guard let s = state, warm else { return }
+        guard let s = state, warm else {
+            // #2440: the mic ready, no dictation: its beat for the keyboards, off once idle too long
+            guard micOn, state != nil else { return }
+            let minutes = Dictation.readyMinutes(KeyboardSettings.store())
+            if ready.expired(at: Date(), minutes: minutes) {
+                return end("The mic turned off after \(minutes) minutes without dictation")
+            }
+            return update { _ in }
+        }
         if let loud = audio.loudAt, loud > heardAt { heardAt = loud }   // #2413: no preview words without Apple's
         if s.phase == .listening, Date().timeIntervalSince(heardAt) >= Dictation.quiet {
             Task { await finish(cancel: false) }
@@ -213,16 +227,15 @@ final class DictationService: ObservableObject {
         update { $0.heartbeat = Date() }
     }
 
-    /// Done (the last phrase finalized and kept) or ✕ (the tail dropped). #2412: then the mic and
-    /// the audio session off, the orange dot gone and the keys' haptics back; ✕'s at once, Done's
-    /// once its last phrase is read (the session keeps Prosper awake in the background till then).
-    /// The next dictation opens Prosper again.
+    /// Done (the last phrase finalized and kept) or ✕ (the tail dropped). #2440: then the mic
+    /// ready (`rest`), not off; ✕'s at once, Done's once its last phrase is read. The next
+    /// dictation starts with no hop.
     private func finish(cancel: Bool) async {
         let t: AnyObject? = transcription
         let recorded = engineChoice != .apple && (state?.phase == .listening || state?.phase == .finishing)
         guard #available(iOS 26, *), t != nil || recorded else {
             // #2413: ✕ while Parakeet transcribes drops its text.
-            if var s = state, s.stopPreparing() || (cancel && s.dropTranscribing()) { micOff(); write(s) }
+            if var s = state, s.stopPreparing() || (cancel && s.dropTranscribing()) { rest(); write(s) }
             return
         }
         transcription = nil
@@ -232,9 +245,9 @@ final class DictationService: ObservableObject {
         live = nil
         preview?.stop()
         let id = state?.id
-        if cancel { micOff() } else { feed.detach(); update { $0.phase = .finishing } }
+        if cancel { audio.reset(); rest() } else { feed.detach(); update { $0.phase = .finishing } }
         if let t = t as? Transcription { await t.halt(cancel: cancel) }
-        if !cancel, state?.id == id { micOff() }   // not a newer dictation's mic
+        if !cancel, state?.id == id { rest() }   // not a newer dictation's mic
         guard state?.id == id, state?.phase == .listening || state?.phase == .finishing else { return }
         guard !cancel, recorded else {
             return update { s in
@@ -250,7 +263,7 @@ final class DictationService: ObservableObject {
         await preview?.settled()   // #2414: never two passes at once
         let text = try? await ParakeetModel.shared.transcribe(audio.take())
         guard state?.id == id, state?.phase == .transcribing else { return }
-        micOff()
+        rest()
         update { $0.settle(text) }
     }
 
@@ -288,7 +301,7 @@ final class DictationService: ObservableObject {
 
     /// The mic off, the session given back, the keyboards told (`note`, the reason shown).
     func end(_ note: String?) {
-        guard warm else { return }
+        guard micLive else { return }   // #2440: a ready mic too
         micOff()
         update { s in
             s.phase = .off
@@ -300,6 +313,7 @@ final class DictationService: ObservableObject {
     /// The engine stopped, its tap gone, the session given back; no heartbeat, no pings.
     private func micOff() {
         halt()
+        ready = MicReady()
         if engine.isRunning { engine.stop() }
         micOn = false
         engine.inputNode.removeTap(onBus: 0)
@@ -307,6 +321,16 @@ final class DictationService: ObservableObject {
         beat?.invalidate()
         beat = nil
         pings = nil
+        status = nil
+    }
+
+    /// #2440: the dictation over, the mic kept ready for the next: its input cut (`halt`, so
+    /// nothing is transcribed or kept), the engine, the heartbeat and the pings on. Off instead
+    /// when the mic never started (Done or ✕ while it got ready).
+    private func rest() {
+        halt()
+        guard micOn, engine.isRunning else { return micOff() }
+        ready.rest(at: Date())
         status = nil
     }
 
@@ -328,10 +352,25 @@ final class DictationService: ObservableObject {
     }
 
     private func write(_ s: Dictation.State) {
+        var s = s
+        s.micBeat = micOn ? Date() : nil   // #2440
         if !s.isRunning { ParakeetModel.shared.dictationEnded() }   // #2413: its idle release
         state = s
         store?.state = s
         DarwinPings.post(.changed)
+    }
+}
+
+/// #2440: the mic between dictations: ready from the end of one (Done, ✕, the stop on silence)
+/// till the next starts; off at Stop or after `minutes` with none, as Settings has it now, so a
+/// change there applies to the running wait.
+struct MicReady: Equatable {
+    private(set) var since: Date?
+
+    mutating func rest(at now: Date) { since = now }
+
+    func expired(at now: Date, minutes: Int) -> Bool {
+        since.map { now.timeIntervalSince($0) >= TimeInterval(minutes * 60) } ?? false
     }
 }
 
@@ -528,6 +567,11 @@ struct DictationScreen: View {
                         .foregroundStyle(.red)
                     Text("Keep talking: the Prosper keyboard types what you say.")
                         .foregroundStyle(.secondary)
+                case .ended? where service.micLive:   // #2440
+                    Label("The mic is ready", systemImage: "mic")
+                        .font(.title2.weight(.semibold))
+                    Text("Tap the mic in the Prosper keyboard to dictate again.")
+                        .foregroundStyle(.secondary)
                 case .ended?, .off?, nil:
                     Label("The mic is off", systemImage: "mic.slash")
                         .font(.title2.weight(.semibold))
@@ -542,7 +586,7 @@ struct DictationScreen: View {
                 }
                 Spacer()
                 Button(role: .destructive) { service.stop() } label: {
-                    Label(service.warm ? "Stop the Mic" : "Close", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                    Label(service.micLive ? "Stop the Mic" : "Close", systemImage: "stop.fill").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)

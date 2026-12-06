@@ -112,6 +112,8 @@ struct SettingsView: View {
     private var saveCopies = KeyboardSettings().saveCopies
     @AppStorage(KeyboardSettings.Key.cleansDictation, store: KeyboardSettings.store())   // #612
     private var cleansDictation = KeyboardSettings().cleansDictation
+    @AppStorage(Dictation.readyKey, store: KeyboardSettings.store())   // #2440: read on each tick
+    private var micReadyMinutes = Dictation.readyMinutes(nil)
     @AppStorage(ClipboardSync.key, store: KeyboardSettings.store())   // #621
     private var syncClips = true
     @AppStorage(KeyboardSettings.Key.languages, store: KeyboardSettings.store())
@@ -397,15 +399,18 @@ struct SettingsView: View {
 
             // The keyboards' mic key (#598).
             Section {
-                if dictation.warm {
+                if dictation.micLive {   // #2440: ready between dictations too
                     Button("Stop the Mic", role: .destructive) { dictation.stop() }
+                }
+                Picker("Keep the Mic Ready", selection: $micReadyMinutes) {   // #2440
+                    ForEach(Dictation.readyChoices, id: \.self) { Text("\($0) min").tag($0) }
                 }
                 if #available(iOS 26, *) { Toggle("Clean Up Dictation", isOn: $cleansDictation) }   // #612
                 SpeechModelRow(model: parakeet)   // #2413
             } header: {
                 Text("Dictation")
             } footer: {
-                Text("Add Dictate to the System Keyboard Toolbar, then tap it in any app to type what you say: in English, or in any of 25 languages, Bulgarian among them, once the speech model is on this iPhone. Each tap opens Prosper to turn the mic on; tap ◀ to go back and keep talking. Done or ✕ turns the mic off. Needs Full Access and iOS 26.\n\nClean Up Dictation: when you tap Done, Apple Intelligence on this iPhone fixes the punctuation, capitals and misheard words and drops fillers like “um”, keeping your words. If you edit the text before it finishes, your text stays as you said it. Needs Apple Intelligence.\n\nSpeech model: NVIDIA Parakeet TDT 0.6B v3, post-trained by Moondream, Core ML by FluidInference, under CC BY 4.0; run with FluidAudio, under the Apache License 2.0.")
+                Text("Add Dictate to the System Keyboard Toolbar, then tap it in any app to type what you say: in English, or in any of 25 languages, Bulgarian among them, once the speech model is on this iPhone. The first tap opens Prosper to turn the mic on; tap ◀ to go back and keep talking. Done or ✕ ends the dictation, and the mic stays ready, hearing nothing, for the time you choose, so the next tap starts at once. Stop the Mic turns it off. Needs Full Access and iOS 26.\n\nClean Up Dictation: when you tap Done, Apple Intelligence on this iPhone fixes the punctuation, capitals and misheard words and drops fillers like “um”, keeping your words. If you edit the text before it finishes, your text stays as you said it. Needs Apple Intelligence.\n\nSpeech model: NVIDIA Parakeet TDT 0.6B v3, post-trained by Moondream, Core ML by FluidInference, under CC BY 4.0; run with FluidAudio, under the Apache License 2.0.")
             }
             #endif
 

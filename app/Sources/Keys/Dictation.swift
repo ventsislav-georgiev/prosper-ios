@@ -2,7 +2,8 @@ import UIKit
 
 /// Speech-to-text from the system keyboards' toolbar (#598). A keyboard has no microphone,
 /// so its mic key hops to Prosper (`prosper://dictate?id=`), which starts the mic in the
-/// foreground and keeps it on in the background till Done or ✕ (`DictationService`). Back in the host,
+/// foreground and keeps it on in the background (`DictationService`): after Done or ✕ it stays
+/// ready for the next dictation, which needs no hop, for the minutes set in Settings (#2440). Back in the host,
 /// the keyboard drives it over the App Group: its `Request` file and Darwin pings one way,
 /// the app's `State` file (a heartbeat, the finished phrases, the unfinished tail) and a
 /// `changed` ping the other. Apple's English, or Parakeet's 25 languages once downloaded (#2413).
@@ -22,6 +23,14 @@ enum Dictation {
     static let leftover: TimeInterval = 60
     /// A dictation with no new words for this long ends as Done (`DictationService`).
     static let quiet: TimeInterval = 30
+    /// #2440: Settings' choices of how long the mic stays ready with no dictation, in minutes.
+    static let readyChoices = [5, 10, 15]
+    static let readyKey = "dictation.readyMinutes"
+    /// `readyKey` in `defaults`, 10 for none or one not offered.
+    static func readyMinutes(_ defaults: UserDefaults?) -> Int {
+        let m = defaults?.integer(forKey: readyKey) ?? 0
+        return readyChoices.contains(m) ? m : 10
+    }
 
     /// The keyboard's: the dictation it asked for, and how many of its phrases it has typed,
     /// so a reloaded keyboard types each exactly once.
@@ -39,7 +48,8 @@ enum Dictation {
             /// #2413: the mic off, Parakeet turning the whole recording into the text that
             /// replaces the preview; Done waits for it past `finishLimit`.
             case transcribing
-            /// `id` is over at Done or ✕ (the app's own on silence too), the mic off (#2412).
+            /// `id` is over at Done or ✕ (the app's own on silence too); the mic off (#2412), or
+            /// ready for the next (`micBeat`, #2440).
             case ended
             /// The mic is off: Stop, a call or Siri (`note`).
             case off
@@ -50,6 +60,10 @@ enum Dictation {
         var phrases: [String] = []
         var tail = ""
         var note: String?
+        /// #2440: the mic's own heartbeat, written with each state while the engine runs (also
+        /// ready between dictations); nil with it off. Apart from `heartbeat`, so a ready mic
+        /// never makes an old dictation's phrases fresh again (`leftover`).
+        var micBeat: Date?
 
         /// Preparing, listening or finishing: the mic on, or on its way.
         var isRunning: Bool { phase != .ended && phase != .off }
@@ -57,6 +71,11 @@ enum Dictation {
         /// The app is running a dictation with the mic on: a start needs no hop.
         func warm(at now: Date) -> Bool {
             isRunning && abs(now.timeIntervalSince(heartbeat)) < Dictation.stale
+        }
+
+        /// #2440: a dictation runs or the mic is ready for the next: a start needs no hop.
+        func startsWarm(at now: Date) -> Bool {
+            warm(at: now) || micBeat.map { abs(now.timeIntervalSince($0)) < Dictation.stale } == true
         }
     }
 
@@ -264,7 +283,7 @@ final class DictationClient {
         store.request = r
         request = r
         since = now()
-        if store.state?.warm(at: now()) == true {
+        if store.state?.startsWarm(at: now()) == true {   // #2440: a ready mic too
             ping(.start)
             strip = .starting
         } else {

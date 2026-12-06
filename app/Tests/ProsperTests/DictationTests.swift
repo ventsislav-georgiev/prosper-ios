@@ -3,7 +3,7 @@ import UIKit
 @testable import Prosper
 
 /// The keyboards' speech-to-text (#598): the App Group files and link, the heartbeat rule, the
-/// mic off at Done and ✕ (#2412), the strip's words, spacing, and the keyboard's client: each phrase typed once (a reload too),
+/// mic kept ready after Done and ✕ till Stop or the idle timeout (#2440), the strip's words, spacing, and the keyboard's client: each phrase typed once (a reload too),
 /// the hop, Done and ✕, leaving. A throwaway directory, a fixed clock and recorded pings
 /// throughout: no mic, no permission, no URL opened.
 @MainActor
@@ -41,8 +41,9 @@ final class DictationTests: XCTestCase {
 
     /// The app, as `DictationService` writes it: `id`'s phase, phrases and tail, beating now.
     private func app(_ id: UUID?, _ phase: Dictation.State.Phase, _ phrases: [String] = [], tail: String = "",
-                     note: String? = nil) {
-        store.state = Dictation.State(id: id, phase: phase, heartbeat: clock, phrases: phrases, tail: tail, note: note)
+                     note: String? = nil, micBeat: Date? = nil) {
+        store.state = Dictation.State(id: id, phase: phase, heartbeat: clock, phrases: phrases, tail: tail, note: note,
+                                      micBeat: micBeat)
     }
 
     func testFilesAndLinkRoundTrip() throws {
@@ -67,11 +68,18 @@ final class DictationTests: XCTestCase {
         XCTAssertTrue(s.warm(at: clock + 2.9))
         XCTAssertFalse(s.warm(at: clock + Dictation.stale), "stale: the app is gone")
         XCTAssertFalse(Dictation.State(id: nil, phase: .off, heartbeat: clock).warm(at: clock))
-        XCTAssertFalse(Dictation.State(id: nil, phase: .ended, heartbeat: clock).warm(at: clock), "#2412: the mic off after Done or ✕")
+        XCTAssertFalse(Dictation.State(id: nil, phase: .ended, heartbeat: clock).warm(at: clock), "no dictation runs after Done or ✕")
+        // #2440: a ready mic starts warm, by its own beat, never making the dictation warm again.
+        let ready = Dictation.State(id: nil, phase: .ended, heartbeat: clock - 600, micBeat: clock)
+        XCTAssertFalse(ready.warm(at: clock))
+        XCTAssertTrue(ready.startsWarm(at: clock + 2.9))
+        XCTAssertFalse(ready.startsWarm(at: clock + Dictation.stale), "stale: the app is gone")
+        XCTAssertFalse(Dictation.State(id: nil, phase: .ended, heartbeat: clock).startsWarm(at: clock), "the mic off")
+        XCTAssertTrue(s.startsWarm(at: clock), "a dictation runs")
     }
 
-    /// Done or ✕ while the mic is still getting ready wins: over there, ended (#2412: the mic
-    /// never turns on, not left ready), never listening. Once it listens, `finish` halts the
+    /// Done or ✕ while the mic is still getting ready wins: over there, ended (#2412: a mic not
+    /// yet on never turns on; #2440: one already on stays ready), never listening. Once it listens, `finish` halts the
     /// transcription first, so nothing changes here.
     func testStopWhilePreparing() {
         var s = Dictation.State(id: UUID(), phase: .preparing, heartbeat: clock)
@@ -86,24 +94,84 @@ final class DictationTests: XCTestCase {
         }
     }
 
-    /// #2412: ✕ ends the dictation for good: the keyboard's strip goes, and the app's state
-    /// after it (`ended`) is no warm mic, so the next tap opens Prosper to turn it on again.
-    func testCancelLeavesNoWarmMic() throws {
+    /// #2440: Done and ✕ end the dictation only: the app's state after either (`ended`, the mic's
+    /// beat on) starts the next dictation warm, with no hop.
+    func testDoneAndCancelKeepTheMicReady() throws {
         app(nil, .listening)
         let c = client()
         c.appear()
         c.tap()
-        let id = try XCTUnwrap(store.request?.id)
-        app(id, .listening, ["One."], tail: "two")
+        var id = try XCTUnwrap(store.request?.id)
+        app(id, .listening, ["One."], tail: "two", micBeat: clock)
         c.sync()
         c.cancel()
         XCTAssertEqual(pings, [.start, .cancel])
         XCTAssertEqual(c.strip, .idle)
-        app(id, .ended, ["One."])   // the service's answer to the ping
-        XCTAssertEqual(store.state?.warm(at: clock), false)
+        app(id, .ended, ["One."], micBeat: clock)   // the service's answer to ✕
+        XCTAssertEqual(store.state?.warm(at: clock), false, "no dictation runs")
+        clock += 60
+        app(id, .ended, ["One."], micBeat: clock)   // a ready tick
         c.tap()
-        XCTAssertEqual(pings, [.start, .cancel], "no warm start")
+        XCTAssertEqual(pings, [.start, .cancel, .start], "✕: warm start")
+        XCTAssertEqual(c.strip, .starting)
+        id = try XCTUnwrap(store.request?.id)
+        app(id, .listening, ["Three."], micBeat: clock)
+        c.sync()
+        c.done()
+        app(id, .ended, ["Three."], micBeat: clock)   // Done's answer
+        c.sync()
+        XCTAssertEqual(c.strip, .idle)
+        c.tap()
+        XCTAssertEqual(pings, [.start, .cancel, .start, .stop, .start], "Done: warm start")
+        XCTAssertTrue(opened.isEmpty, "never a hop")
+        XCTAssertEqual(typed, ["One.", "Three."])
+    }
+
+    /// #2440: Stop the Mic, a call or the idle timeout turn it off (`off`, no mic beat), and an
+    /// app gone stops beating: the next tap opens Prosper again.
+    func testStoppedMicHops() throws {
+        app(UUID(), .off, micBeat: nil)
+        let c = client()
+        c.appear()
+        c.tap()
+        XCTAssertEqual(pings, [], "no warm start")
         XCTAssertEqual(opened, [Dictation.url(try XCTUnwrap(store.request?.id))], "the hop")
+
+        let d = client()
+        app(UUID(), .ended, micBeat: clock - Dictation.stale)   // Prosper suspended or killed
+        d.tap()
+        XCTAssertEqual(pings, [])
+        XCTAssertEqual(opened.count, 2)
+    }
+
+    /// #2440: the ready mic's idle timeout, on Settings' value as it is at each tick, so a change
+    /// applies to the running wait; none before a dictation ended.
+    func testMicReadyTimesOut() {
+        var ready = MicReady()
+        XCTAssertFalse(ready.expired(at: clock + 3600, minutes: 5), "not ready: no timeout")
+        ready.rest(at: clock)
+        XCTAssertFalse(ready.expired(at: clock + 599, minutes: 10))
+        XCTAssertTrue(ready.expired(at: clock + 600, minutes: 10))
+        XCTAssertFalse(ready.expired(at: clock + 420, minutes: 15))
+        XCTAssertTrue(ready.expired(at: clock + 420, minutes: 5), "picked 5 at 7 min: off at the next tick")
+        ready.rest(at: clock + 420)   // the next dictation's end restarts it
+        XCTAssertFalse(ready.expired(at: clock + 600, minutes: 5))
+        XCTAssertNil(MicReady().since)
+    }
+
+    /// #2440: Settings' minutes: 5, 10 or 15, 10 by default and for anything else.
+    func testReadyMinutesSetting() throws {
+        let suite = "DictationTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(Dictation.readyMinutes(nil), 10)
+        XCTAssertEqual(Dictation.readyMinutes(defaults), 10)
+        defaults.set(15, forKey: Dictation.readyKey)
+        XCTAssertEqual(Dictation.readyMinutes(defaults), 15)
+        defaults.set(5, forKey: Dictation.readyKey)
+        XCTAssertEqual(Dictation.readyMinutes(defaults), 5)
+        defaults.set(7, forKey: Dictation.readyKey)
+        XCTAssertEqual(Dictation.readyMinutes(defaults), 10)
     }
 
     /// #2412: the strip's words whole when they fit; else the newest that do, cut at a word.
