@@ -20,30 +20,30 @@ final class ParakeetTests: XCTestCase {
     }
 
     func testManifestIsPinnedAndWhole() {
-        let files = ParakeetModel.files
+        let files = SpeechModel.Spec.parakeet.files
         XCTAssertEqual(Set(files.map(\.path)).count, files.count)
         XCTAssertTrue(files.allSatisfy { $0.sha256.count == 64 && $0.sha256.allSatisfy(\.isHexDigit) && $0.size > 0 })
         for model in ["Preprocessor", "Encoder", "Decoder", "JointDecisionv3"] {
             XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/weights/weight.bin" }, model)
         }
         XCTAssertTrue(files.contains { $0.path == "parakeet_vocab.json" })
-        XCTAssertEqual(ParakeetModel.totalBytes, 632_162_964)   // "~630 MB" in Settings
-        XCTAssertEqual(ParakeetModel.revision.count, 40)
-        XCTAssertEqual(ParakeetModel.url(for: files[0]).absoluteString,
-                       "https://huggingface.co/FluidInference/parakeet-ultra-coreml/resolve/\(ParakeetModel.revision)/Preprocessor.mlmodelc/analytics/coremldata.bin")
-        XCTAssertTrue(ParakeetModel.directory.path.contains("/Library/Application Support/SpeechModels/"))
+        XCTAssertEqual(SpeechModel.Spec.parakeet.totalBytes, 632_162_964)   // "~630 MB" in Settings
+        XCTAssertEqual(SpeechModel.Spec.parakeet.revision.count, 40)
+        XCTAssertEqual(SpeechModel.Spec.parakeet.url(for: files[0]).absoluteString,
+                       "https://huggingface.co/FluidInference/parakeet-ultra-coreml/resolve/\(SpeechModel.Spec.parakeet.revision)/Preprocessor.mlmodelc/analytics/coremldata.bin")
+        XCTAssertTrue(SpeechModel.Spec.parakeet.directory.path.contains("/Library/Application Support/SpeechModels/"))
     }
 
     func testABadDigestOrSizeIsRejected() throws {
         let body = Data("hello".utf8)
         let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         let destination = dir.appendingPathComponent("a/b.bin")
-        for file in [ParakeetModel.File(path: "a/b.bin", size: 5, sha256: String(repeating: "0", count: 64)),
-                     ParakeetModel.File(path: "a/b.bin", size: 6, sha256: good)] {
+        for file in [SpeechModel.File(path: "a/b.bin", size: 5, sha256: String(repeating: "0", count: 64)),
+                     SpeechModel.File(path: "a/b.bin", size: 6, sha256: good)] {
             let temp = dir.appendingPathComponent("b.partial")
             try body.write(to: temp)
-            XCTAssertThrowsError(try ParakeetModel.accept(temp, as: file, at: destination)) {
-                XCTAssertEqual($0 as? ParakeetModel.ModelError, .corrupt("a/b.bin"))
+            XCTAssertThrowsError(try SpeechModel.accept(temp, as: file, at: destination)) {
+                XCTAssertEqual($0 as? SpeechModel.ModelError, .corrupt("a/b.bin"))
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
@@ -51,34 +51,34 @@ final class ParakeetTests: XCTestCase {
 
         let temp = dir.appendingPathComponent("b.partial")
         try body.write(to: temp)
-        let file = ParakeetModel.File(path: "a/b.bin", size: 5, sha256: good)
-        try ParakeetModel.accept(temp, as: file, at: destination)
+        let file = SpeechModel.File(path: "a/b.bin", size: 5, sha256: good)
+        try SpeechModel.accept(temp, as: file, at: destination)
         XCTAssertEqual(try Data(contentsOf: destination), body)
-        XCTAssertTrue(ParakeetModel.isDownloaded(in: dir, files: [file]))
-        XCTAssertFalse(ParakeetModel.isDownloaded(in: dir, files: [file, ParakeetModel.File(path: "c", size: 1, sha256: good)]))
-        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
+        XCTAssertTrue(SpeechModel.isDownloaded(in: dir, files: [file]))
+        XCTAssertFalse(SpeechModel.isDownloaded(in: dir, files: [file, SpeechModel.File(path: "c", size: 1, sha256: good)]))
+        XCTAssertEqual(SpeechModel.bytesOnDisk(in: dir, files: [file]), 5)
     }
 
     /// #2425: a cancelled download's stray `.partial` is removed, and never counted in the size.
     func testStrayPartialsAreRemovedAndNotCounted() throws {
-        let file = ParakeetModel.File(path: "a/b.bin", size: 5, sha256: "")
+        let file = SpeechModel.File(path: "a/b.bin", size: 5, sha256: "")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("a"), withIntermediateDirectories: true)
         try Data("hello".utf8).write(to: dir.appendingPathComponent("a/b.bin"))
         let stray = dir.appendingPathComponent("a/.x.partial")
         try Data(count: 1000).write(to: stray)
-        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
-        ParakeetModel.removeStrayPartials(in: dir)
+        XCTAssertEqual(SpeechModel.bytesOnDisk(in: dir, files: [file]), 5)
+        SpeechModel.removeStrayPartials(in: dir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stray.path))
-        XCTAssertTrue(ParakeetModel.isDownloaded(in: dir, files: [file]))
-        XCTAssertEqual(ParakeetModel.bytesOnDisk(in: dir, files: [file]), 5)
+        XCTAssertTrue(SpeechModel.isDownloaded(in: dir, files: [file]))
+        XCTAssertEqual(SpeechModel.bytesOnDisk(in: dir, files: [file]), 5)
     }
 
     /// A cold launch by the keyboard's hop finds it downloaded, not loaded: still Parakeet.
     func testParakeetOnceDownloadedElseApple() {
-        for phase: ParakeetModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
+        for phase: SpeechModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
             XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG", "en-US"]), .apple, "\(phase)")
         }
-        for phase: ParakeetModel.Phase in [.downloaded, .loading, .ready] {
+        for phase: SpeechModel.Phase in [.downloaded, .loading, .ready] {
             XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG", "en-US"]), .parakeet(preview: false), "\(phase)")
         }
         XCTAssertEqual(DictationService.chooseEngine(for: .downloaded, preferred: ["en-US"]), .parakeet(preview: true))
@@ -90,12 +90,12 @@ final class ParakeetTests: XCTestCase {
     /// #2441: Bulgarian is Parakeet's alone, no Apple preview, nil (the note) without the model;
     /// English keeps Apple's route, its preview whatever the first language; Automatic as before.
     func testChooseEngineByLanguage() {
-        for phase: ParakeetModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
+        for phase: SpeechModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
             XCTAssertNil(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .bg), "\(phase)")
             XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .en), .apple, "\(phase)")
             XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .auto), .apple, "\(phase)")
         }
-        for phase: ParakeetModel.Phase in [.downloaded, .loading, .ready] {
+        for phase: SpeechModel.Phase in [.downloaded, .loading, .ready] {
             for preferred in [["en-US"], ["bg-BG"]] {
                 XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: preferred, language: .bg), .parakeet(preview: false))
                 XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: preferred, language: .en), .parakeet(preview: true))
@@ -107,9 +107,84 @@ final class ParakeetTests: XCTestCase {
 
     /// #2441: the pick as FluidAudio's script filter; none for Automatic.
     func testLanguageMapsToTheScriptFilter() {
-        XCTAssertNil(ParakeetModel.fluid(.auto))
-        XCTAssertEqual(ParakeetModel.fluid(.bg)?.rawValue, "bg")
-        XCTAssertEqual(ParakeetModel.fluid(.en)?.rawValue, "en")
+        XCTAssertNil(SpeechModel.fluid(.auto))
+        XCTAssertEqual(SpeechModel.fluid(.bg)?.rawValue, "bg")
+        XCTAssertEqual(SpeechModel.fluid(.en)?.rawValue, "en")
+    }
+
+    /// #2443: Nemotron's manifest: one revision, every file sized and digested, only what the
+    /// fp16 offline path reads from coreml/ (no int8, streaming or .mlpackage copies).
+    func testNemotronManifestIsPinnedAndOnlyWhatItLoads() {
+        let spec = SpeechModel.Spec.nemotron
+        let files = spec.files
+        XCTAssertEqual(spec.revision.count, 40)
+        XCTAssertTrue(spec.revision.allSatisfy(\.isHexDigit))
+        XCTAssertEqual(Set(files.map(\.path)).count, files.count)
+        XCTAssertTrue(files.allSatisfy { $0.sha256.count == 64 && $0.sha256.allSatisfy(\.isHexDigit) && $0.size > 0 })
+        let bundles = ["nemotron_unified_encoder", "nemotron_unified_decoder", "nemotron_unified_joint_decision_single_step"]
+        for bundle in bundles {
+            XCTAssertTrue(files.contains { $0.path == "\(bundle).mlmodelc/weights/weight.bin" }, bundle)
+            XCTAssertTrue(files.contains { $0.path == "\(bundle).mlmodelc/model.mil" }, bundle)
+        }
+        XCTAssertTrue(files.allSatisfy { f in f.path == "vocab.json" || bundles.contains { f.path.hasPrefix("\($0).mlmodelc/") } })
+        XCTAssertFalse(files.contains { $0.path.contains("int8") || $0.path.contains("streaming") || $0.path.contains(".mlpackage") })
+        XCTAssertEqual(spec.totalBytes, 1_222_476_882)   // "~1.2 GB" in Settings
+        XCTAssertEqual(spec.url(for: files.last!).absoluteString,
+                       "https://huggingface.co/FluidInference/nemotron-labs-unified-asr-0.6b-coreml/resolve/\(spec.revision)/coreml/vocab.json")
+        XCTAssertTrue(spec.directory.path.contains("/Library/Application Support/SpeechModels/nemotron-unified-"))
+        XCTAssertNotEqual(spec.directory, SpeechModel.Spec.parakeet.directory)
+        XCTAssertTrue(SpeechModel.Spec.parakeet.folder.isEmpty)
+    }
+
+    /// #2443: the chosen model when it's on the phone, else the other one there, else Apple's;
+    /// the language then as before: Bulgarian needs a model, English keeps Apple's preview.
+    func testTheModelChoiceAcrossDownloadsChoicesAndLanguages() {
+        let sets: [Set<SpeechModel.Kind>] = [[], [.parakeet], [.nemotron], [.parakeet, .nemotron]]
+        for onPhone in sets {
+            for chosen in [nil] + SpeechModel.Kind.allCases.map(Optional.some) {
+                let kind = SpeechModel.pick(chosen, onPhone: onPhone)
+                switch onPhone.count {
+                case 0: XCTAssertNil(kind)
+                case 1: XCTAssertEqual(kind, onPhone.first)
+                default: XCTAssertEqual(kind, chosen ?? .parakeet)
+                }
+                let phase: SpeechModel.Phase = kind == nil ? .absent : .downloaded
+                for language in Dictation.Language.allCases {
+                    let engine = DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: language)
+                    switch (kind, language) {
+                    case (nil, .bg): XCTAssertNil(engine)
+                    case (nil, _): XCTAssertEqual(engine, .apple)
+                    case (_, .en): XCTAssertEqual(engine, .parakeet(preview: true))
+                    case (_, _): XCTAssertEqual(engine, .parakeet(preview: false))
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(SpeechModel.prompt(.auto).rawValue, "auto")
+        XCTAssertEqual(SpeechModel.prompt(.bg).promptId, 30)
+        XCTAssertEqual(SpeechModel.prompt(.en).promptId, 0)
+    }
+
+    /// #2443: `current` follows the choice among the models on the phone, and only one stays
+    /// loaded: the others let go before one loads, unless a dictation still uses them.
+    func testOneModelLoadedAtATime() {
+        let parakeet = SpeechModel(.parakeet, phase: .ready)
+        let nemotron = SpeechModel(.nemotron, phase: .downloaded)
+        let both = [parakeet, nemotron]
+        XCTAssertTrue(SpeechModel.current(chosen: .nemotron, among: both) === nemotron)
+        XCTAssertTrue(SpeechModel.current(chosen: .parakeet, among: both) === parakeet)
+        XCTAssertTrue(SpeechModel.current(chosen: nil, among: both) === parakeet)
+        let alone = SpeechModel(.nemotron, phase: .absent)
+        XCTAssertTrue(SpeechModel.current(chosen: .nemotron, among: [parakeet, alone]) === parakeet)
+
+        parakeet.dictationStarted()
+        SpeechModel.releaseOthers(than: nemotron, in: both)
+        XCTAssertEqual(parakeet.phase, .ready, "a dictation still uses it")
+        parakeet.dictationEnded()
+        SpeechModel.releaseOthers(than: nemotron, in: both)
+        XCTAssertEqual(parakeet.phase, .downloaded)
+        XCTAssertNil(parakeet.idleRelease)
+        XCTAssertEqual(nemotron.phase, .downloaded)
     }
 
     func testParakeetsTextReplacesThePreview() {
@@ -177,33 +252,33 @@ final class ParakeetTests: XCTestCase {
     /// Done waits for a load still running, at most `loadWait`; past it, nothing (the fallback).
     func testDoneWaitsForTheLoadBounded() async throws {
         var start = Date()
-        let none: Int? = await ParakeetModel.wait(within: 0.3, while: { true }) { nil }
+        let none: Int? = await SpeechModel.wait(within: 0.3, while: { true }) { nil }
         XCTAssertNil(none)
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.3)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
 
         start = Date()
-        let late = await ParakeetModel.wait(within: 30, while: { true }) { Date().timeIntervalSince(start) > 0.2 ? 7 : nil }
+        let late = await SpeechModel.wait(within: 30, while: { true }) { Date().timeIntervalSince(start) > 0.2 ? 7 : nil }
         XCTAssertEqual(late, 7)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
 
         start = Date()
-        let failed: Int? = await ParakeetModel.wait(within: 30, while: { false }) { nil }   // the load failed
+        let failed: Int? = await SpeechModel.wait(within: 30, while: { false }) { nil }   // the load failed
         XCTAssertNil(failed)
         XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
-        XCTAssertEqual(ParakeetModel.loadWait, 30)
+        XCTAssertEqual(SpeechModel.loadWait, 30)
 
         do {   // no load running and none loaded: at once
-            _ = try await ParakeetModel(phase: .failed("no")).transcribe([Float](repeating: 0, count: 32_000))
+            _ = try await SpeechModel(.parakeet, phase: .failed("no")).transcribe([Float](repeating: 0, count: 32_000))
             XCTFail("transcribed without a model")
         } catch {
-            XCTAssertEqual(error as? ParakeetModel.ModelError, .notReady)
+            XCTAssertEqual(error as? SpeechModel.ModelError, .notReady)
         }
     }
 
     /// Let go after the last dictation's `idleDelay`; the next dictation cancels that.
     func testIdleReleaseAfterTheLastDictation() async throws {
-        let model = ParakeetModel(phase: .ready)
+        let model = SpeechModel(.parakeet, phase: .ready)
         XCTAssertEqual(model.idleDelay, .seconds(180))
         model.idleDelay = .milliseconds(100)
         model.dictationStarted()
@@ -222,7 +297,7 @@ final class ParakeetTests: XCTestCase {
 
     /// A memory warning lets it go, unless a dictation records or transcribes.
     func testMemoryWarningReleasesWhenIdle() async throws {
-        let model = ParakeetModel(phase: .ready)
+        let model = SpeechModel(.parakeet, phase: .ready)
         model.dictationStarted()
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         try await Task.sleep(nanoseconds: 200_000_000)

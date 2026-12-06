@@ -13,7 +13,8 @@ import Speech
 /// on the device, in English: `SpeechTranscriber`, or `DictationTranscriber` where the
 /// hardware lacks it. A call, Siri or a route change ends it; the next tap opens Prosper again.
 ///
-/// #2413: with Parakeet downloaded (`ParakeetModel`), the whole dictation is recorded too while
+/// #2413: with Parakeet downloaded (`SpeechModel`; #2443: or Nemotron, as Settings picks), the
+/// whole dictation is recorded too while
 /// the model loads, and at Done (or the stop on silence) Parakeet's text of it replaces the
 /// preview: Apple's live words where the user's first language is English, else "Listening…".
 /// If Parakeet fails, the preview goes in as heard, or nothing and a note without one. Without
@@ -62,6 +63,8 @@ final class DictationService: ObservableObject {
     private let recording = Feed()
     private let audio = Recording()
     private var held = ""
+    /// #2443: the dictation's speech model, picked at its start.
+    private var model = SpeechModel.parakeet
     /// #2414: Parakeet's live words once the model is ready; nil with Apple alone.
     private var live: LivePreview?
 
@@ -75,7 +78,7 @@ final class DictationService: ObservableObject {
     /// preview where the user's first language is English; Apple alone otherwise. #2441: held to
     /// Bulgarian, Parakeet with no Apple preview, nil without the model; held to English, Apple's
     /// preview always.
-    static func chooseEngine(for model: ParakeetModel.Phase, preferred: [String],
+    static func chooseEngine(for model: SpeechModel.Phase, preferred: [String],
                              language: Dictation.Language = .auto) -> Engine? {
         switch model {
         case .downloaded, .loading, .ready: break
@@ -140,7 +143,8 @@ final class DictationService: ObservableObject {
     func start(_ id: UUID) {
         guard !(warm && state?.id == id), #available(iOS 26, *) else { return }
         halt()
-        ParakeetModel.shared.dictationStarted()   // #2413: its load, alongside the mic's start
+        model = SpeechModel.current()   // #2443
+        model.dictationStarted(language: language)   // #2413: its load, alongside the mic's start
         write(Dictation.State(id: id, phase: .preparing, heartbeat: Date()))
         keepAlive()
         Task { await begin(id) }
@@ -148,7 +152,7 @@ final class DictationService: ObservableObject {
 
     @available(iOS 26, *)
     private func begin(_ id: UUID) async {
-        guard let choice = Self.chooseEngine(for: ParakeetModel.shared.phase, preferred: Locale.preferredLanguages,
+        guard let choice = Self.chooseEngine(for: model.phase, preferred: Locale.preferredLanguages,
                                              language: language) else {
             return end("Bulgarian needs the speech model — download it in Settings")   // #2441
         }
@@ -172,7 +176,7 @@ final class DictationService: ObservableObject {
             if choice != .apple {   // #2413
                 audio.reset()
                 recording.attach(Recording.format) { [audio] in audio.append($0) }
-                live = LivePreview(ParakeetModel.shared)
+                live = LivePreview(model)
             }
             if !engine.isRunning { try startMic() }
             status = nil
@@ -278,7 +282,7 @@ final class DictationService: ObservableObject {
         update { $0.phase = .transcribing }
         keepAlive()
         await preview?.settled()   // #2414: never two passes at once
-        let text = try? await ParakeetModel.shared.transcribe(audio.take(), language: language)   // #2441
+        let text = try? await model.transcribe(audio.take(), language: language)   // #2441
         guard state?.id == id, state?.phase == .transcribing else { return }
         rest()
         update { $0.settle(text) }
@@ -372,7 +376,7 @@ final class DictationService: ObservableObject {
     private func write(_ s: Dictation.State) {
         var s = s
         s.micBeat = micOn ? Date() : nil   // #2440
-        if !s.isRunning { ParakeetModel.shared.dictationEnded() }   // #2413: its idle release
+        if !s.isRunning { SpeechModel.all.forEach { $0.dictationEnded() } }   // #2413: its idle release
         state = s
         store?.state = s
         DarwinPings.post(.changed)
@@ -634,14 +638,14 @@ struct DictationScreen: View {
     }
 }
 
-/// #2414: what the live preview transcribes with; `ParakeetModel` in the app, a fake in tests.
+/// #2414: what the live preview transcribes with; `SpeechModel` in the app, a fake in tests.
 @MainActor
 protocol PreviewTranscriber: AnyObject {
     var isReady: Bool { get }
     func transcribe(_ samples: [Float], language: Dictation.Language) async throws -> String
 }
 
-extension ParakeetModel: PreviewTranscriber {
+extension SpeechModel: PreviewTranscriber {
     var isReady: Bool { phase == .ready }
 }
 
