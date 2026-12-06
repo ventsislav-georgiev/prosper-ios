@@ -174,6 +174,50 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(Dictation.readyMinutes(defaults), 10)
     }
 
+    /// #2441: Automatic by default and for anything unknown; the pick kept by its raw value.
+    func testLanguageSetting() throws {
+        let suite = "DictationTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(Dictation.language(nil), .auto)
+        XCTAssertEqual(Dictation.language(defaults), .auto)
+        defaults.set("bg", forKey: Dictation.languageKey)
+        XCTAssertEqual(Dictation.language(defaults), .bg)
+        defaults.set("en", forKey: Dictation.languageKey)
+        XCTAssertEqual(Dictation.language(defaults), .en)
+        defaults.set("fr", forKey: Dictation.languageKey)
+        XCTAssertEqual(Dictation.language(defaults), .auto)
+        XCTAssertEqual(Dictation.languageKey, "dictation.language")
+    }
+
+    /// #2441: the strip's chip shows the pick and cycles Auto, BG, EN into the shared key;
+    /// hidden with Done (opening, cleaning, a note).
+    func testStripLanguageChipCycles() throws {
+        let suite = "DictationTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let strip = DictationStrip(done: {}, cancel: {})
+        strip.defaults = { defaults }
+        strip.show(.listening(""))
+        XCTAssertFalse(strip.languageButton.isHidden)
+        XCTAssertEqual(strip.languageButton.configuration?.attributedTitle.map { String($0.characters) }, "Auto")
+        var seen: [String?] = []
+        for _ in 0..<3 {
+            strip.languageButton.sendActions(for: .touchUpInside)
+            seen.append(defaults.string(forKey: Dictation.languageKey))
+        }
+        XCTAssertEqual(seen, ["bg", "en", "auto"])
+        strip.languageButton.sendActions(for: .touchUpInside)
+        XCTAssertEqual(strip.languageButton.configuration?.attributedTitle.map { String($0.characters) }, "BG")
+        XCTAssertEqual(strip.languageButton.accessibilityLabel, "Dictation language: Bulgarian")
+        strip.show(.cleaning)
+        XCTAssertTrue(strip.languageButton.isHidden)
+        strip.show(.starting)
+        XCTAssertFalse(strip.languageButton.isHidden)
+        strip.note("The mic stopped")
+        XCTAssertTrue(strip.languageButton.isHidden)
+    }
+
     /// #2412: the strip's words whole when they fit; else the newest that do, cut at a word.
     func testStripKeepsTheNewestWords() {
         let fits10 = { (t: String) in t.count <= 10 }

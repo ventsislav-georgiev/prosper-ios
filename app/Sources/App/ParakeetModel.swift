@@ -305,15 +305,25 @@ final class ParakeetModel: ObservableObject {
     }
 
     /// A whole recording, 16 kHz mono, to text; "" when nothing was said. #2413: waits up to
-    /// `loadWait` for a load still running; past it, or once it failed, `notReady`.
-    func transcribe(_ samples: [Float]) async throws -> String {
+    /// `loadWait` for a load still running; past it, or once it failed, `notReady`. #2441: held to
+    /// `language`'s script (FluidAudio's token filter), any of its 25 with `.auto`.
+    func transcribe(_ samples: [Float], language: Dictation.Language = .auto) async throws -> String {
         let manager = await Self.wait(within: Self.loadWait, while: { self.loadTask != nil }) { self.manager }
         guard let manager else { throw ModelError.notReady }
         // Under a second: Parakeet wants one, and it's no dictation.
         guard samples.count >= 16_000 else { return "" }
         var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        return try await manager.transcribe(samples, decoderState: &state).text
+        return try await manager.transcribe(samples, decoderState: &state, language: Self.fluid(language)).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// #2441: FluidAudio's script filter for the pick; none for Automatic.
+    nonisolated static func fluid(_ language: Dictation.Language) -> Language? {
+        switch language {
+        case .auto: nil
+        case .bg: .bulgarian
+        case .en: .english
+        }
     }
 
     /// #2413: `value` once it has one, polled while `pending`, for `limit` seconds at most.

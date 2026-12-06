@@ -32,6 +32,27 @@ enum Dictation {
         return readyChoices.contains(m) ? m : 10
     }
 
+    /// #2441: the spoken language, Settings' or the strip's chip: Automatic (any of Parakeet's,
+    /// or Apple's English), or held to Bulgarian or English. The app reads it at each dictation's
+    /// start and each Parakeet pass. A plain enum, for the next model to map as it needs.
+    enum Language: String, CaseIterable {
+        case auto, bg, en
+        var name: String {
+            switch self { case .auto: "Automatic"; case .bg: "Bulgarian"; case .en: "English" }
+        }
+        /// The strip's chip.
+        var short: String {
+            switch self { case .auto: "Auto"; case .bg: "BG"; case .en: "EN" }
+        }
+        /// The chip's tap: Auto, BG, EN, round again.
+        var next: Language { Self.allCases[(Self.allCases.firstIndex(of: self)! + 1) % Self.allCases.count] }
+    }
+    static let languageKey = "dictation.language"
+    /// `languageKey` in `defaults`, Automatic for none or one unknown.
+    static func language(_ defaults: UserDefaults?) -> Language {
+        defaults?.string(forKey: languageKey).flatMap(Language.init(rawValue:)) ?? .auto
+    }
+
     /// The keyboard's: the dictation it asked for, and how many of its phrases it has typed,
     /// so a reloaded keyboard types each exactly once.
     struct Request: Codable, Equatable {
@@ -347,9 +368,14 @@ final class DictationClient {
 
 /// The strip over the suggestion bar while dictating (#598): a red dot, the words not yet
 /// typed, Done and ✕; while cleaning up (#612) a spinner in the dot's place, ✕ to keep it as spoken.
+/// #2441: by Done, the language chip: a tap cycles Auto, BG, EN, in the App Group's
+/// `Dictation.languageKey`, which the app reads at the next Parakeet pass and dictation start.
 final class DictationStrip: UIView {
     let label = UILabel()
     let doneButton = UIButton(configuration: .plain())
+    let languageButton = UIButton(configuration: .plain())
+    /// #2441: where the chip's pick goes; the App Group's, a scratch suite in tests.
+    var defaults: () -> UserDefaults? = KeyboardSettings.store
     let cancelButton = UIButton(configuration: .plain())
     let spinner = UIActivityIndicatorView(style: .medium)
     private let dot = UIView()
@@ -376,6 +402,8 @@ final class DictationStrip: UIView {
         label.numberOfLines = 3
         doneButton.configuration?.title = "Done"
         doneButton.addAction(UIAction { _ in done() }, for: .touchUpInside)
+        languageButton.configuration?.contentInsets = .init(top: 4, leading: 6, bottom: 4, trailing: 6)
+        languageButton.addAction(UIAction { [weak self] _ in self?.cycleLanguage() }, for: .touchUpInside)
         cancelButton.configuration?.image = UIImage(systemName: "xmark")
         cancelButton.accessibilityLabel = "Cancel dictation"
         cancelButton.addAction(UIAction { [weak self] _ in
@@ -389,7 +417,7 @@ final class DictationStrip: UIView {
         status.alignment = .center
         status.translatesAutoresizingMaskIntoConstraints = false
         middle.addSubview(status)
-        let row = UIStackView(arrangedSubviews: [cancelButton, middle, doneButton])
+        let row = UIStackView(arrangedSubviews: [cancelButton, middle, languageButton, doneButton])
         row.spacing = 4
         row.alignment = .center
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -410,7 +438,7 @@ final class DictationStrip: UIView {
             dot.widthAnchor.constraint(equalToConstant: 10),
             dot.heightAnchor.constraint(equalToConstant: 10),
         ])
-        for b in [cancelButton, doneButton] { b.setContentHuggingPriority(.required, for: .horizontal) }
+        for b in [cancelButton, languageButton, doneButton] { b.setContentHuggingPriority(.required, for: .horizontal) }
         middle.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -424,6 +452,7 @@ final class DictationStrip: UIView {
         label.textColor = TerminalKeyboard.Style.label
         doneButton.configuration?.baseForegroundColor = TerminalKeyboard.Style.accent
         cancelButton.configuration?.baseForegroundColor = TerminalKeyboard.Style.icon
+        languageButton.configuration?.baseForegroundColor = TerminalKeyboard.Style.hint
         spinner.color = TerminalKeyboard.Style.hint
         micOff.tintColor = TerminalKeyboard.Style.hint
     }
@@ -435,6 +464,8 @@ final class DictationStrip: UIView {
         micOff.isHidden = true
         isHidden = strip == .idle
         doneButton.isHidden = strip == .opening || strip == .cleaning
+        languageButton.isHidden = doneButton.isHidden
+        showLanguage()
         cancelButton.accessibilityLabel = strip == .cleaning ? "Keep as spoken" : "Cancel dictation"
         switch strip {
         case .idle: text = ""
@@ -473,6 +504,7 @@ final class DictationStrip: UIView {
         noting = true
         isHidden = false
         doneButton.isHidden = true
+        languageButton.isHidden = true
         dot.isHidden = true
         micOff.isHidden = false
         cancelButton.accessibilityLabel = "Dismiss"
@@ -484,6 +516,18 @@ final class DictationStrip: UIView {
         noteTimer = Timer.scheduledTimer(withTimeInterval: Self.noteShown, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { if self?.noting == true { self?.show(.idle) } }
         }
+    }
+
+    /// #2441: the chip's tap: the next language, kept for the app.
+    func cycleLanguage() {
+        defaults()?.set(Dictation.language(defaults()).next.rawValue, forKey: Dictation.languageKey)
+        showLanguage()
+    }
+
+    private func showLanguage() {
+        let l = Dictation.language(defaults())
+        languageButton.configuration?.attributedTitle = AttributedString(l.short, attributes: .init([.font: UIFont.systemFont(ofSize: 13, weight: .semibold)]))
+        languageButton.accessibilityLabel = "Dictation language: \(l.name)"
     }
 
     /// #2417: a tap on a note clears it.

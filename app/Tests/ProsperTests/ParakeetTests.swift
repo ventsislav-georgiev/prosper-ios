@@ -87,6 +87,31 @@ final class ParakeetTests: XCTestCase {
         XCTAssertEqual(DictationService.chooseEngine(for: .ready, preferred: []), .parakeet(preview: false))
     }
 
+    /// #2441: Bulgarian is Parakeet's alone, no Apple preview, nil (the note) without the model;
+    /// English keeps Apple's route, its preview whatever the first language; Automatic as before.
+    func testChooseEngineByLanguage() {
+        for phase: ParakeetModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
+            XCTAssertNil(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .bg), "\(phase)")
+            XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .en), .apple, "\(phase)")
+            XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .auto), .apple, "\(phase)")
+        }
+        for phase: ParakeetModel.Phase in [.downloaded, .loading, .ready] {
+            for preferred in [["en-US"], ["bg-BG"]] {
+                XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: preferred, language: .bg), .parakeet(preview: false))
+                XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: preferred, language: .en), .parakeet(preview: true))
+            }
+            XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["bg-BG"], language: .auto), .parakeet(preview: false))
+            XCTAssertEqual(DictationService.chooseEngine(for: phase, preferred: ["en-US"], language: .auto), .parakeet(preview: true))
+        }
+    }
+
+    /// #2441: the pick as FluidAudio's script filter; none for Automatic.
+    func testLanguageMapsToTheScriptFilter() {
+        XCTAssertNil(ParakeetModel.fluid(.auto))
+        XCTAssertEqual(ParakeetModel.fluid(.bg)?.rawValue, "bg")
+        XCTAssertEqual(ParakeetModel.fluid(.en)?.rawValue, "en")
+    }
+
     func testParakeetsTextReplacesThePreview() {
         var s = Dictation.State(id: UUID(), phase: .transcribing, heartbeat: Date(), tail: "the dentist on Tuesday")
         s.settle("Зъболекарят във вторник.")
@@ -243,10 +268,12 @@ final class ParakeetTests: XCTestCase {
 private final class FakeTranscriber: PreviewTranscriber {
     var isReady = true
     private(set) var calls: [Int] = []
+    private(set) var languages: [Dictation.Language] = []
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    func transcribe(_ samples: [Float]) async throws -> String {
+    func transcribe(_ samples: [Float], language: Dictation.Language) async throws -> String {
         calls.append(samples.count)
+        languages.append(language)
         await withCheckedContinuation { waiting.append($0) }
         return "w\(samples.count)"
     }
@@ -307,6 +334,22 @@ extension ParakeetTests {
         XCTAssertEqual(shown.last, "w120 w80")
         XCTAssertEqual(fake.calls, [120, 30, 80])
         XCTAssertFalse(live.tick(read: { _ in [] }) { shown.append($0) }, "no new audio: no pass")
+    }
+
+    /// #2441: each pass gets the language as it is then; Automatic by default.
+    func testLivePreviewPassesTheLanguage() async {
+        let fake = FakeTranscriber()
+        let live = LivePreview(fake, window: 100)
+        var audio = [Float](repeating: 0, count: 10)
+        let read: (Int) -> [Float] = { Array(audio[min($0, audio.count)...]) }
+        for language in [Dictation.Language.bg, .en] {
+            XCTAssertTrue(live.tick(language: language, read: read) { _ in })
+            await fake.answer()
+            audio += [0]
+        }
+        XCTAssertTrue(live.tick(read: read) { _ in })
+        await fake.answer()
+        XCTAssertEqual(fake.languages, [.bg, .en, .auto])
     }
 
     /// The preview is the strip's tail only while listening, never typed; Done's pass replaces it.

@@ -22,6 +22,10 @@ import Speech
 /// #2414: once the model is loaded, Parakeet's own live words, in any of its languages, take over
 /// the preview (`LivePreview`) and Apple's stops; till then it's as above.
 ///
+/// #2441: Settings' or the strip's language (`Dictation.Language`): Bulgarian holds Parakeet to
+/// Cyrillic, with no Apple preview, and without the model a note says so, not English; English
+/// keeps Apple's route, holding Parakeet to Latin; Automatic is all the above.
+///
 /// ponytail: a fresh analyzer per dictation (the model stays loaded, `processLifetime`); keep
 /// one running between dictations if its start lag shows on a device.
 @MainActor
@@ -68,15 +72,25 @@ final class DictationService: ObservableObject {
     }
 
     /// Parakeet once it's downloaded, loaded or loading (Done waits for the load, #2413), Apple's
-    /// preview where the user's first language is English; Apple alone otherwise.
-    static func chooseEngine(for model: ParakeetModel.Phase, preferred: [String]) -> Engine {
+    /// preview where the user's first language is English; Apple alone otherwise. #2441: held to
+    /// Bulgarian, Parakeet with no Apple preview, nil without the model; held to English, Apple's
+    /// preview always.
+    static func chooseEngine(for model: ParakeetModel.Phase, preferred: [String],
+                             language: Dictation.Language = .auto) -> Engine? {
         switch model {
         case .downloaded, .loading, .ready: break
-        case .absent, .downloading, .failed: return .apple
+        case .absent, .downloading, .failed: return language == .bg ? nil : .apple
         }
         let first = preferred.first ?? ""
-        return .parakeet(preview: first == "en" || first.hasPrefix("en-"))
+        switch language {
+        case .auto: return .parakeet(preview: first == "en" || first.hasPrefix("en-"))
+        case .bg: return .parakeet(preview: false)
+        case .en: return .parakeet(preview: true)
+        }
     }
+
+    /// #2441: the App Group's, read afresh: the strip's chip may change it mid-dictation.
+    private var language: Dictation.Language { Dictation.language(KeyboardSettings.store()) }
 
     private init() {
         let center = NotificationCenter.default
@@ -134,11 +148,14 @@ final class DictationService: ObservableObject {
 
     @available(iOS 26, *)
     private func begin(_ id: UUID) async {
+        guard let choice = Self.chooseEngine(for: ParakeetModel.shared.phase, preferred: Locale.preferredLanguages,
+                                             language: language) else {
+            return end("Bulgarian needs the speech model — download it in Settings")   // #2441
+        }
         status = "Asking for the microphone…"
         guard await AVAudioApplication.requestRecordPermission() else {
             return end("Microphone access is off — allow it in Settings › Apps › Prosper")
         }
-        let choice = Self.chooseEngine(for: ParakeetModel.shared.phase, preferred: Locale.preferredLanguages)
         engineChoice = choice
         held = ""
         do {
@@ -221,7 +238,7 @@ final class DictationService: ObservableObject {
             Task { await finish(cancel: false) }
         } else if s.phase == .listening, let live,
                   ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,   // #2414: a hot phone skips the preview; Done's pass still runs
-                  live.tick(read: { [audio] in audio.samples(from: $0) }, show: { [weak self] in self?.showLive($0, id: s.id) }) {
+                  live.tick(language: language, read: { [audio] in audio.samples(from: $0) }, show: { [weak self] in self?.showLive($0, id: s.id) }) {
             stopApple()
         }
         update { $0.heartbeat = Date() }
@@ -261,7 +278,7 @@ final class DictationService: ObservableObject {
         update { $0.phase = .transcribing }
         keepAlive()
         await preview?.settled()   // #2414: never two passes at once
-        let text = try? await ParakeetModel.shared.transcribe(audio.take())
+        let text = try? await ParakeetModel.shared.transcribe(audio.take(), language: language)   // #2441
         guard state?.id == id, state?.phase == .transcribing else { return }
         rest()
         update { $0.settle(text) }
@@ -621,7 +638,7 @@ struct DictationScreen: View {
 @MainActor
 protocol PreviewTranscriber: AnyObject {
     var isReady: Bool { get }
-    func transcribe(_ samples: [Float]) async throws -> String
+    func transcribe(_ samples: [Float], language: Dictation.Language) async throws -> String
 }
 
 extension ParakeetModel: PreviewTranscriber {
@@ -652,16 +669,16 @@ final class LivePreview {
 
     var busy: Bool { pass != nil }
 
-    /// A pass over `read(offset)`, the samples from `offset` on, its text (committed words first)
-    /// handed to `show`. False, nothing run: stopped, the model not ready, or a pass running.
+    /// A pass over `read(offset)`, the samples from `offset` on, in `language` (#2441), its text
+    /// (committed words first) handed to `show`. False, nothing run: stopped, the model not ready, or a pass running.
     @discardableResult
-    func tick(read: (Int) -> [Float], show: @escaping (String) -> Void) -> Bool {
+    func tick(language: Dictation.Language = .auto, read: (Int) -> [Float], show: @escaping (String) -> Void) -> Bool {
         guard !stopped, transcriber.isReady, pass == nil else { return false }
         let from = committedTo
         let samples = read(from)
         guard !samples.isEmpty else { return false }
         pass = Task { [weak self, transcriber, window] in
-            let text = (try? await transcriber.transcribe(samples)) ?? ""
+            let text = (try? await transcriber.transcribe(samples, language: language)) ?? ""
             guard let self else { return }
             self.pass = nil
             guard !self.stopped, !Task.isCancelled else { return }
