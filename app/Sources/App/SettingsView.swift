@@ -243,12 +243,21 @@ struct SettingsView: View {
                 // #1769: the Mac's groups, edited only there.
                 Section {
                     ForEach(groups, id: \.id) { g in
-                        LabeledContent(g.name, value: g.pattern).font(.system(.body, design: .monospaced))
+                        // #2442: read-only: the Mac's colour, name, and pattern or "Manual".
+                        LabeledContent {
+                            Text(g.shownPattern).font(.system(.body, design: .monospaced))
+                        } label: {
+                            Label {
+                                Text(g.name)
+                            } icon: {
+                                Circle().fill(g.rgb.map { Color(UIColor(hex: $0)) } ?? .secondary).frame(width: 12, height: 12)
+                            }
+                        }
                     }
                 } header: {
                     Text("Groups")
                 } footer: {
-                    Text("Sessions go under the first group whose pattern matches their name or alias, each group a tab in the session list. Edited on your Mac.")
+                    Text(SessionGroup.footer)
                 }
             } else {
             Section {

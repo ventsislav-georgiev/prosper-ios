@@ -121,6 +121,10 @@ final class ProsperTransport: SessionTransport {
             r.shells = SessionMeta.count(o["shells"])   // #2081: a whole count >= 0, else nil
             r.questions = SessionMeta.count(o["questions"])   // #2137: same
             r.schedules = SessionMeta.count(o["schedules"])   // #2157: same
+            // #2442: a present key (null included) is dch's placement; "" or a non-string is Ungrouped.
+            func group(_ key: String) -> String? { (o[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+            if o.keys.contains("group") { r.group = .some(group("group")) }
+            r.groupManual = group("group_manual")
             return r
         }
     }
@@ -529,7 +533,7 @@ final class ProsperTransport: SessionTransport {
         return SidekickValue(pattern: pattern, updated: n.int64Value)
     }
 
-    /// #1769: `{}` out; ok `{"groups":[{id,name,pattern}],"updated"}` back, error 0x13 throws.
+    /// #1769: `{}` out; ok `{"groups":[{id,name,pattern,color}],"updated"}` back, error 0x13 throws.
     func groupsSync() async throws -> [SessionGroup] {
         let frame = try await oneShot(send: F.groupsSync, payload: json([:]), deadline: sidekickDeadline)
         return try Self.decodeGroups(try Self.expect(frame, F.ok))
@@ -544,7 +548,7 @@ final class ProsperTransport: SessionTransport {
                   let pattern = g["pattern"] as? String,
                   (1...64).contains(id.utf8.count), id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
                   (1...32).contains(name.utf8.count), pattern.utf8.count <= 512 else { return nil }
-            return SessionGroup(id: id, name: name, pattern: pattern)
+            return SessionGroup(id: id, name: name, pattern: pattern, color: g["color"] as? String)   // #2442
         }
         return Array(groups.prefix(8))
     }

@@ -25,16 +25,20 @@ extension DchSession {
 
     /// #1769: one section per group with sessions, in the groups' order; each session in the first
     /// group that matches it (as `split`), the rest in `primary`. `titleOnly` as in `splitNoted`.
+    /// #2442: a row dch placed (`group` sent) goes under the group of that name, manual-only ones included,
+    /// and Ungrouped or a name the Mac didn't list goes to `primary`; only a row without the key is matched here.
     typealias Section = (group: SessionGroup, sessions: [DchSession], titleOnly: Bool)
     static func grouped(_ list: [DchSession], _ groups: [SessionGroup]) -> (primary: [DchSession], sections: [Section]) {
-        var rest = list
+        var rest = list.filter { $0.group == nil }
         var sections: [Section] = []
         for g in groups {
             let (split, titleOnly) = splitNoted(rest, pattern: g.pattern)
             rest = split.primary
-            if !split.sidekicks.isEmpty { sections.append((g, split.sidekicks, titleOnly)) }
+            let placed = list.filter { $0.group == .some(g.name) }
+            if !placed.isEmpty || !split.sidekicks.isEmpty { sections.append((g, placed + split.sidekicks, titleOnly)) }
         }
-        return (rest, sections)
+        let shown = Set(sections.flatMap { $0.sessions.map(\.name) })
+        return (list.filter { !shown.contains($0.name) }, sections)
     }
 
     /// #1769: the Mac's groups as last stored (`SidekickSync.groupsKey`), else one Sidekicks group on the

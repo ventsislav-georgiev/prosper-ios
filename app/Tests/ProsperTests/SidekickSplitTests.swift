@@ -407,4 +407,43 @@ final class SidekickSplitTests: XCTestCase {
         XCTAssertEqual(DchSession.sidekickCaption("a|", names: names), "Matches every session: matched as text")
         XCTAssertEqual(DchSession.sidekickCaption("([a-z]+)*-qa$", names: names), "Too slow on a session name: matched as text")
     }
+
+    // MARK: - #2442: dch's group field
+
+    func testDecodeGroupKeysPresentAbsentAndNull() throws {
+        let l = try ProsperTransport.decodeList(Data(#"[{"name":"a","group":"Work","group_manual":"Work"},{"name":"b"},{"name":"c","group":null,"group_manual":null},{"name":"d","group":"Work","group_manual":null},{"name":"e","group":"","group_manual":7}]"#.utf8))
+        XCTAssertEqual(l.map(\.group), [.some("Work"), nil, .some(nil), .some("Work"), .some(nil)])
+        XCTAssertEqual(l.map(\.groupManual), ["Work", nil, nil, nil, nil])
+    }
+
+    private let macGroups = [SessionGroup(id: "g1", name: "Review", pattern: "-rev$"),
+                             SessionGroup(id: "g2", name: "Parked", pattern: ""),
+                             SessionGroup(id: "g3", name: "Docs", pattern: "^docs")]
+    private func placed(_ name: String, _ group: String?) -> DchSession { var r = s(name); r.group = .some(group); return r }
+
+    func testPlacedByDchsGroupNotThePattern() {
+        // A manual move into a group the name doesn't match; a manual-only group gets its session;
+        // a name matching a pattern but placed Ungrouped stays in Sessions; an unknown group too.
+        let g = DchSession.grouped([placed("build", "Review"), placed("old-api", "Parked"), placed("docs-site", nil),
+                                    placed("x-rev", "Gone"), placed("notes", nil)], macGroups)
+        XCTAssertEqual(names(g.primary), ["docs-site", "x-rev", "notes"])
+        XCTAssertEqual(g.sections.map(\.group.name), ["Review", "Parked"])
+        XCTAssertEqual(g.sections.map { names($0.sessions) }, [["build"], ["old-api"]])
+        XCTAssertEqual(g.sections.map(\.titleOnly), [false, false])
+    }
+
+    func testOlderDchWithoutTheKeyFallsBackToPatterns() {
+        let g = DchSession.grouped([s("api-rev"), s("docs-site"), s("notes")], macGroups)
+        XCTAssertEqual(names(g.primary), ["notes"])
+        XCTAssertEqual(g.sections.map(\.group.name), ["Review", "Docs"])
+        XCTAssertEqual(g.sections.map { names($0.sessions) }, [["api-rev"], ["docs-site"]])
+    }
+
+    func testSettingsGroupRows() throws {
+        let groups = try ProsperTransport.decodeGroups(Data(##"{"groups":[{"id":"g1","name":"Review","pattern":"-rev$","color":"#2563EB"},{"id":"g2","name":"Parked","pattern":" ","color":""},{"id":"g3","name":"Docs","pattern":"^docs"}],"updated":1}"##.utf8))
+        XCTAssertEqual(groups.map(\.shownPattern), ["-rev$", "Manual", "^docs"])
+        XCTAssertEqual(groups.map(\.rgb), [0x2563EB, nil, nil])
+        XCTAssertNil(SessionGroup(id: "x", name: "X", pattern: "", color: "#12345G").rgb)
+        XCTAssertTrue(SessionGroup.footer.hasPrefix("Sessions go under the group dch gives them"))
+    }
 }

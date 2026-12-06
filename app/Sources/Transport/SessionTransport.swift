@@ -30,6 +30,10 @@ struct DchSession: Identifiable, Hashable {
     var harness: String? = nil
     /// The Mac's cap on it, in UTF-8 bytes (DchListRow.maxHarnessBytes); a longer one is outside data and dropped.
     static let maxHarnessBytes = 3 * 8191
+    /// #2442: dch's group for the row (the list's `group`): .some(nil) is Ungrouped; nil is an older dch
+    /// that sends no key, so the phone matches the patterns itself. `groupManual`: a Mac move's group, nil = Automatic.
+    var group: String?? = nil
+    var groupManual: String? = nil
     /// #1532: the Mac row's model label and effort, only where they differ from the Mac's Default, and the last
     /// activity (epoch seconds, whole minutes); nil from an older Mac or its fork-list fallback, so nothing shows.
     var model: String? = nil
@@ -262,6 +266,20 @@ struct SessionGroup: Equatable, Codable {
     var id: String
     var name: String
     var pattern: String
+    /// #2442: the "#rrggbb" the Mac shows it in; nil from an older Mac.
+    var color: String? = nil
+
+    /// #2442: Settings › Groups' footer.
+    static let footer = "Sessions go under the group dch gives them: one you moved them to on your Mac, else the first group whose pattern matches their name or alias. Edited on your Mac."
+
+    /// #2442: Settings' value: the pattern, or "Manual" for a group only a Mac move fills.
+    var shownPattern: String { pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Manual" : pattern }
+
+    /// #2442: `color` as 0xRRGGBB; nil unless it is "#" and six hex digits.
+    var rgb: UInt32? {
+        guard let c = color, c.utf8.count == 7, c.hasPrefix("#"), c.dropFirst().allSatisfy(\.isHexDigit) else { return nil }
+        return UInt32(c.dropFirst(), radix: 16)
+    }
 }
 
 /// #775: one frame of the 0x2e watch stream: the list (0x11), the Mac's sidekick pattern
