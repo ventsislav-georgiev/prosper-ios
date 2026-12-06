@@ -179,6 +179,7 @@ final class SidekickSplitTests: XCTestCase {
         }
         XCTAssertEqual(row.contentOffset.x, row.contentSize.width - 402, accuracy: 0.5, "the chosen last tab in view")
         XCTAssertTrue(row.touchesShouldCancel(in: row.control), "a drag on the control scrolls the row")
+        XCTAssertTrue(row.control.gestureRecognizerShouldBegin(row.panGestureRecognizer), "the control lets the row's pan begin")
         // Back to two tabs: equal widths across the row, nothing to scroll.
         let two = SegmentPicker(titles: ["Sessions (3)", "Sidekicks (2)"], enabled: [true, true], selection: .constant(0))
         two.update(row.control)

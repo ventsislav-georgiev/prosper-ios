@@ -326,7 +326,14 @@ struct SegmentPicker: UIViewRepresentable {
 
     /// #2444: the control's row; lays the control out by `widths(_:in:)` and keeps the chosen segment in view.
     final class Row: UIScrollView {
-        let control = UISegmentedControl()
+        /// UISegmentedControl turns down an enclosing scroll view's pan while it tracks a touch (UISlider's
+        /// documented pattern), so a drag picked a segment and never scrolled (QA, #2444): let the row's pan begin.
+        final class Control: UISegmentedControl {
+            override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+                g.view is Row ? true : super.gestureRecognizerShouldBegin(g)
+            }
+        }
+        let control: UISegmentedControl = Control()
         var natural: [CGFloat] = []   // each title's segment width, alone
         private var shownTitles: [String] = []
 
@@ -337,8 +344,7 @@ struct SegmentPicker: UIViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        /// A drag across the control scrolls the row: UIScrollView's default keeps a UIControl's touches,
-        /// so the control tracked the drag and picked the segment under the lift instead (QA, #2444).
+        /// Once the pan begins it takes the touch from the control: UIScrollView's default keeps a UIControl's.
         override func touchesShouldCancel(in view: UIView) -> Bool { true }
 
         func measure(_ titles: [String]) {
