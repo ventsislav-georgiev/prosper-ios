@@ -247,6 +247,30 @@ final class ClipboardHistoryTests: XCTestCase {
         withExtendedLifetime(kb) {}
     }
 
+    /// #2434: the terminal's panel over a long history leaves its shortcut bar's height alone
+    /// (build 245: the caps went 35 to 29 pt). The list's height gives way, never the bar's.
+    func testTheTerminalsPanelKeepsTheBarsHeight() throws {
+        let h = ClipboardHistory(dir: dir)
+        for i in 1...20 { paste("clip \(i)", into: h) }
+        let vc = TerminalHostVC(conn: SessionConnection(transport: SpyTransport(), session: DchSession(name: "t", alias: nil)),
+                                handle: TermHandle())
+        vc.pasteboard = pb
+        vc.history = h
+        vc.view.frame = CGRect(x: 0, y: 0, width: 402, height: 420)
+        vc.view.layoutIfNeeded()
+        let bar = try XCTUnwrap(vc.view.subviews.first { $0 is ShortcutBar })
+        let closed = bar.frame.height
+        XCTAssertEqual(closed, bar.intrinsicContentSize.height, accuracy: 0.5)
+        vc.showClips(true)
+        let panel = try XCTUnwrap(vc.clipsPanel)
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(bar.frame.height, closed, accuracy: 0.5, "the bar keeps its rows' height")
+        XCTAssertEqual(panel.frame.maxY, bar.frame.minY, accuracy: 0.5, "the list stops at the bar")
+        vc.showClips(false)
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(bar.frame.height, closed, accuracy: 0.5)
+    }
+
     /// The toolbar's and the terminal's (#603), added in the editor, a labelled iOS 16 symbol;
     /// on the toolbar only with Full Access and a store, like copy and cut line.
     func testClipboardKeyIsAddedInTheEditorAndNeedsFullAccess() throws {

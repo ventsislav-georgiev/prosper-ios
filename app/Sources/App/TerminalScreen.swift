@@ -422,6 +422,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         let bar = ShortcutBar()
         bar.onKey = { [weak self] key in self?.handleKey(key) }
         bar.translatesAutoresizingMaskIntoConstraints = false
+        // #2434: a panel (`cover`) ends at the bar's top, and its card's height (its rows) holds
+        // at the same default priority as the bar's: a long list squeezed the bar's rows. Its
+        // height is its row count alone.
+        bar.setContentCompressionResistancePriority(.required, for: .vertical)
         view.addSubview(bar)
         shortcutBar = bar
 
