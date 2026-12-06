@@ -337,6 +337,10 @@ struct SegmentPicker: UIViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError() }
 
+        /// A drag across the control scrolls the row: UIScrollView's default keeps a UIControl's touches,
+        /// so the control tracked the drag and picked the segment under the lift instead (QA, #2444).
+        override func touchesShouldCancel(in view: UIView) -> Bool { true }
+
         func measure(_ titles: [String]) {
             guard titles != shownTitles else { return }
             shownTitles = titles
