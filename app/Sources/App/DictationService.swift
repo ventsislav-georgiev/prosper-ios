@@ -326,10 +326,11 @@ final class DictationService: ObservableObject {
 
     /// #2440: the dictation over, the mic kept ready for the next: its input cut (`halt`, so
     /// nothing is transcribed or kept), the engine, the heartbeat and the pings on. Off instead
-    /// when the mic never started (Done or ✕ while it got ready).
+    /// when the mic never started (Done or ✕ while it got ready), and (#2447) when Prosper is the
+    /// app in front: the ready mic saves the system keyboard's hop, and Prosper's own mic needs none.
     private func rest() {
         halt()
-        guard micOn, engine.isRunning else { return micOff() }
+        guard micOn, engine.isRunning, UIApplication.shared.applicationState != .active else { return micOff() }
         ready.rest(at: Date())
         status = nil
     }
