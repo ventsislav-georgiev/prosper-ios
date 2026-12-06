@@ -969,7 +969,7 @@ final class SuggestionBar: UIView {
     }
 
     /// What the menu offers here (#623), in the terminal's order (`ToggleMenu.items`, #691): each
-    /// panel (Rewrite's too, #612) and the mic gated as its toolbar key (`addToolbar`), on the
+    /// panel (Rewrite's too, #612), the mic and the camera (#2439) gated as their toolbar keys (`addToolbar`), on the
     /// toolbar or not, Commands (#735) as `showCommands`, Appearance (#641) and Next Keyboard always.
     var menuItems: [ToggleMenu.Item] {
         let full = suggestions.pasteboard() != nil
@@ -979,6 +979,7 @@ final class SuggestionBar: UIView {
                                 snippets: full && snippets != nil ? run { $0.showSnippets(true) } : nil,
                                 quicklinks: full && quicklinks != nil ? run { $0.showQuicklinks(true) } : nil,
                                 dictate: full && dictation != nil ? run { $0.dictation?.tap() } : nil,
+                                camera: full && history != nil && openApp != nil ? run { $0.openCamera() } : nil,   // #2439
                                 rewrite: rewrites ? run { $0.showRewrite(true) } : nil,
                                 commands: full && commandStore?.load() != nil ? run { $0.showCommands(true) } : nil,
                                 appearance: run { $0.showAppearance(true) }, nextKeyboard: run { $0.nextKeyboard?() })
@@ -1011,11 +1012,15 @@ final class SuggestionBar: UIView {
         case .quicklinks: showQuicklinks(quicklinksPanel == nil)
         case .dictate: dictation?.tap()
         case .rewrite: showRewrite(rewritePanel == nil)
-        case .camera:
-            // #2429: Prosper takes the photo; it waits in the clipboard history's panel.
-            openApp?(Shortcuts.cameraURL) { [weak self] opened in
-                if !opened { self?.hint("Open Prosper to take a photo") }
-            }
+        case .camera: openCamera()
+        }
+    }
+
+    /// #2429: Prosper takes the photo; it waits in the clipboard history's panel. The toolbar's
+    /// key and the menu's tile (#2439).
+    func openCamera() {
+        openApp?(Shortcuts.cameraURL) { [weak self] opened in
+            if !opened { self?.hint("Open Prosper to take a photo") }
         }
     }
 
@@ -2497,7 +2502,7 @@ final class ToggleMenu: KeysPanel {
     /// takes its place.
     static func items(keyboard: TerminalKeyboard?, close: @escaping () -> Void,
                       clipboard: (() -> Void)?, snippets: (() -> Void)?, quicklinks: (() -> Void)?,
-                      dictate: (() -> Void)?, rewrite: (() -> Void)? = nil, commands: (() -> Void)? = nil,
+                      dictate: (() -> Void)?, camera: (() -> Void)? = nil, rewrite: (() -> Void)? = nil, commands: (() -> Void)? = nil,
                       appearance: (() -> Void)?, nextKeyboard: (() -> Void)?) -> [Item] {
         var items: [Item] = []
         func add(_ title: String, _ symbol: String?, closes: Bool = true, _ run: (() -> Void)?) {
@@ -2508,6 +2513,7 @@ final class ToggleMenu: KeysPanel {
         add("Snippets", Shortcuts.snippets.systemImage, snippets)
         add("Quicklinks", Shortcuts.quicklinks.systemImage, quicklinks)
         add("Dictate", Shortcuts.dictate.systemImage, dictate)
+        add("Camera", Shortcuts.camera.systemImage, camera)   // #2439
         add("Rewrite", Shortcuts.rewrite.systemImage, rewrite)
         add("Commands", "command", commands)   // #735
         if let keyboard {

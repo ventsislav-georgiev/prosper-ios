@@ -13,6 +13,8 @@ final class KeyboardToolbarTests: XCTestCase {
 
     private var suite = ""
     private var defaults: UserDefaults!
+    /// What `hostedRig`'s bar asked to open (#2439).
+    private var opened: [URL] = []
 
     override func setUp() {
         super.setUp()
@@ -277,6 +279,7 @@ final class KeyboardToolbarTests: XCTestCase {
             bar.quicklinks = QuicklinkStore(url: dir.appendingPathComponent("Quicklinks/quicklinks.json"))
             bar.dictation = dictation
         }
+        bar.openApp = { url, done in self.opened.append(url); done(true) }   // #2439: the Camera tile
         if fullAccess {
             let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
             addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
@@ -297,7 +300,7 @@ final class KeyboardToolbarTests: XCTestCase {
         bar.showMenu(true)
         let menu = try XCTUnwrap(bar.menuPanel)
         XCTAssertTrue(menu.superview === view, "over the keys")
-        XCTAssertEqual(menu.items.map(\.title), ["Clipboard", "Snippets", "Quicklinks", "Dictate", "Emoji", "Numbers", "Appearance", "Next Keyboard"])
+        XCTAssertEqual(menu.items.map(\.title), ["Clipboard", "Snippets", "Quicklinks", "Dictate", "Camera", "Emoji", "Numbers", "Appearance", "Next Keyboard"])
         XCTAssertEqual(menu.tiles.map(\.accessibilityLabel), menu.items.map(\.title))
         for item in menu.items { XCTAssertNotNil(UIImage(systemName: item.symbol), item.title) }
         XCTAssertFalse(Self.caps(try XCTUnwrap(bar.toolbar)).contains { $0.accessibilityLabel == "clipboard history" },
@@ -314,6 +317,8 @@ final class KeyboardToolbarTests: XCTestCase {
             XCTAssertEqual(bar2.menuItems.map(\.title), ["Emoji", "Numbers", "Appearance", "Next Keyboard"], "full \(full) stores \(stores)")
             withExtendedLifetime(kb2) {}
         }
+        bar.openApp = nil
+        XCTAssertFalse(bar.menuItems.contains { $0.title == "Camera" }, "#2439: nothing to open Prosper with")
         withExtendedLifetime((kb, view)) {}
     }
 
@@ -339,6 +344,9 @@ final class KeyboardToolbarTests: XCTestCase {
         XCTAssertNil(bar.panel, "the keys back")
         XCTAssertNotNil(dictation.store.request, "the mic started")
         XCTAssertEqual(advanced, 0)
+        try pick("Camera")   // #2439: the toolbar camera key's hop
+        XCTAssertEqual(opened, [Shortcuts.cameraURL])
+        XCTAssertNil(bar.panel)
         try pick("Next Keyboard")
         XCTAssertEqual(advanced, 1)
         XCTAssertNil(bar.panel)

@@ -126,6 +126,12 @@ final class CameraCaptureTests: XCTestCase {
         withExtendedLifetime((kb0, kb, doc0, doc)) {}
     }
 
+    /// #2439: no public API goes back to the app the keyboard was in, so Use Photo's note
+    /// points at the system's ◀ breadcrumb.
+    func testSavedNotePointsBackToTheApp() {
+        XCTAssertEqual(CameraCapture.savedNote, "Photo saved to clipboard history\nTap ◀ at the top left to go back and paste it")
+    }
+
     private func makeVC(pastesImages: Bool = true) async throws -> (TerminalHostVC, SpyTransport, SessionConnection) {
         let transport = SpyTransport()
         let conn = SessionConnection(transport: transport, session: DchSession(name: "t"), pastesImages: pastesImages)

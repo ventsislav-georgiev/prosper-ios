@@ -776,6 +776,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             snippets: snippets.map { _ in { [weak self] in self?.showSnippets(true) } },
             quicklinks: quicklinks.map { _ in { [weak self] in self?.showQuicklinks(true) } },
             dictate: dictation.map { _ in { [weak self] in self?.dictate() } },
+            // #2439: where the bar offers the camera key (not on the Mac).
+            camera: Shortcuts.terminalActions.contains { $0.id == Shortcuts.camera.id } ? { [weak self] in self?.capturePhoto() } : nil,
             appearance: kb.map { _ in { [weak self] in self?.showAppearance(true) } },
             nextKeyboard: next ? { [weak self] in self?.tv.systemKeys = !system; self?.tv.refreshInputView() } : nil),
             // Hide Keyboard with it up (#734): the terminal back, then down as `toggleKeyboard`'s.

@@ -821,7 +821,7 @@ final class ImagePasteTests: XCTestCase {
 
         bar.onKey?(key)
         XCTAssertTrue(vc.menuPanel?.superview === vc.view, "over the terminal")
-        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks"], "the keyboard down")
+        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Camera"], "the keyboard down (#2439: Camera always)")
         XCTAssertNil(vc.menuPanel?.hideButton, "no Hide Keyboard with it down (#734)")
         bar.onKey?(key)
         XCTAssertNil(vc.menuPanel, "the key again: the terminal back")
@@ -832,13 +832,13 @@ final class ImagePasteTests: XCTestCase {
         kb.allowsNumbersKey = true
         XCTAssertTrue(kb.numbersKey)
         bar.onKey?(key)
-        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Emoji", "Numbers", "Appearance"],
+        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Camera", "Emoji", "Numbers", "Appearance"],
                        "Numbers beside a 123 key too; one system keyboard: no Next Keyboard")
         try XCTUnwrap(vc.menuPanel).onClose?()
         XCTAssertNil(vc.menuPanel, "a tap off the tiles")
         systemKeyboards = 2
         bar.onKey?(key)
-        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Emoji", "Numbers", "Appearance", "Next Keyboard"])
+        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Camera", "Emoji", "Numbers", "Appearance", "Next Keyboard"])
         for item in try XCTUnwrap(vc.menuPanel).items { XCTAssertNotNil(UIImage(systemName: item.symbol), item.title) }
 
         try pick("Clipboard")
@@ -864,7 +864,7 @@ final class ImagePasteTests: XCTestCase {
         XCTAssertTrue(tv.becomeFirstResponder())
         XCTAssertNil(vc.keyboardInputView, "a tap while up keeps it")
         bar.onKey?(key)
-        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Next Keyboard"], "the way back")
+        XCTAssertEqual(try titles(), ["Clipboard", "Snippets", "Quicklinks", "Camera", "Next Keyboard"], "the way back")
         systemKeyboards = 1
         try pick("Next Keyboard")
         XCTAssertTrue(vc.keyboardInputView === kb, "Prosper's back, whatever the system has")

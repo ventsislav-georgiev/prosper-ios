@@ -83,12 +83,17 @@ extension CameraCapture {
             }
             present(from: host) { data in
                 guard let data else { return }
-                note(keep(data, in: ClipboardHistory.shared()) ? "Photo saved to clipboard history"
-                     : "The photo couldn't be saved", over: host, fades: true)
+                // #2439: no public API returns to the app the keyboard was in; the note stays
+                // till OK, pointing at the system's breadcrumb.
+                let saved = keep(data, in: ClipboardHistory.shared())
+                note(saved ? savedNote : "The photo couldn't be saved", over: host, fades: !saved)
             }
         }
         return true
     }
+
+    /// #2439: Use Photo's note from the keyboard's hop.
+    static let savedNote = "Photo saved to clipboard history\nTap ◀ at the top left to go back and paste it"
 
     /// Use Photo's bytes into `history`; nil (Cancel) keeps nothing.
     static func keep(_ data: Data?, in history: ClipboardHistory?) -> Bool {
