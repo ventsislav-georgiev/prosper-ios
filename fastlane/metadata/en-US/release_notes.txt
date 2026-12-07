@@ -1,7 +1,8 @@
-What's new in 1.1:
-• X-ray on your phone: a context bar on every agent session with its pull requests, open questions, schedules, subagents and shells, each opening a drawer with Tasks, Memory, Prompts, Search, Refs and more.
-• Answer an agent's questions from your phone: pick a suggested answer or write your own, and the asking session is told.
-• Pull requests at a glance: CI, review, approvals, comments, unresolved threads, conflicts, drafts and auto-merge, as on your Mac.
-• Lists that stay put: grouped and filterable, they keep what you see while they update and say how old they are when your Mac stops answering.
-• New sessions can go straight into a group, and session rows show the agent's model and effort.
-• Smoother keyboards and terminal: a steadier numpad swap, the toolbar never drawn through the keys, and many more fixes.
+What's new in 1.2:
+• Voice typing in the terminal, in English and Bulgarian: download an on-device speech model in Settings, pick the language, and talk.
+• Camera key: snap a quick, compressed photo and paste it straight into the terminal for your agent.
+• Session groups follow your Mac, sessions you moved by hand included, and the group tabs scroll when there are many.
+• Pull request menus list each approver and copy repo#N in one tap.
+• Agent questions refresh while you watch them.
+• Shortcut bar: added keys fit beside paste and esc, in one row or two, and the bar keeps its height under the clipboard list.
+• Many more fixes.
