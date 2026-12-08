@@ -16,7 +16,8 @@ import FoundationModels
 /// alone, no polling), the pasteboard only with Full Access (the bar's and the toolbar's
 /// Paste), nothing held beyond the keyboard, the shared spell checker and what it learned.
 /// The clipboard history (#597) lives on disk in the App Group, shared by both extensions
-/// (`ClipboardHistory`). Dictation (#598) hops to Prosper for the mic, then talks to it there
+/// (`ClipboardHistory`); a clip kept there goes to the Mac at once, the commands' way (#2493,
+/// `ClipboardPush`). Dictation (#598) hops to Prosper for the mic, then talks to it there
 /// (`DictationClient`). Fix, Rewrite and Summarize (#612) run Apple's on-device model, out of
 /// process: weak-linked, iOS 26 only.
 ///
@@ -56,6 +57,12 @@ final class KeyboardViewController: UIInputViewController {
         bar.suggestions.pasteboard = { [weak self] in self?.hasFullAccess == true ? .general : nil }
         bar.shared = { [weak self] in self?.hasFullAccess == true ? KeyboardSettings.store() : nil }   // the toggle's pick (#648)
         bar.history = ClipboardHistory.shared()
+        // #2493: a clip kept here goes to the Mac at once, over the Commands' path (#735).
+        bar.history?.kept = { [weak self] clip in
+            guard let self, let history = self.bar.history else { return }
+            let fullAccess = self.hasFullAccess
+            Task { await ClipboardPush.kept(clip, history: history, fullAccess: fullAccess) }
+        }
         bar.snippets = SnippetStore.shared()
         bar.quicklinks = QuicklinkStore.shared()
         bar.commandStore = CommandStore.shared()   // #735

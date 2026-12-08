@@ -359,6 +359,130 @@ final class ClipboardSyncTests: XCTestCase {
         XCTAssertEqual(fake.batches.map { $0.map(\.text) }, [["old"]])
     }
 
+    // MARK: The keyboard's push (#2493)
+
+    /// The Mac the app's handshake recorded, and `send` into `fake`; restored by the returned undo.
+    private func keyboardMac(_ fake: ClipFake) -> () -> Void {
+        defaults.set(try? JSONEncoder().encode(ClipboardPush.Mac(id: machine, addresses: ["127.0.0.1:18771"])), forKey: ClipboardPush.macKey)
+        let saved = ClipboardPush.send
+        ClipboardPush.send = { addresses, item in
+            XCTAssertEqual(addresses, ["127.0.0.1:18771"])
+            return try await fake.clipboardUpload(item)
+        }
+        return { ClipboardPush.send = saved }
+    }
+
+    private func kept(_ h: ClipboardHistory, fullAccess: Bool = true) async throws {
+        try await ClipboardPush.kept(XCTUnwrap(h.clips.first), history: h, fullAccess: fullAccess, defaults: defaults)
+    }
+
+    func testAKeptClipGoesLiveAndTheAppsSyncNeverSendsItAgain() async throws {
+        let h = ClipboardHistory(dir: dir)
+        let fake = ClipFake()
+        let undo = keyboardMac(fake)
+        defer { undo() }
+        var got: [ClipboardHistory.Clip] = []
+        h.kept = { got.append($0) }
+        pb.string = "alpha"
+        h.record("alpha", from: pb)
+        XCTAssertEqual(got.map(\.text), ["alpha"], "the hook sees the clip kept")
+        try await kept(h)
+        let id = try XCTUnwrap(h.clips.first?.id)
+        XCTAssertEqual(fake.uploads, [ClipboardUpload(id: id, date: h.clips[0].date, data: Data("alpha".utf8), kind: "text", live: true)])
+        try await kept(h)
+        XCTAssertEqual(fake.uploads.count, 1, "sent is never sent again")
+        try await sync(fake, h)
+        XCTAssertEqual(fake.uploads.count, 1, "nor by the app's sync")
+        XCTAssertEqual(fake.batches, [])
+    }
+
+    func testAKeptImageGoesUpToo() async throws {
+        let h = ClipboardHistory(dir: dir)
+        let fake = ClipFake()
+        let undo = keyboardMac(fake)
+        defer { undo() }
+        XCTAssertTrue(h.keep(photo: png(300, 200)))
+        try await kept(h)
+        XCTAssertEqual(fake.uploads.map(\.mime), ["image/jpeg"])
+        XCTAssertEqual(fake.uploads.map(\.live), [true])
+    }
+
+    func testEachOffSwitchBlocksThePush() async throws {
+        let h = ClipboardHistory(dir: dir)
+        let fake = ClipFake()
+        let undo = keyboardMac(fake)
+        defer { undo() }
+        pb.string = "alpha"
+        h.record("alpha", from: pb)
+        try await kept(h, fullAccess: false)
+        XCTAssertEqual(fake.calls, 0, "no Full Access")
+        defaults.set(false, forKey: ClipboardPush.key)
+        try await kept(h)
+        XCTAssertEqual(fake.calls, 0, "Sync with Mac off")
+        defaults.set(true, forKey: ClipboardPush.key)
+        defaults.removeObject(forKey: ClipboardPush.macKey)
+        try await kept(h)
+        XCTAssertEqual(fake.calls, 0, "no Mac listing clipboard")
+        _ = keyboardMac(fake)
+        let mac = ClipboardHistory.Clip(text: "from the Mac", date: Date(), source: ClipboardHistory.mac)
+        await ClipboardPush.kept(mac, history: h, fullAccess: true, defaults: defaults)
+        XCTAssertEqual(fake.calls, 0, "the Mac's clips never go back")
+        try await kept(h)
+        XCTAssertEqual(fake.calls, 1, "all on: sent")
+    }
+
+    func testAFailedPushIsOnlyLoggedAndTheAppsSyncSendsIt() async throws {
+        let h = ClipboardHistory(dir: dir)
+        let fake = ClipFake()
+        let undo = keyboardMac(fake)
+        defer { undo() }
+        pb.string = "alpha"
+        h.record("alpha", from: pb)
+        fake.uploadError = TransportError.hostUnreachable("down")
+        try await kept(h)
+        fake.uploadError = nil
+        try await sync(fake, h)
+        XCTAssertEqual(fake.uploads.map(\.data), [Data("alpha".utf8), Data("alpha".utf8)], "again by the app")
+    }
+
+    func testConcealedIsNeverKeptSoNeverPushed() async throws {
+        let h = ClipboardHistory(dir: dir)
+        var got = 0
+        h.kept = { _ in got += 1 }
+        pb.setItems([[UTType.utf8PlainText.identifier: "s3cret", "org.nspasteboard.ConcealedType": Data()]])
+        h.record("s3cret", from: pb)
+        pb.setItems([[UTType.utf8PlainText.identifier: "0tp", "org.nspasteboard.TransientType": Data()]])
+        h.save(pb)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(got, 0)
+    }
+
+    func testSaveKeepsWhatAnotherProcessSentButNotWhatItPruned() {
+        let (a, b, c) = (UUID(), UUID(), UUID())
+        var other = ClipboardPush.State(sent: [a, b])
+        ClipboardPush.save(&other, machine, defaults)
+        var mine = ClipboardPush.State(since: "s", sent: [c])
+        ClipboardPush.save(&mine, machine, defaults, gone: [b])
+        XCTAssertEqual(ClipboardPush.state(machine, defaults), ClipboardPush.State(since: "s", sent: [c, a]))
+    }
+
+    func testOfferRecordsTheMacForTheKeyboardsWhileItListsClipboard() {
+        ClipboardSync.history = { nil }   // the offer's sync reads no store
+        defer {
+            ClipboardSync.offer([], over: ClipFake(), machine: machine)
+            ClipboardSync.history = { ClipboardHistory.shared() }
+        }
+        func mac() -> ClipboardPush.Mac? {
+            defaults.data(forKey: ClipboardPush.macKey).flatMap { try? JSONDecoder().decode(ClipboardPush.Mac.self, from: $0) }
+        }
+        ClipboardSync.offer([.clipboard], over: ClipFake(), machine: machine, addresses: ["a", "b"], defaults: defaults)
+        XCTAssertEqual(mac(), ClipboardPush.Mac(id: machine, addresses: ["a", "b"]))
+        ClipboardSync.offer([], over: ClipFake(), machine: "another", addresses: ["c"], defaults: defaults)
+        XCTAssertEqual(mac()?.id, machine, "another Mac without clipboard leaves it")
+        ClipboardSync.offer([.library], over: ClipFake(), machine: machine, addresses: ["a"], defaults: defaults)
+        XCTAssertNil(mac(), "its toggle off: none")
+    }
+
     // MARK: The gate
 
     func testNothingWithTheToggleOffOrWithoutTheOp() async throws {

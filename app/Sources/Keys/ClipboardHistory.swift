@@ -67,6 +67,9 @@ final class ClipboardHistory {
     let cap: Int
     let maxAge: TimeInterval
     var now: () -> Date = Date.init
+    /// #2493: each clip this instance keeps from a pasteboard or the panel, after it is on disk:
+    /// the keyboard's push to the Mac (`ClipboardPush`). Never the Mac's clips (`merge`).
+    var kept: ((Clip) -> Void)?
 
     init(dir: URL, cap: Int = 50, maxAge: TimeInterval = 30 * 86_400) {
         self.dir = dir
@@ -276,6 +279,7 @@ final class ClipboardHistory {
             i.clips.insert(clip, at: 0)
             if let change { i.change = change }
         }
+        kept?(clip)
     }
 
     private var indexURL: URL { url("index.json") }

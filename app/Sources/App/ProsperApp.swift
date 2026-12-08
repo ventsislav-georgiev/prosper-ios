@@ -948,7 +948,8 @@ struct SessionListView: View {
         if let mm = liveMachine, SessionVerb.commands.allowed(server: info.server, ops: info.ops) {
             CommandStore.shared()?.connected(mm)   // #735: the keyboards' Commands tile; #779: never a dch host without commands
         }
-        ClipboardSync.offer(info.ops, over: t, machine: m.id.uuidString)   // #621: and a sync, if it lists clipboard
+        // #621: and a sync, if it lists clipboard; #2493: the keyboards' push to this Mac too
+        ClipboardSync.offer(info.ops, over: t, machine: m.id.uuidString, addresses: (liveMachine ?? m).addresses)
         SnippetPush.offer(info.ops, over: t, machine: m.id.uuidString)   // #730: the phone's snippets, if it lists snippets_put
         #endif
         SidekickSync.offer(info.ops, over: t)   // #761: the sidekick pattern, if it lists sidekick

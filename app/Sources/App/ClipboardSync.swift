@@ -1,7 +1,6 @@
 import Foundation
 import CryptoKit
 import UIKit
-import UniformTypeIdentifiers
 import os
 
 /// #621: the keyboards' clipboard history both ways with the Mac's, history to history: never
@@ -19,13 +18,14 @@ import os
 /// row (`since`), at most a store's `cap`; the clips land as the Mac's one by one, deduped by
 /// content, and never go back. A cut run keeps what landed and resumes past it; `since` moves only
 /// when a run gets to the end. Concealed and transient clips never reach the store, so never the
-/// Mac. A failure is only logged; the next trigger tries again.
+/// Mac. A failure is only logged; the next trigger tries again. #2493: a keyboard sends the clip it
+/// keeps itself (`ClipboardPush`), to the Mac `offer` records, into the same State.
 @MainActor
 enum ClipboardSync {
     /// "Sync with Mac", in the App Group. On by default: the Mac's own toggle is the opt-in.
-    static let key = "clipboard.syncWithMac"
+    static let key = ClipboardPush.key
     /// ponytail: an image row over this isn't pulled; the store keeps it at 1024 px anyway.
-    static let imageMax = 16 << 20
+    static let imageMax = ClipboardPush.imageMax
     /// #712: the long side asked of the Mac, the store's own bound.
     static let sideMax = Int(ClipboardHistory.imageSide)
     /// The Mac's most rows per list and items per addClipboardHistory.
@@ -34,17 +34,10 @@ enum ClipboardSync {
     static let rowsMax = 1000
     static let off = "clipboard sync is off"
 
-    static func on(_ defaults: UserDefaults? = KeyboardSettings.store()) -> Bool {
-        defaults?.object(forKey: key) as? Bool ?? true
-    }
+    static func on(_ defaults: UserDefaults? = KeyboardSettings.store()) -> Bool { ClipboardPush.on(defaults) }
 
-    /// What a Mac was sent and seen up to, per saved machine.
-    struct State: Codable, Equatable {
-        var since: String?
-        var sent: [UUID] = []
-        /// The rows past `since` a cut run already took or skipped, so the next skips them.
-        var pulled: [String] = []
-    }
+    /// What a Mac was sent and seen up to, per saved machine; shared with the keyboards (#2493).
+    typealias State = ClipboardPush.State
 
     private static let log = Logger(subsystem: "eu.illegible.prosper", category: "clipboard")
 
@@ -64,9 +57,19 @@ enum ClipboardSync {
     static var endBackground: (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
     private static var background = UIBackgroundTaskIdentifier.invalid
 
-    /// The handshake's ops: the Mac to sync with, or none; then a sync.
-    static func offer(_ ops: Set<SessionVerb>, over t: SessionTransport, machine: String) {
+    /// The handshake's ops: the Mac to sync with, or none; then a sync. #2493: with its
+    /// `addresses`, that Mac for the keyboards' push too (`ClipboardPush.macKey`), or none.
+    static func offer(_ ops: Set<SessionVerb>, over t: SessionTransport, machine: String, addresses: [String] = [],
+                      defaults: UserDefaults? = KeyboardSettings.store()) {
         mac = ops.contains(.clipboard) ? (t, machine, ops.contains(.clipboardMaxSide) ? sideMax : nil) : nil
+        if !addresses.isEmpty {
+            let shared = defaults?.data(forKey: ClipboardPush.macKey).flatMap { try? JSONDecoder().decode(ClipboardPush.Mac.self, from: $0) }
+            if ops.contains(.clipboard) {
+                defaults?.set(try? JSONEncoder().encode(ClipboardPush.Mac(id: machine, addresses: addresses)), forKey: ClipboardPush.macKey)
+            } else if shared?.id == machine {
+                defaults?.removeObject(forKey: ClipboardPush.macKey)
+            }
+        }
         _ = foreground
         kick()
     }
@@ -106,22 +109,17 @@ enum ClipboardSync {
 
     /// #718: a clip copied this recently goes up live; older (a first sync, a backlog) never
     /// takes the Mac's pasteboard.
-    static let liveAge: TimeInterval = 600
+    static let liveAge = ClipboardPush.liveAge
 
     static func sync(over t: SessionTransport, machine: String, history: ClipboardHistory, maxSide: Int? = nil,
                      defaults: UserDefaults? = KeyboardSettings.store(), now: Date = Date()) async throws {
         guard on(defaults) else { return }
-        let key = "clipboard.sync." + machine
-        var state = defaults?.data(forKey: key).flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
-        func save() { defaults?.set(try? JSONEncoder().encode(state), forKey: key) }
+        var state = ClipboardPush.state(machine, defaults)
+        var gone = Set<UUID>()
+        // #2493: re-read before each write, keeping what a keyboard sent meanwhile.
+        func save() { ClipboardPush.save(&state, machine, defaults, gone: gone) }
         func upload(_ clip: ClipboardHistory.Clip, live: Bool) async throws {
-            let item: ClipboardUpload
-            if let text = clip.text {
-                item = ClipboardUpload(id: clip.id, date: clip.date, data: Data(text.utf8), kind: "text", live: live)
-            } else if let name = clip.image, let data = try? Data(contentsOf: history.url(name)) {
-                let mime = UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType
-                item = ClipboardUpload(id: clip.id, date: clip.date, data: data, mime: mime, live: live)
-            } else { return }
+            guard let item = ClipboardPush.upload(clip, history: history, live: live) else { return }
             do {
                 state.sent += done(try await t.clipboardUpload(item))
                 save()
@@ -137,7 +135,9 @@ enum ClipboardSync {
         // Phone to Mac first: what this phone kept, not sent yet. The newest, if fresh, goes last
         // and live (#718), so nothing after it takes the Mac's pasteboard back.
         let clips = history.clips
-        state.sent = state.sent.filter(Set(clips.map(\.id)).contains)
+        let ids = Set(clips.map(\.id))
+        gone = Set(state.sent.filter { !ids.contains($0) })
+        state.sent = state.sent.filter(ids.contains)
         var mine = clips.filter { $0.source == nil && !state.sent.contains($0.id) }
         let live = mine.max { $0.date < $1.date }.flatMap { now.timeIntervalSince($0.date) <= liveAge ? $0 : nil }
         mine.removeAll { $0.id == live?.id }
@@ -172,9 +172,7 @@ enum ClipboardSync {
 
     /// Taken, or skipped for good: a known id or the same content (duplicate), too old, not
     /// takeable. A failed write or no room goes again next time.
-    private static func done(_ sent: ClipboardSent) -> [UUID] {
-        (sent.added + sent.skipped.filter { !["write_failed", "no_space"].contains($0.value) }.keys).compactMap(UUID.init(uuidString:))
-    }
+    private static func done(_ sent: ClipboardSent) -> [UUID] { ClipboardPush.done(sent) }
 
     /// `row` as a clip the store keeps, nil to skip it: text whole (pulled when the list cut it),
     /// an image pulled and downsampled; not a file. A refused pull skips the row, unless sync
@@ -219,15 +217,5 @@ enum ClipboardSync {
         default:
             return nil   // ponytail: the Mac's files aren't synced this round
         }
-    }
-}
-
-extension ClipboardSync.State {
-    /// A state saved before a field was added reads, keeping what it had.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        since = try c.decodeIfPresent(String.self, forKey: .since)
-        sent = try c.decodeIfPresent([UUID].self, forKey: .sent) ?? []
-        pulled = try c.decodeIfPresent([String].self, forKey: .pulled) ?? []
     }
 }
