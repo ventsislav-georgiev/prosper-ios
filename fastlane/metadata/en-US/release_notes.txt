@@ -1,8 +1,3 @@
-What's new in 1.2:
-• Voice typing in the terminal, in English and Bulgarian: download an on-device speech model in Settings, pick the language, and talk.
-• Camera key: snap a quick, compressed photo and paste it straight into the terminal for your agent.
-• Session groups follow your Mac, sessions you moved by hand included, and the group tabs scroll when there are many.
-• Pull request menus list each approver and copy repo#N in one tap.
-• Agent questions refresh while you watch them.
-• Shortcut bar: added keys fit beside paste and esc, in one row or two, and the bar keeps its height under the clipboard list.
-• Many more fixes.
+What's new in 1.3:
+• Clipboard sync: text and images you copy with the Prosper keyboard reach your Mac's clipboard history within seconds, without opening the app. It needs Full Access and Sync with Mac on, on both sides.
+• Fixes.
