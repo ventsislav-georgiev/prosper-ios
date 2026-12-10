@@ -443,23 +443,32 @@ struct XrayDrawer: View {
             capsules(tabs, tab)
         } else if tabs.count > 1 {
             Picker("X-ray tabs", selection: Binding(get: { tab }, set: { picked = $0 })) {
-                ForEach(tabs, id: \.self) { Text(XrayTab.title($0, count: tabCount($0))).accessibilityLabel(XrayTab.spoken($0, count: tabCount($0))).tag($0) }   // #2102
+                ForEach(tabs, id: \.self) { Text(XrayTab.title($0, tabCount($0))).accessibilityLabel(XrayTab.spoken($0, tabCount($0))).tag($0) }   // #2102
             }
             .pickerStyle(.segmented)
             .accessibilityLabel("X-ray tabs")   // the nav title is gone
         }
     }
 
-    /// #2243: the count in a tab's title, from what the tab draws; nil when unknown.
-    private func tabCount(_ tab: XrayTab) -> Int? {
-        if tab == .prs { return session.meta?.openCount }
-        return Self.tabCount(tab, shown: shown)
+    /// #2243: the count in a tab's title, from what the tab draws. #2530: a loader while it is not known yet.
+    private func tabCount(_ tab: XrayTab) -> XrayTab.Count {
+        if tab == .prs { return session.meta.map { XrayTab.Count.known($0.openCount) } ?? XrayTab.Count.none }
+        return Self.tabCount(tab, shown: shown, final: noReads || settled.contains(tab), unavailable: noReads || unavailable.contains(tab))
     }
 
+    /// #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
+    private var noReads: Bool { transport == nil || !ops.contains(.ctl) || (group != .agents && !xray) }
+
     /// #2259: a whole list on screen keeps its count while Updating...; cut/partial rows show none (narrows #2184 to partial rows).
-    static func tabCount(_ tab: XrayTab, shown: XrayLists.Shown) -> Int? {
-        guard let items = shown.lists[tab], !shown.cut.contains(tab) else { return nil }
-        return XrayTab.count(tab, items: items)
+    /// #2530 (Mac #2525): `final` and `unavailable` as listNote's. Not final, a tab whose count is not known yet (Reading…, an
+    /// empty kept list, cut rows under "Updating…") is loading; a final empty whole answer is a known 0 ("No questions");
+    /// cut rows that ended, an empty list said unavailable, or no list after a failure have none.
+    static func tabCount(_ tab: XrayTab, shown: XrayLists.Shown, final: Bool, unavailable: Bool) -> XrayTab.Count {
+        if let items = shown.lists[tab], !shown.cut.contains(tab), !items.isEmpty || final && !unavailable {
+            return XrayTab.count(tab, items: items).map(XrayTab.Count.known) ?? .none
+        }
+        if final { return .none }
+        return unavailable && shown.lists[tab] == nil ? .none : .loading
     }
 
     /// #2096: past four tabs the segments would cut their titles: capsules wrapping onto further lines (#2133: a scroll hid Questions and Schedules).
@@ -467,13 +476,13 @@ struct XrayDrawer: View {
         FlowLayout(spacing: 6) {
             ForEach(tabs, id: \.self) { t in
                 Button { picked = t } label: {
-                    Text(XrayTab.title(t, count: tabCount(t))).font(.subheadline.weight(.medium)).fixedSize()
+                    Text(XrayTab.title(t, tabCount(t))).font(.subheadline.weight(.medium)).fixedSize()
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Capsule().fill(t == tab ? Color.accentColor : Color.secondary.opacity(0.15)))
                         .foregroundStyle(t == tab ? Color.white : Color.primary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(XrayTab.spoken(t, count: tabCount(t)))
+                .accessibilityLabel(XrayTab.spoken(t, tabCount(t)))
                 .accessibilityAddTraits(t == tab ? .isSelected : [])
             }
         }
@@ -504,8 +513,6 @@ struct XrayDrawer: View {
         let filter = tab.filters ? self.filter : ""
         let filtering = XrayItem.filterText(filter) != nil
         let groups = XrayItem.filtered(all, filter)
-        // #2184: no reads at all (no transport, no ctl, or no xray off the Agents drawer): final, unavailable.
-        let noReads = transport == nil || !ops.contains(.ctl) || (group != .agents && !xray)
         let note = Self.listNote(tab: tab, rows: !all.isEmpty, final: noReads || settled.contains(tab),
                                  unavailable: noReads || unavailable.contains(tab), partial: cut.contains(tab),
                                  why: tab == .tasks ? shown.why : nil)

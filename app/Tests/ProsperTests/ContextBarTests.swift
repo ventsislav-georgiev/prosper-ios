@@ -297,15 +297,51 @@ final class ContextBarTests: XCTestCase {
     func testTabCountKeepsAWholeListWhileUpdating() {
         let rows = [XrayItem(title: "a", detail: ""), XrayItem(title: "b", detail: "", open: false), XrayItem(title: "c", detail: "")]
         var s = XrayLists.Shown()
-        XCTAssertNil(XrayDrawer.tabCount(.questions, shown: s))
+        func n(_ t: XrayTab) -> XrayTab.Count { XrayDrawer.tabCount(t, shown: s, final: s.settled.contains(t), unavailable: false) }
+        XCTAssertEqual(n(.questions), .loading)
         s.got(.questions, rows, whole: true)   // cached, not settled
-        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s), 2)
+        XCTAssertEqual(n(.questions), .known(2))
         s.got(.questions, rows + rows, whole: false)
         s.settle(.questions, final: false, partial: true)
-        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s), 2)
+        XCTAssertEqual(n(.questions), .known(2), "R4: a kept whole list under Updating… keeps its count")
         s.got(.shells, rows, whole: false)
         s.settle(.shells, final: true, partial: true)
-        XCTAssertNil(XrayDrawer.tabCount(.shells, shown: s))
+        XCTAssertEqual(n(.shells), XrayTab.Count.none, "cut rows that ended: no count, no loader")
+    }
+
+    /// #2530 (Mac #2525 countLoading): a tab whose count is not known yet holds the loader: Reading… (no list), an empty
+    /// kept list not yet final, cut rows under "Updating…". A failure with nothing shown, or no reads, has none.
+    func testTabCountLoadsUntilKnown() {
+        let rows = [XrayItem(title: "a", detail: ""), XrayItem(title: "b", detail: "")]
+        var s = XrayLists.Shown()
+        XCTAssertEqual(XrayDrawer.tabCount(.agents, shown: s, final: false, unavailable: false), .loading, "Reading…")
+        XCTAssertEqual(XrayDrawer.tabCount(.agents, shown: s, final: false, unavailable: true), XrayTab.Count.none, "failed, nothing shown")
+        XCTAssertEqual(XrayDrawer.tabCount(.agents, shown: s, final: true, unavailable: true), XrayTab.Count.none, "no reads")
+        s.got(.questions, [], whole: true)   // an empty cached list, not final: the body says Reading…
+        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s, final: false, unavailable: false), .loading)
+        s.got(.shells, rows, whole: false)   // #2530: cut rows land at once
+        XCTAssertEqual(XrayDrawer.tabCount(.shells, shown: s, final: false, unavailable: false), .loading, "cut rows: the loader")
+        XCTAssertEqual(XrayDrawer.tabCount(.shells, shown: s, final: false, unavailable: true), .loading, "cut rows shown: still the loader")
+        XCTAssertEqual(XrayTab.title(.questions, .loading), "Questions \u{2026}")
+        XCTAssertEqual(XrayTab.spoken(.questions, .loading), "Questions, loading")
+        XCTAssertEqual(XrayTab.title(.agents, .known(2)), "Agents 2")
+        XCTAssertEqual(XrayTab.spoken(.agents, .known(2)), "Agents, 2 running")
+        XCTAssertEqual(XrayTab.title(.shells, .none), "Shells")
+        XCTAssertEqual(XrayTab.spoken(.shells, .none), "Shells")
+        XCTAssertEqual(XrayTab.title(.tasks, .loading), "Tasks", "a tab with no count slot gets no loader")
+        XCTAssertEqual(XrayTab.spoken(.tasks, .loading), "Tasks")
+    }
+
+    /// #2530 (Mac #2525 (d)): a final empty Questions answer is a known 0 ("Questions 0"), not a blank; said unavailable
+    /// (a failed re-read over it) it has none, as its body's "Questions unavailable".
+    func testFinalEmptyQuestionsIsAKnownZero() {
+        var s = XrayLists.Shown()
+        s.got(.questions, [], whole: true); s.settle(.questions, final: true, partial: false)
+        let n = XrayDrawer.tabCount(.questions, shown: s, final: true, unavailable: false)
+        XCTAssertEqual(n, .known(0))
+        XCTAssertEqual(XrayTab.title(.questions, n), "Questions 0")
+        XCTAssertEqual(XrayTab.spoken(.questions, n), "Questions, 0 open")
+        XCTAssertEqual(XrayDrawer.tabCount(.questions, shown: s, final: true, unavailable: true), XrayTab.Count.none)
     }
 
     /// #2197: claude and codex only; nil and anything unexpected get no bar and no drawer.

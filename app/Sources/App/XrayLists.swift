@@ -210,6 +210,29 @@ enum XrayTab: Int, CaseIterable, Hashable {
 
     private var counted: Bool { self == .prs || self == .questions || self == .agents || self == .shells }
 
+    /// #2530 (Mac #2520/#2525): what a tab's count slot holds. known: a number (0 is one); loading: not known yet
+    /// (Reading…, or cut rows under "Updating…"), drawn as a quiet "…" in the slot (a segmented control's segment
+    /// holds text only); none: no count and none coming (the name alone, as before).
+    enum Count: Equatable { case known(Int), loading, none }
+
+    /// #2530: "Questions 2", "Questions …" while loading; the name alone for none or a tab with no count.
+    static func title(_ tab: XrayTab, _ c: Count) -> String {
+        switch c {
+        case .known(let n): title(tab, count: n)
+        case .loading: tab.counted ? tab.segmentTitle + " \u{2026}" : tab.segmentTitle
+        case .none: tab.segmentTitle
+        }
+    }
+
+    /// #2530: VoiceOver: "Questions, 2 open"; "Questions, loading" while the loader shows.
+    static func spoken(_ tab: XrayTab, _ c: Count) -> String {
+        switch c {
+        case .known(let n): spoken(tab, count: n)
+        case .loading: tab.counted ? tab.title + ", loading" : tab.title
+        case .none: tab.title
+        }
+    }
+
     /// #2243: n for a list tab from the list it draws (nil: not read yet, failed, unavailable). Questions
     /// count the open ones, Agents the live ones (state running or background; `open` on an agent row),
     /// Shells every row listed. PRs come from the session's meta, not a list.
@@ -560,8 +583,8 @@ enum XrayLists {
     }
 
     /// #2259: a drawer's lists as shown. A whole list (cache, a complete read or block) replaces the
-    /// shown one in one step; partial rows are held apart and shown only when their tab's read is over
-    /// with no whole list to show (then cut). A tab not final keeps its list under "Updating…".
+    /// shown one in one step; partial rows are held apart while a whole list shows, else shown at once,
+    /// cut (#2530). A tab not final keeps its list under "Updating…".
     struct Shown: Equatable {
         private(set) var lists: [XrayTab: [XrayItem]] = [:]
         private(set) var settled = Set<XrayTab>()   // #2184: final for this opening
@@ -574,8 +597,17 @@ enum XrayLists {
         /// #2262: the shown whole list is dch's kept older answer (a failed run), landed `landed` ago (nil: unknown).
         mutating func markStale(_ tab: XrayTab, landed: Date?) { self.landed[tab] = .some(landed); stopped.insert(tab) }
 
+        /// #2530 (Mac #2525, operator 2026-12-10: "do it for all consistently, show cached and updating dynamically"):
+        /// a partial answer with rows shows at once, cut ("Updating…", no count), on a tab that shows no whole list,
+        /// its read over or not. Over a whole list it is held (R2); an empty one never replaces shown rows.
         mutating func got(_ tab: XrayTab, _ items: [XrayItem], whole: Bool, now: Date = Date()) {
-            if whole { replay(tab, items, landed: now); stopped.remove(tab); if tab == .tasks { why = nil } } else { held[tab] = items }
+            if whole { replay(tab, items, landed: now); stopped.remove(tab); if tab == .tasks { why = nil }; return }
+            if lists[tab] != nil && !cut.contains(tab) { held[tab] = items; return }   // a whole list stays (R2)
+            if items.isEmpty {   // no empty frame: cut rows stay; with none, "<Tab> incomplete" once it ends
+                if lists[tab]?.isEmpty ?? true { held[tab] = items }
+                return
+            }
+            lists[tab] = items; held[tab] = nil; cut.insert(tab)
         }
 
         /// #2259: a cached whole list, landed when it was cached; it doesn't end a stop (it is no answer).
