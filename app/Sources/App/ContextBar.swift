@@ -540,7 +540,8 @@ struct XrayDrawer: View {
                         question(item)
                     } else if item.info != nil {   // #2119: Tasks, Memory, Schedules
                         NavigationLink {
-                            XrayDetailView(name: session.name, item: item, transport: transport)
+                            XrayDetailView(name: session.name, item: item, transport: transport,
+                                           answered: XrayCorpus.answered(forChapter: item.info?.chapter, in: lists[.prompts] ?? []))
                         } label: { XrayRow(item: item) }
                     } else {
                         link(tab == .refs ? .refs : .prompts, item)

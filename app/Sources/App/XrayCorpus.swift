@@ -149,24 +149,44 @@ enum XrayCorpus {
         return header && footer ? out : nil
     }
 
-
     /// #2537 (parity with the Mac's #2527): a prompt sent while the agent was busy is folded into the running turn;
     /// dch's `response_from` is the anchor of the chapter whose response holds the answer.
     struct Answered: Hashable {
         /// The holder's anchor as dch sent it (anchor-checked).
         let from: String
-        /// The holder's number (dch's `i`) when it is among the chapters read; nil: not read.
-        var ordinal: Int? = nil
+        /// Whether the holder is among the chapters read (so it can be named and opened).
+        var holderRead = false
+        /// The holder's title, cut to `titleCut` characters, when it is among the chapters read.
+        var holderTitle: String? = nil
         /// The shared response: the chapter's own copy, else the one dch dropped, taken from a read holder.
         var response: String? = nil
 
-        /// "Answered together with #<n>", or the later-prompt line when the holder is not among the chapters read.
-        var line: String { ordinal.map { "Answered together with #\($0)" } ?? XrayCorpus.answeredLater }
+        /// `Answered together with "<holder title>"` (the phone's rows show no numbers, so the title is what the person
+        /// finds in the list), or the later-prompt line when the holder is not among the chapters read.
+        var line: String {
+            guard holderRead else { return XrayCorpus.answeredLater }
+            return holderTitle.map { "Answered together with \"\($0)\"" } ?? "Answered together with another prompt"
+        }
         /// The holder's anchor, to open it; nil when it was not read (plain text then).
-        var holder: String? { ordinal == nil ? nil : from }
+        var holder: String? { holderRead ? from : nil }
     }
     static let answeredLater = "Answered together with a later prompt"
     static let maxResponse = 16_384
+    static let titleCut = 40
+
+    /// A holder's title for the answered line: the plain text, cut to `titleCut` characters with an ellipsis.
+    static func cutTitle(_ t: String) -> String? {
+        let p = SessionMeta.plain(t).trimmingCharacters(in: .whitespaces)
+        if p.isEmpty { return nil }
+        return p.count > titleCut ? String(p.prefix(titleCut)).trimmingCharacters(in: .whitespaces) + "…" : p
+    }
+
+    /// #2540: the answered facts of the prompts row with this chapter anchor, when that row was already read; nil
+    /// otherwise (no read is made to find out). For a view that opens the chapter from somewhere else than the list.
+    static func answered(forChapter anchor: String?, in rows: [XrayItem]) -> Answered? {
+        guard let anchor else { return nil }
+        return rows.first { $0.key == anchor }?.answered
+    }
 
     /// dch's anchor shape (the Mac's DchCtl.anchorOK): 1...128 bytes of letters, digits and `: _ . -`.
     static func anchorOK(_ a: String) -> Bool {
@@ -178,13 +198,14 @@ enum XrayCorpus {
     /// #2537 (the Mac's XrayChapters.shared): the chapters of `--xray <n> --json` (oldest first, as dch sends them),
     /// keyed by anchor, for those with a valid `response_from`. The holder is looked for only among the last
     /// `XrayLists.maxRows` chapters (the ones the list reads); a holder not there, or the chapter itself, leaves
-    /// `ordinal` nil. A repeated anchor: the last one, as the Mac.
+    /// `holderRead` false. A repeated anchor: the last one, as the Mac.
     static func answers(_ list: [Any]) -> [String: Answered] {
         let rows = list.suffix(XrayLists.maxRows).compactMap { $0 as? [String: Any] }
         var at: [String: Int] = [:]
         for (k, c) in rows.enumerated() { if let a = c["anchor"] as? String { at[a] = k } }
-        func ordinal(_ k: Int) -> Int {   // dch's 1-based `i` when it is one; else the place in the window
-            (rows[k]["i"] as? Int).flatMap { (1...Int(Int32.max)).contains($0) ? $0 : nil } ?? k + 1
+        // A full read's row: its summary when auto, else its title; a light row: its text.
+        func title(_ c: [String: Any]) -> String? {
+            (c["auto"] as? Bool == true ? str(c, "summary") : nil) ?? str(c, "title") ?? str(c, "text")
         }
         func response(_ c: [String: Any]) -> String? { (c["response"] as? String).map { block($0, cap: maxResponse) }.flatMap { $0.isEmpty ? nil : $0 } }
         var out: [String: Answered] = [:]
@@ -192,7 +213,8 @@ enum XrayCorpus {
             guard let anchor = c["anchor"] as? String, let from = c["response_from"] as? String, anchorOK(from) else { continue }
             var a = Answered(from: from, response: response(c))
             if let h = at[from], h != k {
-                a.ordinal = ordinal(h)
+                a.holderRead = true
+                a.holderTitle = title(rows[h]).flatMap(cutTitle)
                 if a.response == nil { a.response = response(rows[h]) }
             }
             out[anchor] = a
@@ -305,7 +327,7 @@ struct XrayRow: View {
 }
 
 /// #2096: one chapter's entries, read when pushed.
-/// #2537: a prompt folded into a running turn shows "Answered together with #<n>" (a link to that prompt when it is
+/// #2537: a prompt folded into a running turn shows `Answered together with "<title>"` (a link to that prompt when it is
 /// among the chapters read) and the shared response, not its own mid-turn replies. `answered` comes with the row (full read, or
 /// a light row that carries dch's `response_from`); the chapter itself is read as before, with no second read.
 struct XrayChapterView: View {
@@ -316,7 +338,7 @@ struct XrayChapterView: View {
     var answered: XrayCorpus.Answered? = nil
     @State private var entries: [XrayCorpus.Entry]?
     @State private var failed = false
-    
+
     var body: some View {
         List {
             if failed {
@@ -326,7 +348,7 @@ struct XrayChapterView: View {
                     Section {
                         if let h = a.holder {
                             NavigationLink(a.line) {
-                                XrayChapterView(name: name, anchor: h, title: a.ordinal.map { "Prompt \($0)" } ?? "Prompt", transport: transport)
+                                XrayChapterView(name: name, anchor: h, title: a.holderTitle ?? "Prompt", transport: transport)
                             }
                         } else {
                             Text(verbatim: a.line).foregroundStyle(.secondary)
@@ -426,6 +448,8 @@ struct XrayDetailView: View {
     let name: String
     let item: XrayItem
     let transport: SessionTransport?
+    /// #2540: the chapter's answered facts when its prompts row was already read (never a read to find out).
+    var answered: XrayCorpus.Answered? = nil
     @Environment(\.openURL) private var openURL
 
     /// #2123: the title is hidden when the body starts with it (a long schedule prompt), so the
@@ -450,7 +474,7 @@ struct XrayDetailView: View {
             }
             if let transport, let chapter = item.info?.chapter {
                 NavigationLink("Open in transcript") {
-                    XrayChapterView(name: name, anchor: chapter, title: item.title, transport: transport)
+                    XrayChapterView(name: name, anchor: chapter, title: item.title, transport: transport, answered: answered)
                 }
             }
             if let url = item.url {

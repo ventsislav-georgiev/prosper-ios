@@ -22,13 +22,13 @@ final class XrayFoldedPromptTests: XCTestCase {
 
     func testResponseFromDecodesToItsHolderRead() {
         let a = XrayCorpus.answers(list([first, second]))
-        XCTAssertEqual(a["c1:0"]?.ordinal, 2, "the holder's number is its dch `i`")
-        XCTAssertEqual(a["c1:0"]?.line, "Answered together with #2")
+        XCTAssertEqual(a["c1:0"]?.holderTitle, "And rerun the suite", "the holder is named by its title")
+        XCTAssertEqual(a["c1:0"]?.line, #"Answered together with "And rerun the suite""#)
         XCTAssertEqual(a["c1:0"]?.holder, "c1:120", "a read holder can be opened")
         XCTAssertTrue(a["c1:120"] == nil, "the holder answers for itself")
         let d = XrayCorpus.decode(chapters([first, second]))
         XCTAssertEqual(d?.chapters.map(\.title), ["And rerun the suite", "Fix the login test"], "newest first, as before")
-        XCTAssertEqual(d?.chapters.last?.answered?.line, "Answered together with #2", "the row carries it")
+        XCTAssertEqual(d?.chapters.last?.answered?.line, #"Answered together with "And rerun the suite""#, "the row carries it")
         XCTAssertTrue(d?.chapters.first?.answered == nil)
     }
 
@@ -44,7 +44,7 @@ final class XrayFoldedPromptTests: XCTestCase {
     func testAHolderNotReadIsALaterPrompt() {
         let a = XrayCorpus.answers(list([first]))   // the holder is not among the chapters read
         XCTAssertEqual(a["c1:0"]?.line, "Answered together with a later prompt")
-        XCTAssertTrue(a["c1:0"]?.ordinal == nil && a["c1:0"]?.holder == nil, "nothing to open")
+        XCTAssertTrue(a["c1:0"]?.holderRead == false && a["c1:0"]?.holder == nil, "nothing to open")
         XCTAssertEqual(a["c1:0"]?.response, "mid")
         let dropped = XrayCorpus.answers(list([#"{"anchor":"c1:0","i":1,"title":"t","response_from":"zz:9"}"#]))
         XCTAssertTrue(dropped["c1:0"]?.response == nil, "no holder, no copy")
@@ -63,10 +63,40 @@ final class XrayFoldedPromptTests: XCTestCase {
         XCTAssertTrue(XrayCorpus.anchorOK("f3a41c:90_x.y-Z"))
     }
 
-    func testTheNumberFallsBackToThePlaceWhenIIsNotOne() {
-        let rows = [first, #"{"anchor":"c1:120","i":0,"title":"x"}"#]
-        XCTAssertEqual(XrayCorpus.answers(list(rows))["c1:0"]?.ordinal, 2, "i of 0 is no number: the place, 2")
+    func testALongHolderTitleIsCutAndNoNumberIsShown() {
+        let long = String(repeating: "abcdefghij", count: 5)   // 50 characters
+        let rows = [first, #"{"anchor":"c1:120","i":2,"title":"\#(long)"}"#]
+        let a = XrayCorpus.answers(list(rows))["c1:0"]
+        XCTAssertEqual(a?.holderTitle, String(long.prefix(40)) + "…", "cut to 40 characters, then an ellipsis")
+        XCTAssertEqual(a?.line, "Answered together with \"\(long.prefix(40))…\"")
+        XCTAssertEqual(a?.holder, "c1:120", "the link to the holder's chapter stays")
+        XCTAssertFalse(a?.line.contains("#") ?? true, "the phone's rows have no numbers")
+        let exact = String(repeating: "x", count: 40)
+        let e = XrayCorpus.answers(list([first, #"{"anchor":"c1:120","i":2,"title":"\#(exact)"}"#]))["c1:0"]
+        XCTAssertEqual(e?.holderTitle, exact, "40 characters fit whole")
     }
+
+    func testTheHolderTitleIsTheAutoSummaryOrTheLightText() {
+        let auto = XrayCorpus.answers(list([first, #"{"anchor":"c1:120","i":2,"title":"raw","auto":true,"summary":"Summed up"}"#]))["c1:0"]
+        XCTAssertEqual(auto?.line, #"Answered together with "Summed up""#, "the title the list shows")
+        let blank = XrayCorpus.answers(list([first, #"{"anchor":"c1:120","i":2,"response":"r"}"#]))["c1:0"]
+        XCTAssertEqual(blank?.holder, "c1:120", "a read holder without a title is still a link")
+        XCTAssertEqual(blank?.line, "Answered together with another prompt")
+    }
+
+    func testTheRefCardOpensWithAnsweredWhenItsChapterWasRead() {
+        let rows = XrayCorpus.lightPrompts(light([
+            #"{"anchor":"c1:120","i":2,"text":"And rerun"}"#,
+            #"{"anchor":"c1:0","i":1,"text":"Fix it","response_from":"c1:120"}"#])) ?? []
+        let a = XrayCorpus.answered(forChapter: "c1:0", in: rows)
+        XCTAssertEqual(a?.line, #"Answered together with "And rerun""#, "the ref's chapter is a folded row already read")
+        XCTAssertEqual(a?.holder, "c1:120")
+        XCTAssertTrue(XrayCorpus.answered(forChapter: "c1:120", in: rows) == nil, "a holder answers for itself")
+        XCTAssertTrue(XrayCorpus.answered(forChapter: "zz:9", in: rows) == nil, "not among the rows read: as before, no read")
+        XCTAssertTrue(XrayCorpus.answered(forChapter: nil, in: rows) == nil)
+        XCTAssertTrue(XrayCorpus.answered(forChapter: "c1:0", in: []) == nil)
+    }
+
 
     func testTheShownLineAndEntries() {
         let entries = [XrayCorpus.Entry(who: "You", text: "q", mono: false),
@@ -90,7 +120,7 @@ final class XrayFoldedPromptTests: XCTestCase {
             #"{"anchor":"c1:120","i":2,"text":"And rerun"}"#,
             #"{"anchor":"c1:0","i":1,"text":"Fix it","response_from":"c1:120"}"#]))
         XCTAssertEqual(rows?.map(\.key), ["c1:120", "c1:0"])
-        XCTAssertEqual(rows?.last?.answered?.line, "Answered together with #2", "the holder is among the rows read")
+        XCTAssertEqual(rows?.last?.answered?.line, #"Answered together with "And rerun""#, "the holder is among the rows read")
         XCTAssertEqual(rows?.last?.answered?.holder, "c1:120")
         XCTAssertTrue(rows?.first?.answered == nil)
         let later = XrayCorpus.lightPrompts(light([#"{"anchor":"c1:0","i":1,"text":"Fix it","response_from":"c9:9"}"#]))
