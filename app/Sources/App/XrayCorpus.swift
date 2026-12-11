@@ -43,11 +43,12 @@ enum XrayCorpus {
     /// their `--ref` argument: a term by its key, any other shape by its text, README "Refs").
     static func decode(_ d: Data) -> (chapters: [XrayItem], refs: [XrayItem], complete: Bool)? {
         guard let o = object(d) else { return nil }
+        let answered = answers((o["chapters"] as? [Any]) ?? [])   // #2537
         let chapters = ((o["chapters"] as? [Any]) ?? []).reversed().compactMap { c -> XrayItem? in
             guard let c = c as? [String: Any], let anchor = c["anchor"] as? String,
                   let title = (c["auto"] as? Bool == true ? str(c, "summary") : nil) ?? str(c, "title") else { return nil }
             return XrayItem(title: title, detail: [time(c), str(c, "tools") ?? str(c, "kind")].compactMap { $0 }.joined(separator: " · "),
-                            key: anchor)
+                            key: anchor, answered: answered[anchor])
         }
         let refs = ((o["refs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(refItem) }
         return (Array(chapters.prefix(XrayLists.maxRows)), Array(refs.prefix(XrayLists.maxRows)), o["complete"] as? Bool != false)   // #2187: no key: whole
@@ -69,11 +70,16 @@ enum XrayCorpus {
     /// first: a header, one `{"prompt":{…}}` or `{"ref":{…}}` per line, a `{"done":true}` footer.
     /// nil without the header or the footer (a cut-off read); a line of any other shape is skipped.
     static func lightPrompts(_ d: Data) -> [XrayItem]? {
-        light(d, block: "prompts", row: "prompt") { p in
+        var raw: [[String: Any]] = []   // #2537: every row read, for the holder lookup
+        let rows = light(d, block: "prompts", row: "prompt") { p in
+            raw.append(p)
             guard let anchor = p["anchor"] as? String, let text = str(p, "text") else { return nil }
             let title = SessionMeta.isTrue(p["cut"]) && !text.hasSuffix("…") ? text + "…" : text
             return XrayItem(title: title, detail: [time(p), str(p, "kind")].compactMap { $0 }.joined(separator: " · "), key: anchor)
         }
+        // #2537: dch may add `response_from` to these rows; the rows come newest first, answers wants oldest first. None carry it today: no change.
+        let answered = answers(raw.reversed().map { $0 as Any })
+        return answered.isEmpty ? rows : rows?.map { var i = $0; i.answered = i.key.flatMap { answered[$0] }; return i }
     }
     static func lightRefs(_ d: Data) -> [XrayItem]? { light(d, block: "refs", row: "ref", refItem) }
 
@@ -143,11 +149,68 @@ enum XrayCorpus {
         return header && footer ? out : nil
     }
 
+
+    /// #2537 (parity with the Mac's #2527): a prompt sent while the agent was busy is folded into the running turn;
+    /// dch's `response_from` is the anchor of the chapter whose response holds the answer.
+    struct Answered: Hashable {
+        /// The holder's anchor as dch sent it (anchor-checked).
+        let from: String
+        /// The holder's number (dch's `i`) when it is among the chapters read; nil: not read.
+        var ordinal: Int? = nil
+        /// The shared response: the chapter's own copy, else the one dch dropped, taken from a read holder.
+        var response: String? = nil
+
+        /// "Answered together with #<n>", or the later-prompt line when the holder is not among the chapters read.
+        var line: String { ordinal.map { "Answered together with #\($0)" } ?? XrayCorpus.answeredLater }
+        /// The holder's anchor, to open it; nil when it was not read (plain text then).
+        var holder: String? { ordinal == nil ? nil : from }
+    }
+    static let answeredLater = "Answered together with a later prompt"
+    static let maxResponse = 16_384
+
+    /// dch's anchor shape (the Mac's DchCtl.anchorOK): 1...128 bytes of letters, digits and `: _ . -`.
+    static func anchorOK(_ a: String) -> Bool {
+        (1...128).contains(a.utf8.count) && a.utf8.allSatisfy { b in
+            (0x30...0x39).contains(b) || (0x41...0x5a).contains(b) || (0x61...0x7a).contains(b) || [0x3a, 0x5f, 0x2e, 0x2d].contains(b)
+        }
+    }
+
+    /// #2537 (the Mac's XrayChapters.shared): the chapters of `--xray <n> --json` (oldest first, as dch sends them),
+    /// keyed by anchor, for those with a valid `response_from`. The holder is looked for only among the last
+    /// `XrayLists.maxRows` chapters (the ones the list reads); a holder not there, or the chapter itself, leaves
+    /// `ordinal` nil. A repeated anchor: the last one, as the Mac.
+    static func answers(_ list: [Any]) -> [String: Answered] {
+        let rows = list.suffix(XrayLists.maxRows).compactMap { $0 as? [String: Any] }
+        var at: [String: Int] = [:]
+        for (k, c) in rows.enumerated() { if let a = c["anchor"] as? String { at[a] = k } }
+        func ordinal(_ k: Int) -> Int {   // dch's 1-based `i` when it is one; else the place in the window
+            (rows[k]["i"] as? Int).flatMap { (1...Int(Int32.max)).contains($0) ? $0 : nil } ?? k + 1
+        }
+        func response(_ c: [String: Any]) -> String? { (c["response"] as? String).map { block($0, cap: maxResponse) }.flatMap { $0.isEmpty ? nil : $0 } }
+        var out: [String: Answered] = [:]
+        for (k, c) in rows.enumerated() {
+            guard let anchor = c["anchor"] as? String, let from = c["response_from"] as? String, anchorOK(from) else { continue }
+            var a = Answered(from: from, response: response(c))
+            if let h = at[from], h != k {
+                a.ordinal = ordinal(h)
+                if a.response == nil { a.response = response(rows[h]) }
+            }
+            out[anchor] = a
+        }
+        return out
+    }
+
+    /// #2537: a folded prompt's own read ends at the later prompt, so its assistant entries are mid-turn text, never
+    /// the answer: they go, and the shared response shows in their place.
+    static func shown(_ entries: [Entry], _ a: Answered?) -> [Entry] { a == nil ? entries : entries.filter { !$0.reply } }
+
     /// One entry of a chapter: who said it, its text (multi-line, capped) and whether it is code.
     struct Entry: Hashable {
         let who: String
         let text: String
         let mono: Bool
+        /// #2537: the assistant's own text (role "assistant").
+        var reply = false
     }
 
     /// `--chapter <anchor> --json`: its `entries`; one with no text or role is skipped.
@@ -164,7 +227,7 @@ enum XrayCorpus {
             default: SessionMeta.plain(role)
             }
             let text = block(raw)
-            return text.isEmpty ? nil : Entry(who: who, text: text, mono: role == "tool" || role == "output")
+            return text.isEmpty ? nil : Entry(who: who, text: text, mono: role == "tool" || role == "output", reply: role == "assistant")
         }
     }
 
@@ -242,20 +305,41 @@ struct XrayRow: View {
 }
 
 /// #2096: one chapter's entries, read when pushed.
+/// #2537: a prompt folded into a running turn shows "Answered together with #<n>" (a link to that prompt when it is
+/// among the chapters read) and the shared response, not its own mid-turn replies. `answered` comes with the row (full read, or
+/// a light row that carries dch's `response_from`); the chapter itself is read as before, with no second read.
 struct XrayChapterView: View {
     let name: String
     let anchor: String
     let title: String
     let transport: SessionTransport
+    var answered: XrayCorpus.Answered? = nil
     @State private var entries: [XrayCorpus.Entry]?
     @State private var failed = false
-
+    
     var body: some View {
         List {
             if failed {
                 Text("Could not load this chapter.").foregroundStyle(.secondary)
             } else if let entries {
-                ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
+                if let a = answered {
+                    Section {
+                        if let h = a.holder {
+                            NavigationLink(a.line) {
+                                XrayChapterView(name: name, anchor: h, title: a.ordinal.map { "Prompt \($0)" } ?? "Prompt", transport: transport)
+                            }
+                        } else {
+                            Text(verbatim: a.line).foregroundStyle(.secondary)
+                        }
+                        if let r = a.response {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: "Response").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                Text(verbatim: r).textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+                ForEach(Array(XrayCorpus.shown(entries, answered).enumerated()), id: \.offset) { _, e in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: e.who).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         Text(verbatim: e.text).font(e.mono ? .caption.monospaced() : .body).textSelection(.enabled)

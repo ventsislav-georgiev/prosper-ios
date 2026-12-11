@@ -665,7 +665,7 @@ struct XrayDrawer: View {
                 if kind == .refs {
                     XrayRefView(name: session.name, ref: item, transport: transport)
                 } else {
-                    XrayChapterView(name: session.name, anchor: key, title: item.title, transport: transport)
+                    XrayChapterView(name: session.name, anchor: key, title: item.title, transport: transport, answered: item.answered)
                 }
             } label: { XrayRow(item: item) }
         } else {

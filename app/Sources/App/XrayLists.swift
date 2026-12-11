@@ -24,6 +24,8 @@ struct XrayItem: Hashable {
     var rowID: String? = nil
     /// #2298: a question's `asker` as dch sends it, to pick the session `--notify` tells; compared only.
     var asker: String? = nil
+    /// #2537: a Prompts row of the full read whose prompt was folded into a running turn (dch `response_from`).
+    var answered: XrayCorpus.Answered? = nil
 
     /// #2259: a row keeps its identity across a refresh, so an open card stays on its item (R4).
     /// `rowID ?? key`, else its position; a repeated id gets "#<offset>" appended so each is unique.
