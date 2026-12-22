@@ -239,6 +239,12 @@ enum ChannelPost: Equatable {
     case refused(String)    // a 4xx that won't change by retrying
 }
 
+/// Why `GET /channel/macs` gave no list.
+enum ChannelMacsFailure: Error, Equatable {
+    case unavailable    // 404: the relay route isn't deployed
+    case unreachable    // offline, signed out or any other answer
+}
+
 /// The channel routes with the account Bearer. `send` returns the body and status;
 /// tests substitute it, as PushTokens' does.
 struct ChannelClient {
@@ -249,10 +255,14 @@ struct ChannelClient {
         return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
-    func macs() async -> (serverNow: Double?, macs: [ChannelMac])? {
-        guard let (data, code) = try? await send(request("/channel/macs")), code == 200,
-              let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return (Channel.number(o["server_now"]), ((o["macs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(ChannelMac.init) })
+    /// The Mac list, or why there is none: 404 means the relay route is not deployed yet.
+    func macs() async -> Result<(serverNow: Double?, macs: [ChannelMac]), ChannelMacsFailure> {
+        guard let (data, code) = try? await send(request("/channel/macs")) else { return .failure(.unreachable) }
+        if code == 404 { return .failure(.unavailable) }
+        guard code == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .failure(.unreachable)
+        }
+        return .success((Channel.number(o["server_now"]), ((o["macs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(ChannelMac.init) }))
     }
 
     func feed(macId: String, afterUp: Int, afterDown: Int, limit: Int) async -> ChannelFeedPage? {
@@ -511,7 +521,19 @@ final class ChannelModel: ObservableObject {
         self.turnOn = turnOn
     }
 
-    var macName: String { macs.first { $0.id == macId }?.name ?? "Mac" }
+    /// Why the last Mac-list fetch failed; nil after a good answer.
+    @Published private(set) var macsFailure: ChannelMacsFailure?
+
+    var macName: String { macs.first { $0.id == macId }?.name ?? "Message a Session" }
+
+    /// The header text while no Mac is selected.
+    var emptyText: String {
+        switch macsFailure {
+        case .unavailable: "The channel isn't available on the Prosper server yet."
+        case .unreachable where macs.isEmpty: "Couldn't reach the Prosper server. Pull to retry."
+        default: "No Mac has the channel on. Turn it on in Prosper's Settings on the Mac."
+        }
+    }
     var rows: [ChannelRow] { ChannelRow.rows(state) }
 
     /// The channel screen opened (or a channel alert tapped for `macId`): the Macs, then the
@@ -520,7 +542,10 @@ final class ChannelModel: ObservableObject {
         let saved = defaults.string(forKey: ChannelStore.selectedKey)
         macs = ChannelStore.loadMacs(defaults: defaults)
         if let first = wanted ?? saved { select(first) }
-        if let list = await client()?.macs() {
+        let answer = await client()?.macs() ?? .failure(.unreachable)
+        if case .failure(let why) = answer { macsFailure = why }
+        if case .success(let list) = answer {
+            macsFailure = nil
             macs = list.macs
             defaults.set(try? JSONEncoder().encode(list.macs), forKey: ChannelStore.macsKey)
             if let n = list.serverNow { state.serverNow = n }

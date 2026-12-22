@@ -158,6 +158,38 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(stub.requests.filter { $0.url!.path == "/channel/macs" }.count, 1, "the Mac list only on open")
     }
 
+    // MARK: empty states
+
+    /// Relay route not deployed: the server answers 404, so the screen says the channel isn't there yet.
+    func testMacs404SaysTheChannelIsNotOnTheServer() async {
+        stub.on("/channel/macs", 404, "{}")
+        let m = model()
+        await m.open(macId: nil)
+        XCTAssertNil(m.macId)
+        XCTAssertEqual(m.emptyText, "The channel isn't available on the Prosper server yet.")
+        XCTAssertEqual(m.macName, "Message a Session")
+        XCTAssertEqual(stub.requests.filter { $0.url!.path == "/channel/macs" }.count, 1)
+    }
+
+    /// Any other failure with nothing cached: the server couldn't be reached.
+    func testMacs500WithNothingCachedSaysUnreachable() async {
+        stub.on("/channel/macs", 500, "{}")
+        let m = model()
+        await m.open(macId: nil)
+        XCTAssertNil(m.macId)
+        XCTAssertEqual(m.emptyText, "Couldn't reach the Prosper server. Pull to retry.")
+    }
+
+    /// A good answer with no Macs: the account has none with the channel on.
+    func testMacsEmptyListSaysNoMacHasTheChannelOn() async {
+        stub.on("/channel/macs", 200, #"{"server_now":1300,"macs":[]}"#)
+        let m = model()
+        await m.open(macId: nil)
+        XCTAssertNil(m.macId)
+        XCTAssertEqual(m.emptyText, "No Mac has the channel on. Turn it on in Prosper's Settings on the Mac.")
+        XCTAssertEqual(m.macName, "Message a Session")
+    }
+
     /// A full page asks for the next one, bounded; a short page ends the fetch.
     func testPagingStopsAtAShortPageAndIsBounded() async {
         stub.on("/channel/macs", 200, macs())

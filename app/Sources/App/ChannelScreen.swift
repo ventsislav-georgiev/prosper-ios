@@ -28,7 +28,7 @@ struct ChannelScreen: View {
             .refreshable { await model.sync(manual: true) }
             .onChange(of: model.rows.count) { proxy.scrollTo("end", anchor: .bottom) }
         }
-        .safeAreaInset(edge: .bottom) { composer }
+        .safeAreaInset(edge: .bottom) { if model.macId != nil { composer } }
         .navigationTitle(model.macName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -53,7 +53,7 @@ struct ChannelScreen: View {
                 }
             }
             if model.macId == nil {
-                Text("No Mac has the channel on. Turn it on in Prosper's Settings on the Mac.")
+                Text(model.emptyText)
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 Text("Reaches a session on \(model.macName) through the Prosper server, with or without Tailscale. "
@@ -132,8 +132,8 @@ struct ChannelScreen: View {
                 } label: {
                     Label(picked.map { "@\($0)" } ?? "Default", systemImage: "person.crop.circle")
                         .font(.callout).lineLimit(1)
+                        .frame(minHeight: 36)
                 }
-                .disabled(model.macId == nil)
                 TextField("Message", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .padding(.horizontal, 12)
@@ -143,9 +143,9 @@ struct ChannelScreen: View {
                     let text = draft
                     draft = ""
                     Task { await model.send(text, picked: picked) }
-                } label: { Image(systemName: "arrow.up.circle.fill").font(.title) }
+                } label: { Image(systemName: "arrow.up.circle.fill").font(.title).frame(minHeight: 36) }
                     .accessibilityLabel("Send")
-                    .disabled(model.macId == nil || tooLong || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(tooLong || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(.horizontal)
