@@ -45,6 +45,8 @@ enum Route: Hashable {
     case connect
     case sessions(MachineRef, open: String? = nil, tap: UUID? = nil)
     case settings
+    /// #2773: the emergency channel, for one Mac (nil: the last one picked). `tap` as above.
+    case channel(macId: String?, tap: UUID? = nil)
 }
 
 extension Route {
@@ -102,6 +104,11 @@ struct HomeView: View {
                 NavigationLink(value: store.machines.first.map { Route.sessions(.machine($0.id)) } ?? Route.connect) {
                     Label("Remote Terminal", systemImage: "terminal")
                 }
+                if account.isSignedIn {
+                    NavigationLink(value: Route.channel(macId: nil)) {
+                        Label("Message a Session", systemImage: "paperplane")
+                    }
+                }
                 NavigationLink(value: Route.settings) {
                     Label("Settings", systemImage: "gearshape")
                 }
@@ -126,6 +133,8 @@ struct HomeView: View {
                     sessionList(for: ref, open: open, tap: tap)
                 case .settings:
                     SettingsView(account: account, machines: store)
+                case .channel(let macId, let tap):
+                    ChannelScreen(macId: macId).id(Route.channel(macId: macId, tap: tap))
                 }
             }
         }

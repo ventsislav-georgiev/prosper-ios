@@ -1,0 +1,620 @@
+import Foundation
+import OSLog
+import SwiftUI
+
+// The emergency channel (#2773): the phone messages a session on a Mac through the Prosper
+// server's relay, so it works with the tailnet down. The phone posts sends and reads one
+// feed per Mac with both directions; a send's fate comes only from its receipts.
+// No timers or polling: the outbox and the feed run on open, foreground, a tapped channel
+// alert and a manual retry.
+
+// MARK: - Wire
+
+/// One enrolled Mac from `GET /channel/macs`. `mac_id` is the Mac's info-frame device id.
+struct ChannelMac: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var enabled: Bool
+    var lastPull: Double?
+
+    init(id: String, name: String, enabled: Bool = true, lastPull: Double? = nil) {
+        self.id = id; self.name = name; self.enabled = enabled; self.lastPull = lastPull
+    }
+
+    init?(_ o: [String: Any]) {
+        guard let id = o["mac_id"] as? String, !id.isEmpty else { return nil }
+        self.init(id: id, name: (o["name"] as? String) ?? "Mac", enabled: (o["enabled"] as? Bool) ?? true,
+                  lastPull: Channel.number(o["last_pull"]))
+    }
+}
+
+/// The relay's envelope, both directions. Only what the phone reads; the body stays the
+/// exact string the origin serialised. An element missing id, seq, dir or kind is dropped.
+struct ChannelEnvelope: Codable, Equatable, Identifiable {
+    var id: String
+    var seq: Int
+    var dir: String          // "up" (Mac to phone) or "down" (phone to Mac)
+    var kind: String
+    var clientId: String?
+    var createdAt: Double?
+    var bodyJSON: String?
+
+    init(id: String, seq: Int, dir: String, kind: String, clientId: String? = nil,
+         createdAt: Double? = nil, bodyJSON: String? = nil) {
+        self.id = id; self.seq = seq; self.dir = dir; self.kind = kind
+        self.clientId = clientId; self.createdAt = createdAt; self.bodyJSON = bodyJSON
+    }
+
+    init?(_ o: [String: Any]) {
+        guard let id = o["id"] as? String, let seq = Channel.number(o["seq"]).map(Int.init),
+              let dir = o["dir"] as? String, let kind = o["kind"] as? String else { return nil }
+        self.init(id: id, seq: seq, dir: dir, kind: kind, clientId: o["client_id"] as? String,
+                  createdAt: Channel.number(o["created_at"]), bodyJSON: o["body_json"] as? String)
+    }
+
+    var content: ChannelContent { ChannelContent(kind: kind, bodyJSON: bodyJSON) }
+}
+
+struct ChannelSession: Equatable, Hashable {
+    var name: String
+    var title: String?
+    var state: String?
+    var label: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? name }
+
+    init(name: String, title: String? = nil, state: String? = nil) {
+        self.name = name; self.title = title; self.state = state
+    }
+
+    init?(_ any: Any?) {
+        guard let o = any as? [String: Any], let name = o["name"] as? String, !name.isEmpty else { return nil }
+        self.init(name: name, title: o["title"] as? String, state: o["state"] as? String)
+    }
+
+    static func list(_ any: Any?) -> [ChannelSession] { ((any as? [Any]) ?? []).compactMap { ChannelSession($0) } }
+}
+
+/// A body, read leniently: a wrong type reads as missing, an unknown kind is `.unknown`.
+enum ChannelContent: Equatable {
+    struct Receipt: Equatable {
+        var forId: String?
+        var status: String
+        var via: String?
+        var reason: String?
+        var detail: String?
+        var session: ChannelSession?
+        var sessions: [ChannelSession]
+    }
+    struct Reply: Equatable {
+        var to: String?
+        var session: ChannelSession?
+        var text: String
+        var unprompted: Bool
+    }
+    struct Option: Equatable { var digit: String; var label: String; var detail: String? }
+    struct Prompt: Equatable {
+        var forId: String?
+        var session: ChannelSession?
+        var question: String?
+        var context: [String]
+        var options: [Option]
+        var lines: [String]
+        var hidden: Bool
+    }
+
+    case send(text: String, session: String?, setDefault: Bool)
+    case listRequest
+    case receipt(Receipt)
+    case reply(Reply)
+    case prompt(Prompt)
+    case sessions(defaultName: String?, [ChannelSession])
+    case unknown
+
+    init(kind: String, bodyJSON: String?) {
+        let o = bodyJSON.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any] ?? [:]
+        let strings = { (k: String) in ((o[k] as? [Any]) ?? []).compactMap { $0 as? String } }
+        switch kind {
+        case "send":
+            self = .send(text: (o["text"] as? String) ?? "", session: o["session"] as? String,
+                         setDefault: (o["set_default"] as? Bool) ?? false)
+        case "list_request":
+            self = .listRequest
+        case "receipt":
+            guard let status = o["status"] as? String else { self = .unknown; return }
+            self = .receipt(.init(forId: o["for"] as? String, status: status, via: o["via"] as? String,
+                                  reason: o["reason"] as? String, detail: o["detail"] as? String,
+                                  session: ChannelSession(o["session"]), sessions: ChannelSession.list(o["sessions"])))
+        case "reply":
+            self = .reply(.init(to: o["to"] as? String, session: ChannelSession(o["session"]),
+                                text: (o["text"] as? String) ?? "", unprompted: (o["unprompted"] as? Bool) ?? false))
+        case "prompt":
+            let options: [Option] = ((o["options"] as? [Any]) ?? []).compactMap {
+                guard let x = $0 as? [String: Any], let label = x["label"] as? String else { return nil }
+                let digit = (x["digit"] as? String) ?? Channel.number(x["digit"]).map { String(Int($0)) } ?? ""
+                return Option(digit: digit, label: label, detail: x["detail"] as? String)
+            }
+            self = .prompt(.init(forId: o["for"] as? String, session: ChannelSession(o["session"]),
+                                 question: o["question"] as? String, context: strings("context"),
+                                 options: options, lines: strings("lines"), hidden: (o["hidden"] as? Bool) ?? false))
+        case "sessions":
+            self = .sessions(defaultName: o["default"] as? String, ChannelSession.list(o["sessions"]))
+        default:
+            self = .unknown
+        }
+    }
+}
+
+struct ChannelFeedPage: Equatable {
+    var serverNow: Double?
+    var lastPull: Double?
+    var messages: [ChannelEnvelope]
+    /// 400 invalid_query: the phone asked wrongly; nothing to merge.
+    var invalidQuery = false
+
+    init(invalidQuery: Bool) { messages = []; self.invalidQuery = invalidQuery }
+
+    /// Unknown keys are ignored and a malformed element is dropped, never the page.
+    init?(data: Data) {
+        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        serverNow = Channel.number(o["server_now"])
+        lastPull = Channel.number(o["last_pull"])
+        messages = ((o["messages"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(ChannelEnvelope.init) }
+    }
+}
+
+// MARK: - Local state (per mac_id, in app defaults)
+
+/// A send not yet accepted by the relay, kept with its client_id so every retry is the
+/// same row on the server. `failure` is a refusal that won't heal by itself: it waits for
+/// a manual retry.
+struct ChannelOutboxItem: Codable, Equatable, Identifiable {
+    var clientId: String
+    var kind: String
+    var bodyJSON: String
+    var failure: String?
+    var id: String { clientId }
+}
+
+struct ChannelState: Codable, Equatable {
+    var afterUp = 0
+    var afterDown = 0
+    var serverNow: Double?
+    var lastPull: Double?
+    var messages: [ChannelEnvelope] = []
+    var outbox: [ChannelOutboxItem] = []
+
+    static let keep = 500
+
+    /// Adds a feed page: by id, cursors to the highest seq per direction, and an outbox
+    /// entry the relay already holds (its answer was lost) leaves the outbox.
+    mutating func merge(_ page: ChannelFeedPage) {
+        if let n = page.serverNow { serverNow = n }
+        if let p = page.lastPull { lastPull = p }
+        add(page.messages)
+    }
+
+    mutating func add(_ envelopes: [ChannelEnvelope]) {
+        var byId = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for e in envelopes {
+            byId[e.id] = e
+            if e.dir == "up" { afterUp = max(afterUp, e.seq) } else if e.dir == "down" { afterDown = max(afterDown, e.seq) }
+        }
+        messages = Array(byId.values.sorted(by: Channel.order).suffix(Self.keep))
+        let held = Set(envelopes.filter { $0.dir == "down" }.compactMap(\.clientId))
+        outbox.removeAll { held.contains($0.clientId) }
+    }
+}
+
+enum ChannelStore {
+    static let prefix = "channel.state."
+    static let selectedKey = "channel.selected"
+    /// The last `GET /channel/macs` answer, so an offline open still names the Macs.
+    static let macsKey = "channel.macs"
+
+    static func loadMacs(defaults: UserDefaults) -> [ChannelMac] {
+        defaults.data(forKey: macsKey).flatMap { try? JSONDecoder().decode([ChannelMac].self, from: $0) } ?? []
+    }
+
+    static func load(_ macId: String, defaults: UserDefaults) -> ChannelState {
+        defaults.data(forKey: prefix + macId).flatMap { try? JSONDecoder().decode(ChannelState.self, from: $0) } ?? .init()
+    }
+
+    static func save(_ state: ChannelState, macId: String, defaults: UserDefaults) {
+        defaults.set(try? JSONEncoder().encode(state), forKey: prefix + macId)
+    }
+
+    /// Sign-out (failure row 9): every Mac's outbox, cursors and messages, and the pick.
+    static func clearAll(defaults: UserDefaults = .standard) {
+        for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(prefix) { defaults.removeObject(forKey: k) }
+        defaults.removeObject(forKey: selectedKey)
+        defaults.removeObject(forKey: macsKey)
+    }
+}
+
+// MARK: - Client
+
+enum ChannelPost: Equatable {
+    case sent(ChannelEnvelope?)
+    case notAPhone
+    case later(String)      // offline, 5xx, rate limited: stays queued
+    case refused(String)    // a 4xx that won't change by retrying
+}
+
+/// The channel routes with the account Bearer. `send` returns the body and status;
+/// tests substitute it, as PushTokens' does.
+struct ChannelClient {
+    var base = serverBaseURL
+    let session: String
+    var send: (URLRequest) async throws -> (Data, Int) = { req in
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    func macs() async -> (serverNow: Double?, macs: [ChannelMac])? {
+        guard let (data, code) = try? await send(request("/channel/macs")), code == 200,
+              let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return (Channel.number(o["server_now"]), ((o["macs"] as? [Any]) ?? []).compactMap { ($0 as? [String: Any]).flatMap(ChannelMac.init) })
+    }
+
+    func feed(macId: String, afterUp: Int, afterDown: Int, limit: Int) async -> ChannelFeedPage? {
+        let req = request("/channel/feed", query: ["mac_id": macId, "after_up": "\(afterUp)",
+                                                   "after_down": "\(afterDown)", "limit": "\(limit)"])
+        guard let (data, code) = try? await send(req) else { return nil }
+        if code == 400 {   // invalid_query: a phone bug, logged and shown, never retried in a loop
+            Logger(subsystem: "eu.illegible.prosper", category: "channel")
+                .error("channel feed 400: \(String(decoding: data.prefix(200), as: UTF8.self), privacy: .public)")
+            return ChannelFeedPage(invalidQuery: true)
+        }
+        guard code == 200 else { return nil }
+        return ChannelFeedPage(data: data)
+    }
+
+    func post(_ item: ChannelOutboxItem, macId: String) async -> ChannelPost {
+        var req = request("/channel/send")
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "mac_id": macId, "kind": item.kind, "client_id": item.clientId, "body_json": item.bodyJSON,
+        ], options: .sortedKeys)
+        guard let (data, code) = try? await send(req) else { return .later("offline") }
+        let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        switch code {
+        case 200, 201:
+            return .sent(o.flatMap { ($0["message"] as? [String: Any]).flatMap(ChannelEnvelope.init) ?? ChannelEnvelope($0) })
+        case 0, 429, 500...:
+            return .later(code == 429 ? "too many messages, try again soon" : "server unavailable")
+        default:
+            let error = o?["error"] as? String
+            if code == 403, error == "not_a_phone" { return .notAPhone }
+            return .refused(Channel.refusal(code: code, error: error))
+        }
+    }
+
+    private func request(_ path: String, query: [String: String] = [:]) -> URLRequest {
+        var u = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty { u.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        var req = URLRequest(url: u.url!)
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+}
+
+// MARK: - Text and status lines
+
+enum Channel {
+    static let maxTextBytes = 8000
+
+    static func number(_ any: Any?) -> Double? {
+        // JSON true/false arrive as NSNumber too, and `is Bool` matches 0 and 1: check the CF type.
+        if let n = any as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.doubleValue }
+        return nil
+    }
+
+    /// Relay clock first, then the up/down seq: a stable order for one Mac.
+    static func order(_ a: ChannelEnvelope, _ b: ChannelEnvelope) -> Bool {
+        if (a.createdAt ?? 0) != (b.createdAt ?? 0) { return (a.createdAt ?? 0) < (b.createdAt ?? 0) }
+        if a.dir != b.dir { return a.dir == "down" }
+        return a.seq < b.seq
+    }
+
+    /// The target of a send: the picker's session, else a leading `@name ` or
+    /// `@"name with spaces" ` (removed from the text, as the Mac would), else none (the
+    /// Mac's default session).
+    static func route(_ raw: String, picked: String?) -> (text: String, session: String?) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let picked, !picked.isEmpty { return (text, picked) }
+        guard text.hasPrefix("@") else { return (text, nil) }
+        var rest = text.dropFirst()
+        let name: Substring
+        if rest.hasPrefix("\"") {
+            rest = rest.dropFirst()
+            guard let close = rest.firstIndex(of: "\"") else { return (text, nil) }
+            name = rest[..<close]
+            rest = rest[rest.index(after: close)...]
+            guard rest.first?.isWhitespace == true else { return (text, nil) }
+        } else {
+            guard let space = rest.firstIndex(where: \.isWhitespace) else { return (text, nil) }
+            name = rest[..<space]
+            rest = rest[space...]
+        }
+        let body = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 128, !body.isEmpty else { return (text, nil) }
+        return (body, String(name))
+    }
+
+    static func refusal(code: Int, error: String?) -> String {
+        switch (code, error) {
+        case (401, _): return "signed out on the server; sign in again"
+        case (403, _): return "this Mac isn't on your account"
+        case (409, _): return "the channel is off on this Mac"
+        case (413, _), (_, "text_too_long"): return "the message is too long"
+        default: return "refused (\(error ?? String(code)))"
+        }
+    }
+
+    static func ago(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
+        if s < 60 { return "just now" }
+        if s < 3600 { return "\(s / 60) min ago" }
+        if s < 86400 { return "\(s / 3600) h ago" }
+        return "\(s / 86400) d ago"
+    }
+
+    static func time(_ unix: Double?) -> String {
+        guard let unix else { return "" }
+        let d = Date(timeIntervalSince1970: unix)
+        return Calendar.current.isDateInToday(d) ? d.formatted(date: .omitted, time: .shortened)
+            : d.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// Failure row 1: when the Mac last pulled, against the server clock.
+    static func waiting(lastPull: Double?, serverNow: Double?) -> String {
+        guard let lastPull else { return "waiting for the Mac (it hasn't checked in yet)" }
+        return "waiting for the Mac (last checked in \(ago((serverNow ?? lastPull) - lastPull)))"
+    }
+
+    /// One send's line, from its newest receipt (a later receipt wins) and any reply to it.
+    static func status(for sendId: String, in state: ChannelState) -> String {
+        var receipt: (ChannelEnvelope, ChannelContent.Receipt)?
+        var replied = false
+        for e in state.messages where e.dir == "up" {
+            switch e.content {
+            case .receipt(let r) where r.forId == sendId:
+                if receipt == nil || e.seq > receipt!.0.seq { receipt = (e, r) }
+            case .reply(let r) where r.to == sendId:
+                replied = true
+            default: break
+            }
+        }
+        guard let (e, r) = receipt else { return waiting(lastPull: state.lastPull, serverNow: state.serverNow) }
+        let to = r.session.map { " to \($0.label)" } ?? ""
+        switch r.status {
+        case "delivered", "delivered_unconfirmed":
+            if r.via == "set_default" { return "default session set\(to)" }
+            let word = r.status == "delivered" ? "delivered" : "delivered (unconfirmed)"
+            return "\(word)\(to) \(time(e.createdAt))" + (replied ? "" : ", no reply yet")
+        case "not_delivered" where r.reason == "mac_signed_out":
+            return "not delivered: the Mac signed out or turned the channel off"
+        case "not_delivered":
+            return "not delivered: " + [r.reason, r.detail].compactMap { $0 }.joined(separator: ", ")
+        case "no_such_session":
+            let names = r.sessions.map(\.label).joined(separator: ", ")
+            return (r.reason == "ambiguous" ? "more than one session matches" : "no such session")
+                + (names.isEmpty ? "" : ". Sessions: \(names)")
+        default:
+            return r.status
+        }
+    }
+}
+
+// MARK: - Rows
+
+enum ChannelRow: Identifiable, Equatable {
+    case send(id: String, text: String, session: String?, status: String, queued: Bool)
+    case reply(id: String, ChannelContent.Reply, time: String)
+    case prompt(id: String, ChannelContent.Prompt)
+    case note(id: String, String)
+
+    var id: String {
+        switch self {
+        case .send(let id, _, _, _, _), .reply(let id, _, _), .prompt(let id, _), .note(let id, _): return id
+        }
+    }
+
+    /// The feed in order, then the outbox ("not sent yet"). Receipts fold into their send;
+    /// one with no send on the phone shows as a note. Unknown kinds show nothing.
+    static func rows(_ state: ChannelState) -> [ChannelRow] {
+        let sendIds = Set(state.messages.filter { $0.dir == "down" }.map(\.id))
+        var rows: [ChannelRow] = []
+        for e in state.messages {
+            switch e.content {
+            case .send(let text, let session, _) where e.dir == "down":
+                rows.append(.send(id: e.id, text: text, session: session, status: Channel.status(for: e.id, in: state), queued: false))
+            case .listRequest where e.dir == "down":
+                rows.append(.send(id: e.id, text: "Asked for the session list", session: nil,
+                                  status: Channel.status(for: e.id, in: state), queued: false))
+            case .reply(let r) where e.dir == "up":
+                rows.append(.reply(id: e.id, r, time: Channel.time(e.createdAt)))
+            case .prompt(let p) where e.dir == "up":
+                rows.append(.prompt(id: e.id, p))
+            case .receipt(let r) where e.dir == "up" && !(r.forId.map(sendIds.contains) ?? false):
+                rows.append(.note(id: e.id, "Receipt: \(r.status)" + (r.session.map { " (\($0.label))" } ?? "")))
+            default: break
+            }
+        }
+        for item in state.outbox {
+            let content = ChannelContent(kind: item.kind, bodyJSON: item.bodyJSON)
+            let status = item.failure.map { "not sent: \($0)" } ?? "not sent yet"
+            if case .send(let text, let session, _) = content {
+                rows.append(.send(id: item.clientId, text: text, session: session, status: status, queued: true))
+            } else {
+                rows.append(.send(id: item.clientId, text: "Asked for the session list", session: nil, status: status, queued: true))
+            }
+        }
+        return rows
+    }
+
+    /// The newest `sessions` list (latest wins), for the picker.
+    static func sessions(_ state: ChannelState) -> (defaultName: String?, sessions: [ChannelSession]) {
+        for e in state.messages.reversed() where e.dir == "up" {
+            if case .sessions(let d, let list) = e.content { return (d, list) }
+        }
+        return (nil, [])
+    }
+}
+
+// MARK: - Model
+
+@MainActor
+final class ChannelModel: ObservableObject {
+    @Published private(set) var macs: [ChannelMac] = []
+    @Published private(set) var macId: String?
+    @Published private(set) var state = ChannelState()
+    /// 403 not_a_phone: the relay sends only for a phone with an alert push token.
+    @Published private(set) var needsNotifications = false
+    @Published var notice: String?
+
+    static let pageLimit = 50   // the relay runs on a free tier: small pages, cursors
+    static let maxPages = 4
+
+    private let defaults: UserDefaults
+    private let client: () -> ChannelClient?
+    private let turnOn: () async -> Bool
+    private var flushing = false
+    private var loading = false
+
+    init(defaults: UserDefaults = .standard,
+         client: @escaping () -> ChannelClient? = { Keychain.load().map { ChannelClient(session: $0.session) } },
+         turnOn: @escaping () async -> Bool = { await LiveStatus.shared.turnOn() }) {
+        self.defaults = defaults
+        self.client = client
+        self.turnOn = turnOn
+    }
+
+    var macName: String { macs.first { $0.id == macId }?.name ?? "Mac" }
+    var rows: [ChannelRow] { ChannelRow.rows(state) }
+
+    /// The channel screen opened (or a channel alert tapped for `macId`): the Macs, then the
+    /// outbox in order, then the feed. Offline, the cached state and the queued sends stay.
+    func open(macId wanted: String?) async {
+        let saved = defaults.string(forKey: ChannelStore.selectedKey)
+        macs = ChannelStore.loadMacs(defaults: defaults)
+        if let first = wanted ?? saved { select(first) }
+        if let list = await client()?.macs() {
+            macs = list.macs
+            defaults.set(try? JSONEncoder().encode(list.macs), forKey: ChannelStore.macsKey)
+            if let n = list.serverNow { state.serverNow = n }
+            // The alert's or the saved Mac (already selected above) while the account still has it.
+            let pick = macId.flatMap { id in list.macs.contains { $0.id == id } ? id : nil }
+                ?? list.macs.first { $0.enabled }?.id ?? list.macs.first?.id
+            if let pick, pick != macId { select(pick) }
+        }
+        await sync()
+    }
+
+    func select(_ id: String) {
+        macId = id
+        defaults.set(id, forKey: ChannelStore.selectedKey)
+        state = ChannelStore.load(id, defaults: defaults)
+        if let p = macs.first(where: { $0.id == id })?.lastPull { state.lastPull = p }
+        needsNotifications = false
+    }
+
+    /// Foreground, a channel alert, pull to refresh: queued sends first, then the feed.
+    /// `manual` also retries sends the relay refused.
+    func sync(manual: Bool = false) async {
+        await flush(manual: manual)
+        await refresh()
+    }
+
+    /// Queues the send (its client_id fixed now) and posts it.
+    func send(_ raw: String, picked: String?, setDefault: Bool = false) async {
+        let (text, session) = Channel.route(raw, picked: picked)
+        guard !text.isEmpty, text.utf8.count <= Channel.maxTextBytes else { return }
+        var body: [String: Any] = ["origin_ts": Int(Date().timeIntervalSince1970), "text": text]
+        if let session { body["session"] = session }
+        if setDefault { body["set_default"] = true }
+        enqueue("send", body)
+        await sync()
+    }
+
+    func requestList() async {
+        enqueue("list_request", ["origin_ts": Int(Date().timeIntervalSince1970)])
+        await sync()
+    }
+
+    private func enqueue(_ kind: String, _ body: [String: Any]) {
+        guard macId != nil, let data = try? JSONSerialization.data(withJSONObject: body, options: .sortedKeys),
+              let json = String(data: data, encoding: .utf8) else { return }
+        state.outbox.append(.init(clientId: UUID().uuidString.lowercased(), kind: kind, bodyJSON: json))
+        persist()
+    }
+
+    /// Posts the outbox in order with each item's own client_id. A send that can't go now
+    /// stops the run so a later one never overtakes it; a refusal is marked and skipped.
+    func flush(manual: Bool = false) async {
+        guard !flushing, let macId, let client = client() else { return }
+        flushing = true
+        defer { flushing = false }
+        var tried: Set<String> = []
+        while let item = state.outbox.first(where: { !tried.contains($0.clientId) && (manual || $0.failure == nil) }) {
+            tried.insert(item.clientId)
+            let outcome = await client.post(item, macId: macId)
+            guard macId == self.macId else { return }   // the Mac changed mid-post: its state was swapped
+            switch outcome {
+            case .sent(let envelope):
+                state.outbox.removeAll { $0.clientId == item.clientId }
+                if let envelope, envelope.dir == "down" { state.add([envelope]) }
+                needsNotifications = false
+                notice = nil
+            case .notAPhone:
+                needsNotifications = true
+                persist()
+                return
+            case .later(let why):
+                notice = "Not sent yet: \(why). It goes when you open the channel again or pull to retry."
+                persist()
+                return
+            case .refused(let why):
+                if let i = state.outbox.firstIndex(where: { $0.clientId == item.clientId }) { state.outbox[i].failure = why }
+            }
+            persist()
+        }
+    }
+
+    /// The feed after both cursors, page by page.
+    func refresh() async {
+        guard !loading, let macId, let client = client() else { return }
+        loading = true
+        defer { loading = false }
+        for _ in 0..<Self.maxPages {
+            guard let page = await client.feed(macId: macId, afterUp: state.afterUp, afterDown: state.afterDown,
+                                               limit: Self.pageLimit), macId == self.macId else { return }
+            if page.invalidQuery { notice = "Couldn't load the messages. Update Prosper and try again."; return }
+            let before = (state.afterUp, state.afterDown)
+            state.merge(page)
+            persist()
+            if page.messages.count < Self.pageLimit || (state.afterUp, state.afterDown) == before { return }
+        }
+    }
+
+    /// "Turn on notifications", then the same sends again with the same client_ids.
+    func turnOnNotifications() async {
+        guard await turnOn() else {
+            notice = "Notifications are off for Prosper. Allow them in the Settings app, then try again."
+            return
+        }
+        needsNotifications = false
+        await sync()
+    }
+
+    func discard(_ clientId: String) {
+        state.outbox.removeAll { $0.clientId == clientId }
+        persist()
+    }
+
+    private func persist() {
+        guard let macId else { return }
+        ChannelStore.save(state, macId: macId, defaults: defaults)
+    }
+}

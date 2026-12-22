@@ -154,15 +154,18 @@ struct SessionsCard {
 struct LiveTarget: Equatable {
     var macId: String?
     var session: String?
+    /// #2773: an emergency-channel alert (`kind: "channel"`): it opens that Mac's channel.
+    var channel = false
 
     /// The alert push's `userInfo {mac_id, session, more}`. No Mac is home. `more > 0` is
     /// one alert for several blocked sessions ("a and 2 more need you"): it targets the
     /// Mac's session list, not its first session. A missing or non-integer `more` counts
-    /// as a single alert.
+    /// as a single alert. A channel alert `{mac_id, kind: "channel", id}` names no session.
     init(userInfo: [AnyHashable: Any]) {
         macId = (userInfo["mac_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        channel = macId != nil && (userInfo["kind"] as? String) == "channel"
         let aggregate = ((userInfo["more"] as? Int) ?? 0) > 0
-        session = macId == nil || aggregate ? nil : (userInfo["session"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        session = macId == nil || aggregate || channel ? nil : (userInfo["session"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// Whether this alert banners with Prosper in front: always, unless it is about the

@@ -226,7 +226,9 @@ extension LiveTarget {
     /// is home. Every call is a new route (`tap`), so a second tap for the same place
     /// still navigates after the user moved away by hand.
     func route(in machines: [Machine]) -> Route? {
-        machine(in: machines).map { .sessions(.machine($0.id), open: session, tap: UUID()) }
+        // #2773: the relay names the Mac; no saved Machine is needed to reach its channel.
+        if channel, let macId { return .channel(macId: macId, tap: UUID()) }
+        return machine(in: machines).map { .sessions(.machine($0.id), open: session, tap: UUID()) }
     }
 }
 
@@ -262,6 +264,14 @@ final class LiveStatus: ObservableObject {
     @Published var target: LiveTarget?
     /// The session open on screen, so its own alert doesn't banner over it.
     var attached: LiveTarget?
+    /// #2773: a channel alert that arrived with Prosper in front, so an open channel
+    /// screen for that Mac refreshes its feed.
+    @Published private(set) var channelPing: LiveTarget?
+
+    /// An alert shown in the foreground: a channel one pings the channel screen.
+    func presented(_ target: LiveTarget) {
+        if target.channel { channelPing = target }
+    }
 
     private var observers: [Task<Void, Never>] = []
     private var tracked: Set<String> = []
@@ -553,7 +563,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                             willPresent notification: UNNotification) async
         -> UNNotificationPresentationOptions {
         let target = LiveTarget(userInfo: notification.request.content.userInfo)
-        let onScreen = await MainActor.run { LiveStatus.shared.attached }
+        let onScreen = await MainActor.run {
+            LiveStatus.shared.presented(target)
+            return LiveStatus.shared.attached
+        }
         return target.banners(over: onScreen) ? [.banner, .list, .sound] : []
     }
 

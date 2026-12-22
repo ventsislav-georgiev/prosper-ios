@@ -162,8 +162,13 @@ final class AccountStore: ObservableObject {
 
     var isSignedIn: Bool { session != nil }
 
-    init() {
-        if let s = Keychain.load() {
+    /// Where the emergency channel keeps its state (#2773), cleared on sign-out.
+    private let channelDefaults: UserDefaults
+
+    /// Tests pass `stored: nil` and their own defaults, so nothing reaches the server.
+    init(stored: Keychain.Stored?? = nil, channelDefaults: UserDefaults = .standard) {
+        self.channelDefaults = channelDefaults
+        if let s = stored ?? Keychain.load() {
             email = s.email
             session = s.session
             Keychain.allowAfterFirstUnlock()
@@ -212,5 +217,6 @@ final class AccountStore: ObservableObject {
         email = nil
         session = nil
         Keychain.clear()
+        ChannelStore.clearAll(defaults: channelDefaults)   // #2773 failure row 9: outbox, cursors, messages
     }
 }
