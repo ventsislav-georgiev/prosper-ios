@@ -215,6 +215,22 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(Channel.status(for: "m_1", in: s), "not delivered: the Mac signed out or turned the channel off")
     }
 
+    /// Known reasons read as a phrase with `detail` after it; an unknown reason stays raw.
+    func testNotDeliveredReasonsReadPlainlyWithDetail() {
+        func status(_ receipt: [String: Any]) -> String? {
+            var s = ChannelState()
+            var body = receipt
+            body["for"] = "m_1"
+            body["status"] = "not_delivered"
+            s.add([ChannelEnvelope(id: "m_1", seq: 1, dir: "down", kind: "send", bodyJSON: Self.body(["text": "x"])),
+                   ChannelEnvelope(id: "u_1", seq: 1, dir: "up", kind: "receipt", bodyJSON: Self.body(body))])
+            return Channel.status(for: "m_1", in: s)
+        }
+        XCTAssertEqual(status(["reason": "busy"]), "not delivered: the session stayed busy")
+        XCTAssertEqual(status(["reason": "say_failed", "detail": "x"]), "not delivered: typing into the session failed, x")
+        XCTAssertEqual(status(["reason": "zzz"]), "not delivered: zzz")
+    }
+
     // MARK: not_a_phone
 
     func testNotAPhoneTurnsOnNotificationsThenRetriesTheSameClientId() async {
@@ -286,7 +302,7 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(q.first { $0.name == "mac_id" }?.value, mac)
         XCTAssertEqual(reopened.state.afterUp, 8)
         guard case .send(_, _, _, let status, _) = reopened.rows.first else { return XCTFail() }
-        XCTAssertEqual(status, "not delivered: interrupt_failed")
+        XCTAssertEqual(status, "not delivered: couldn't interrupt the session")
     }
 
     /// Row 1: no receipt, the Mac's last pull against the server clock.
@@ -358,6 +374,33 @@ final class ChannelTests: XCTestCase {
         let list = ChannelRow.sessions(s)
         XCTAssertEqual(list.defaultName, "api")
         XCTAssertEqual(list.sessions.map(\.name), ["api", "web"])
+    }
+
+    /// A newer no_such_session receipt carries the list inline: the picker takes it, with
+    /// the default name still from the newest `sessions` post.
+    func testPickerTakesListFromNewerNoSuchSessionReceipt() {
+        var s = ChannelState()
+        s.add([ChannelEnvelope(id: "u_1", seq: 1, dir: "up", kind: "sessions", createdAt: 1,
+                               bodyJSON: Self.body(["default": "a", "sessions": [["name": "a"], ["name": "b"]]])),
+               ChannelEnvelope(id: "u_2", seq: 2, dir: "up", kind: "receipt", createdAt: 2,
+                               bodyJSON: Self.body(["for": "m_1", "status": "no_such_session",
+                                                    "sessions": [["name": "c"], ["name": "d"]]]))])
+        let list = ChannelRow.sessions(s)
+        XCTAssertEqual(list.defaultName, "a")
+        XCTAssertEqual(list.sessions.map(\.name), ["c", "d"])
+    }
+
+    /// An older receipt's list loses to a newer `sessions` post.
+    func testPickerPrefersNewerSessionsPostOverOlderReceipt() {
+        var s = ChannelState()
+        s.add([ChannelEnvelope(id: "u_1", seq: 1, dir: "up", kind: "receipt", createdAt: 1,
+                               bodyJSON: Self.body(["for": "m_1", "status": "no_such_session",
+                                                    "sessions": [["name": "c"], ["name": "d"]]])),
+               ChannelEnvelope(id: "u_2", seq: 2, dir: "up", kind: "sessions", createdAt: 2,
+                               bodyJSON: Self.body(["default": "a", "sessions": [["name": "a"], ["name": "b"]]]))])
+        let list = ChannelRow.sessions(s)
+        XCTAssertEqual(list.defaultName, "a")
+        XCTAssertEqual(list.sessions.map(\.name), ["a", "b"])
     }
 
     // MARK: @name

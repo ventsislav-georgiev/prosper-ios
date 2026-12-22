@@ -396,7 +396,19 @@ enum Channel {
         case "not_delivered" where r.reason == "mac_signed_out":
             return "not delivered: the Mac signed out or turned the channel off"
         case "not_delivered":
-            return "not delivered: " + [r.reason, r.detail].compactMap { $0 }.joined(separator: ", ")
+            let phrases = [
+                "empty_text": "the message was empty",
+                "busy": "the session stayed busy",
+                "unknown_kind": "the Mac didn't understand the message",
+                "say_failed": "typing into the session failed",
+                "interrupt_failed": "couldn't interrupt the session",
+                "prompt_dismiss_failed": "couldn't clear the question the session was waiting on",
+                "prosper_restarted": "Prosper restarted before delivering it",
+                "delivery_unavailable": "delivery isn't available on this Mac yet",
+                "unverified": "the Mac couldn't verify it",
+            ]
+            let why = r.reason.map { phrases[$0] ?? $0 }
+            return "not delivered: " + [why, r.detail].compactMap { $0 }.joined(separator: ", ")
         case "no_such_session":
             let names = r.sessions.map(\.label).joined(separator: ", ")
             return (r.reason == "ambiguous" ? "more than one session matches" : "no such session")
@@ -457,7 +469,15 @@ enum ChannelRow: Identifiable, Equatable {
     /// The newest `sessions` list (latest wins), for the picker.
     static func sessions(_ state: ChannelState) -> (defaultName: String?, sessions: [ChannelSession]) {
         for e in state.messages.reversed() where e.dir == "up" {
-            if case .sessions(let d, let list) = e.content { return (d, list) }
+            switch e.content {
+            case .sessions(let d, let list): return (d, list)
+            case .receipt(let r) where r.status == "no_such_session" && !r.sessions.isEmpty:
+                for o in state.messages.reversed() where o.dir == "up" {
+                    if case .sessions(let d, _) = o.content { return (d, r.sessions) }
+                }
+                return (nil, r.sessions)
+            default: break
+            }
         }
         return (nil, [])
     }
