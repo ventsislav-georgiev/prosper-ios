@@ -1677,6 +1677,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         let t = tv.getTerminal()
         let before = (t.buffer.yDisp, t.buffer.totalLinesTrimmed, t.isCurrentBufferAlternate)
         tv.feed(byteArray: bytes)
+        tv.followShorterBuffer()
         guard selection != nil else { return }
         if before == (t.buffer.yDisp, t.buffer.totalLinesTrimmed, t.isCurrentBufferAlternate) {
             applySelection()
@@ -2274,6 +2275,20 @@ private final class DchTerminalView: TerminalView {
             onResize?(t.cols, t.rows)
         }
         laidOut?()
+    }
+
+    /// #2831: dropping the scrollback (ESC[3J, what `clear` sends) shortens the buffer without
+    /// SwiftTerm telling the scroll view, which stayed scrolled past the end: a blank screen.
+    /// Run after a feed. Stale = the last line the content has room for is not in the buffer.
+    /// An update still open (mode 2026) is left alone: SwiftTerm syncs when it ends.
+    func followShorterBuffer() {
+        let t = getTerminal()
+        let cell = caretFrame.height
+        guard cell > 0, !t.synchronizedOutputActive else { return }
+        let last = Int((contentSize.height / cell).rounded()) - 1
+        guard t.getScrollInvariantLine(row: t.buffer.totalLinesTrimmed + last) == nil else { return }
+        scrollTo(row: t.buffer.yDisp)   // the size, the offset, and following again when nothing is left below
+        setNeedsDisplay()   // an offset already right moves nothing, yet the rows under it changed
     }
 
     /// Y (tv-local, pre-transform) of the bottom edge of the lowest non-empty row.

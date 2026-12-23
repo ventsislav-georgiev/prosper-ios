@@ -566,12 +566,7 @@ final class ContextBarTests: XCTestCase {
         let (window, vc, tv) = try maskRig()
         defer { window.isHidden = true }
         let cell = tv.caretFrame.height
-        func raise() {
-            let v = vc.view.convert(vc.view.bounds, to: nil)
-            NotificationCenter.default.post(name: UIResponder.keyboardWillChangeFrameNotification, object: nil, userInfo: [
-                UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: v.maxY - 200, width: 390, height: 200)),
-                UIResponder.keyboardAnimationDurationUserInfoKey: 0.2])
-        }
+        func raise() { raiseKeyboard(vc) }
         tv.feed(text: "one\r\ntwo")
         raise()
         spin(0.4)
@@ -594,5 +589,201 @@ final class ContextBarTests: XCTestCase {
         spin(0.1)
         XCTAssertEqual(tv.contentOffset.y, 0)
         try assertMask(vc, tv, cuts: true, "lifted, nothing scrolled")
+    }
+
+    /// The keyboard over the lowest 200 points of the host.
+    @MainActor private func raiseKeyboard(_ vc: TerminalHostVC) {
+        let v = vc.view.convert(vc.view.bounds, to: nil)
+        NotificationCenter.default.post(name: UIResponder.keyboardWillChangeFrameNotification, object: nil, userInfo: [
+            UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: v.maxY - 200, width: 390, height: 200)),
+            UIResponder.keyboardAnimationDurationUserInfoKey: 0.2])
+    }
+
+    /// Screen row `row` holds drawn text: pixels off the background in the first ten columns or so.
+    @MainActor private func isDrawn(_ vc: TerminalHostVC, _ tv: SwiftTerm.TerminalView, row: Int) throws -> Bool {
+        let cell = tv.caretFrame.height
+        let y = tv.convert(CGPoint(x: 0, y: CGFloat(tv.getTerminal().buffer.yDisp + row) * cell), to: vc.view).y
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let strip = CGRect(x: 0, y: y + 1, width: 60, height: cell - 2).integral
+        let shot = UIGraphicsImageRenderer(bounds: strip, format: format).image { _ in
+            XCTAssertTrue(vc.view.drawHierarchy(in: vc.view.bounds, afterScreenUpdates: true))
+        }
+        let image = try XCTUnwrap(shot.cgImage)
+        var px = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let ctx = try XCTUnwrap(CGContext(data: &px, width: image.width, height: image.height, bitsPerComponent: 8,
+                                          bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        // The strip's last column of pixels is past the short text: the background.
+        let bg = (image.width - 1) * 4
+        return stride(from: 0, to: px.count, by: 4).filter { i in
+            (0..<3).contains { abs(Int(px[i + $0]) - Int(px[bg + $0])) > 60 }
+        }.count > 5
+    }
+
+    /// The scroll view agrees with a buffer that has no scrollback, and shows it whole.
+    @MainActor private func assertAtTheTop(_ vc: TerminalHostVC, _ tv: SwiftTerm.TerminalView, _ what: String,
+                                           line: UInt = #line) throws {
+        let cell = tv.caretFrame.height
+        XCTAssertEqual(tv.getTerminal().buffer.yDisp, 0, what, line: line)
+        XCTAssertEqual(tv.contentOffset.y, 0, "\(what): the offset", line: line)
+        XCTAssertEqual(tv.contentSize.height, CGFloat(tv.getTerminal().rows) * cell, accuracy: 0.5,
+                       "\(what): the content is the screen's rows", line: line)
+        XCTAssertTrue(tv.bounds.contains(tv.caretFrame), "\(what): the caret is in view", line: line)
+        try assertMask(vc, tv, cuts: false, what, line: line)
+    }
+
+    private static let clear = "\u{1b}[H\u{1b}[2J\u{1b}[3J"
+    private static let lines = (1...80).map { "l\($0)\r\n" }.joined()
+    @MainActor private func feed(_ vc: TerminalHostVC, _ s: String) { vc.feed(Array(s.utf8)[...]) }
+
+    /// #2831: `clear` drops the scrollback, and the view goes back to the top with the buffer.
+    @MainActor func testAClearedScrollbackShowsTheScreen() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        for (what, chunks) in [("one feed", [Self.clear + "$ p"]),
+                               ("split", ["\u{1b}[H\u{1b}[2J\u{1b}[", "3J", "$ p"])] {
+            feed(vc, Self.lines)
+            spin(0.1)
+            XCTAssertGreaterThan(tv.contentOffset.y, tv.bounds.height, "\(what): follows the bottom")
+            try assertMask(vc, tv, cuts: true, "\(what): long")
+            for c in chunks { feed(vc, c) }
+            XCTAssertEqual(tv.contentOffset.y, 0, "\(what): at once")
+            spin(0.1)
+            try assertAtTheTop(vc, tv, what)
+            XCTAssertTrue(try isDrawn(vc, tv, row: 0), "\(what): the prompt is drawn")
+            XCTAssertFalse(try isDrawn(vc, tv, row: 3), "\(what): an old row is still drawn")
+            feed(vc, "\r\n")
+        }
+        feed(vc, Self.lines)
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, tv.contentSize.height - tv.bounds.height, accuracy: 0.5, "follows again")
+        try assertMask(vc, tv, cuts: true, "long again")
+
+        tv.scrollUp(lines: 10)
+        spin(0.1)
+        feed(vc, Self.clear + "$ p")
+        spin(0.1)
+        try assertAtTheTop(vc, tv, "cleared under a reader")
+        feed(vc, Self.lines)
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, tv.contentSize.height - tv.bounds.height, accuracy: 0.5, "the reader follows")
+    }
+
+    /// #2831: ESC[3J alone keeps the screen's rows, whole; a reader scrolled back into the
+    /// dropped rows sees the screen, and follows the output again.
+    @MainActor func testDroppedScrollbackAloneKeepsTheScreen() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        // The dropped rows are empty, the screen's are not: only a redraw shows them.
+        feed(vc, String(repeating: "\r\n", count: 80) + "\u{1b}[H" + Array(repeating: "x", count: 5).joined(separator: "\r\n"))
+        spin(0.1)
+        tv.scroll(toPosition: 0)
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, 0)
+        XCTAssertFalse(try isDrawn(vc, tv, row: 1), "scrolled back to an empty row")
+        feed(vc, "\u{1b}[3J")
+        spin(0.1)
+        try assertAtTheTop(vc, tv, "scrolled back")
+        for row in 0..<5 { XCTAssertTrue(try isDrawn(vc, tv, row: row), "row \(row) is drawn") }
+
+        feed(vc, "\u{1b}[\(tv.getTerminal().rows);1H\r\n" + Self.lines)
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, tv.contentSize.height - tv.bounds.height, accuracy: 0.5, "follows again")
+        let top = tv.getTerminal().getLine(row: 0)?.translateToString(trimRight: true)
+        feed(vc, "\u{1b}[3J")
+        spin(0.1)
+        try assertAtTheTop(vc, tv, "at the bottom")
+        XCTAssertEqual(tv.getTerminal().getLine(row: 0)?.translateToString(trimRight: true), top)
+        XCTAssertTrue(try isDrawn(vc, tv, row: 0), "the first row is drawn")
+    }
+
+    /// #2831: a full-screen program's ESC[3J, and one inside a synchronized update, which is
+    /// shown when the update ends.
+    @MainActor func testClearsOnTheAlternateScreenAndInAnUpdate() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        feed(vc, Self.lines + "\u{1b}[?1049h" + Self.clear + "tui")
+        spin(0.1)
+        XCTAssertTrue(tv.getTerminal().isCurrentBufferAlternate)
+        try assertAtTheTop(vc, tv, "alternate screen")
+        XCTAssertTrue(try isDrawn(vc, tv, row: 0), "the program is drawn")
+        feed(vc, Self.lines + Self.clear + "tui")
+        spin(0.1)
+        try assertAtTheTop(vc, tv, "alternate screen, filled")
+        feed(vc, "\u{1b}[?1049l")
+        spin(0.1)
+        try assertMask(vc, tv, cuts: true, "back from the alternate screen")
+
+        let old = tv.contentOffset.y
+        XCTAssertGreaterThan(old, 0)
+        feed(vc, "\u{1b}[?2026h" + Self.clear)
+        XCTAssertEqual(tv.contentOffset.y, old, "half an update moves nothing")
+        feed(vc, "$ p\u{1b}[?2026l")
+        spin(0.1)
+        try assertAtTheTop(vc, tv, "the update ended")
+        XCTAssertTrue(try isDrawn(vc, tv, row: 0), "the update is drawn")
+    }
+
+    /// #2831 with the keyboard up: the lift goes with the rows, and the prompt is over the keys.
+    @MainActor func testAClearWithTheKeyboardUp() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        feed(vc, Self.lines)
+        raiseKeyboard(vc)
+        feed(vc, Self.clear)
+        tv.layoutIfNeeded()
+        XCTAssertNil(vc.view.layer.mask, "no mask while the content slides")
+        spin(0.4)
+        feed(vc, Self.lines)
+        raiseKeyboard(vc)
+        spin(0.4)
+        XCTAssertLessThan(tv.transform.ty, 0, "a full grid lifts")
+        feed(vc, Self.clear + "$ p")
+        raiseKeyboard(vc)   // the next measure: the byte path's own is the connection's
+        spin(0.4)
+        XCTAssertEqual(tv.transform.ty, 0, "one row needs no lift")
+        try assertAtTheTop(vc, tv, "keyboard up")
+        XCTAssertTrue(try isDrawn(vc, tv, row: 0), "the prompt is drawn")
+    }
+
+    /// #2831: output that drops nothing leaves the offset alone: an odd one stays, where a
+    /// re-sync would put it right, and so does a reader's.
+    @MainActor func testOrdinaryOutputDoesNotMoveTheView() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        feed(vc, "one")
+        spin(0.1)
+        tv.contentOffset.y = 3
+        feed(vc, "x")
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, 3, accuracy: 0.5, "a short session was re-synced")
+        feed(vc, "\r\n" + String(repeating: Self.lines, count: 20))   // past the scrollback limit, twice
+        spin(0.1)
+        XCTAssertGreaterThan(CGFloat(tv.getTerminal().buffer.totalLinesTrimmed), tv.contentSize.height / tv.caretFrame.height)
+        let odd = tv.contentOffset.y - 3
+        tv.contentOffset.y = odd
+        feed(vc, "x")
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, odd, accuracy: 0.5, "a long session was re-synced")
+        tv.scrollUp(lines: 10)
+        spin(0.1)
+        // The full buffer drops a line per new one: the reader's rows stay, their numbers move.
+        let read = tv.getTerminal().getLine(row: 0)?.translateToString(trimRight: true)
+        feed(vc, "x\r\ny\r\nz")
+        spin(0.1)
+        XCTAssertEqual(tv.getTerminal().getLine(row: 0)?.translateToString(trimRight: true), read, "a reader was moved")
+        XCTAssertEqual(tv.contentOffset.y, CGFloat(tv.getTerminal().buffer.yDisp) * tv.caretFrame.height, accuracy: 0.5)
+
+        // A grid that grew leaves the alternate screen lines above its rows: not stale either.
+        feed(vc, "\u{1b}[?1049h" + Self.lines)
+        spin(0.1)
+        XCTAssertGreaterThan(tv.contentOffset.y, 3)
+        let alt = tv.contentOffset.y - 3
+        tv.contentOffset.y = alt
+        feed(vc, "x")
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, alt, accuracy: 0.5, "the alternate screen was re-synced")
     }
 }
