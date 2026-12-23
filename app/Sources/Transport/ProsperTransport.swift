@@ -18,7 +18,7 @@ final class ProsperTransport: SessionTransport {
     /// a heartbeat every 25 s. Settable for tests.
     var watchSilence: TimeInterval = 60
     /// #1017: a deadline on every one-shot reply that has none of its own; none in the app (a
-    /// restart may take 15 min). Settable for tests, so a reply that never comes fails, not hangs.
+    /// restart may take 4 h). Settable for tests, so a reply that never comes fails, not hangs.
     var replyDeadline: TimeInterval?
 
     init(host: String, port: UInt16 = 8771) {
@@ -146,15 +146,15 @@ final class ProsperTransport: SessionTransport {
     func revive(name: String?, noMessage: Bool = false) async throws -> (names: [String], message: String?) {
         var o: [String: Any] = name.map { ["name": $0] } ?? ["all": true]
         if noMessage { o["no_message"] = true }
-        return try Self.decodeRevive(try await verb(F.revive, json(o)))
+        return try Self.decodeRevive(try await verb(F.revive, json(o), action: "resume"))
     }
 
     func restart(names: [String]?) async throws -> [String] {
-        try Self.decodeNames(try await verb(F.restart, json(names.map { ["names": $0] as [String: Any] } ?? ["all": true])))
+        try Self.decodeNames(try await verb(F.restart, json(names.map { ["names": $0] as [String: Any] } ?? ["all": true]), action: "restart"))
     }
 
     func stop(names: [String]) async throws -> [String] {
-        try Self.decodeNames(try await verb(F.stop, json(["names": names])))
+        try Self.decodeNames(try await verb(F.stop, json(["names": names]), action: "stop"))
     }
 
     func pin(name: String, pin: Bool) async throws -> [String] {
@@ -204,12 +204,12 @@ final class ProsperTransport: SessionTransport {
                             errors: o["errors"] as? [String: String] ?? [:])
     }
 
-    /// #590: one verb, one reply. No read deadline: dch answers a revive within 5 min and a
-    /// restart or stop within 15, and the Mac never drops an idle link, so the connection
-    /// waits as long as it takes (keepalive still ends a dead one). Error 0x13 throws its
-    /// message as written.
-    private func verb(_ type: UInt8, _ payload: Data, reply: UInt8 = F.ok) async throws -> Data {
-        try Self.expect(try await oneShot(send: type, payload: payload), reply)
+    /// #590: one verb, one reply. No read deadline: the Mac queues relaunches, so a restart may
+    /// take up to 4 h (#2814), and it never drops an idle link, so the connection waits as long
+    /// as it takes (keepalive still ends a dead one). Error 0x13 throws its message as written.
+    /// `action`: see `oneShot`.
+    private func verb(_ type: UInt8, _ payload: Data, reply: UInt8 = F.ok, action: String? = nil) async throws -> Data {
+        try Self.expect(try await oneShot(send: type, payload: payload, action: action), reply)
     }
 
     /// `frame`'s payload when it is a `type`; error 0x13 throws its message as written.
@@ -735,8 +735,10 @@ final class ProsperTransport: SessionTransport {
 
     /// Connect, send one request frame, read exactly one response frame, close. With a
     /// `deadline` the read is raced against it; cancelling the connection ends the receive,
-    /// which ignores task cancellation on its own.
-    private func oneShot(send type: UInt8, payload: Data, deadline: TimeInterval? = nil) async throws -> (UInt8, Data) {
+    /// which ignores task cancellation on its own. #2814: `action` names a verb the Mac carries on
+    /// with when the link drops: any drop after the send is then `replyLost`, not a failure.
+    private func oneShot(send type: UInt8, payload: Data, deadline: TimeInterval? = nil,
+                         action: String? = nil) async throws -> (UInt8, Data) {
         let conn = try await connect()
         defer { conn.cancel() }
         conn.send(content: FrameCodec.encode(type, payload), completion: .contentProcessed { _ in })
@@ -746,12 +748,22 @@ final class ProsperTransport: SessionTransport {
         do {
             guard let deadline = deadline ?? replyDeadline else { return try await read() }
             return try await withDeadline(seconds: deadline, read)
-        } catch where Self.droppedBeforeReply(error) {
-            // #801: a host refusing this peer accepts, then closes with no frame — on the wire
-            // the same as a dropped link, so it reads as unreachable, not as a raw NWError.
-            Self.log.error("\(self.host, privacy: .public): closed with no reply: \(error, privacy: .public)")
-            throw TransportError.hostUnreachable("closed with no reply")
+        } catch {
+            if action != nil, Task.isCancelled { throw CancellationError() }   // our own close, not a drop
+            Self.log.error("\(self.host, privacy: .public): no reply: \(error, privacy: .public)")
+            throw Self.unanswered(error, action: action)
         }
+    }
+
+    /// What a read that ended with `error` after the send throws. #2814: for an `action`, any end
+    /// of the link is `replyLost`: also an abort (the phone was suspended), a keepalive timeout, a
+    /// network that went away.
+    static func unanswered(_ error: Error, action: String?) -> Error {
+        let dropped = droppedBeforeReply(error)
+        if let action, dropped || error is NWError { return TransportError.replyLost(action: action) }
+        // #801: a host refusing this peer accepts, then closes with no frame — on the wire
+        // the same as a dropped link, so it reads as unreachable, not as a raw NWError.
+        return dropped ? TransportError.hostUnreachable("closed with no reply") : error
     }
 
     /// A reset, or an EOF before the reply frame was whole.

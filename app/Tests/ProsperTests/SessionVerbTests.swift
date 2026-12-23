@@ -172,6 +172,133 @@ final class SessionVerbTests: XCTestCase {
         XCTAssertEqual(sent(got).0, 0x0e, "the request went out")
     }
 
+    // MARK: - #2814: the link drops after the request went out
+
+    /// A Mac that reads one frame into `got`, then drops the link: closed, or reset.
+    private func droppingMac(reset: Bool = false) async throws -> (ProsperTransport, Box<(UInt8, Data)?>, NWListener) {
+        let got = Box<(UInt8, Data)?>(nil)
+        let listener = try loopbackServer { c in
+            c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, _, _ in
+                var buf = d ?? Data()
+                got.v = try? FrameCodec.pop(&buf)
+                if reset { c.forceCancel() } else { c.cancel() }
+            }
+        }
+        let end = Date().addingTimeInterval(3)
+        while (listener.port?.rawValue ?? 0) == 0 {
+            if Date() > end { throw XCTSkip("loopback listener never came up") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let mac = ProsperTransport(host: "127.0.0.1", port: listener.port!.rawValue)
+        mac.replyDeadline = 30
+        return (mac, got, listener)
+    }
+
+    private func restart(_ names: [String]?, on t: SessionTransport) async -> (title: String, message: String)? {
+        await SessionListView.attempt(SessionVerb.restart.failTitle(all: names == nil), on: t) { try await $0.restart(names: names) }
+    }
+
+    private func stop(_ names: [String], on t: SessionTransport) async -> (title: String, message: String)? {
+        await SessionListView.attempt(SessionVerb.stop.failTitle(all: names.count > 1), on: t) { try await $0.stop(names: names) }
+    }
+
+    func testALostReplyIsNotAFailure() async throws {
+        typealias Run = (SessionTransport) async -> (title: String, message: String)?
+        let runs: [(String, UInt8, Run)] = [
+            ("restart", 0x0d, { await self.restart(["docs"], on: $0) }),
+            ("restart", 0x0d, { await self.restart(nil, on: $0) }),
+            ("stop", 0x0e, { await self.stop(["docs"], on: $0) }),
+            ("stop", 0x0e, { await self.stop(["docs", "web"], on: $0) }),
+            ("resume", 0x0c, { await HistorySheet.resume("docs", on: $0) }),
+            ("resume", 0x0c, { await HistorySheet.resume(nil, on: $0) }),
+            ("resume", 0x0c, { await HistorySheet.resume("docs", noMessage: true, on: $0) }),
+            ("resume", 0x0c, { await HistorySheet.resume(nil, noMessage: true, on: $0) }),
+        ]
+        for reset in [false, true] {
+            for (i, (action, type, run)) in runs.enumerated() {
+                let (mac, got, l) = try await droppingMac(reset: reset)
+                defer { l.cancel() }
+                let f = await run(mac)
+                XCTAssertEqual(got.v?.0, type, "the request went out, run \(i)")
+                XCTAssertEqual(f?.title, "No reply from the Mac", "run \(i), reset \(reset)")
+                XCTAssertEqual(f?.message, "The connection dropped before the Mac replied. The \(action) may still be running on the Mac.",
+                               "run \(i), reset \(reset)")
+            }
+        }
+    }
+
+    /// Nothing went out: a failure, worded as before.
+    func testARefusedConnectionIsStillAFailure() async throws {
+        let (mac, _, l) = try await droppingMac()
+        l.cancel()
+        try await Task.sleep(nanoseconds: 300_000_000)   // the port closes
+        let unreachable = TransportError.unreachable("this host")
+        let r = await restart(["docs"], on: mac)
+        XCTAssertEqual(r?.title, "Restart failed"); XCTAssertEqual(r?.message, unreachable)
+        let s = await stop(["docs"], on: mac)
+        XCTAssertEqual(s?.title, "Stop failed"); XCTAssertEqual(s?.message, unreachable)
+        let v = await HistorySheet.resume("docs", on: mac)
+        XCTAssertEqual(v?.title, "Resume failed"); XCTAssertEqual(v?.message, unreachable)
+    }
+
+    func testABusyMacsRefusalIsStillAFailureAsWritten() async throws {
+        let msg = "docs: Restart failed: dch: busy with an earlier request"
+        let (mac, _, l) = try await fakeMac(0x13, #"{"message":"\#(msg)"}"#)
+        defer { l.cancel() }
+        let f = await restart(["docs"], on: mac)
+        XCTAssertEqual(f?.title, "Restart failed")
+        XCTAssertEqual(f?.message, msg)
+    }
+
+    /// Every other request keeps its title and the unreachable line (#801).
+    func testOtherVerbsDroppedAfterTheSendReadAsBefore() async throws {
+        let unreachable = TransportError.unreachable("this host")
+        let runs: [(String, (SessionTransport) async -> (title: String, message: String)?)] = [
+            ("Pin failed", { await HistorySheet.act("docs", .pin, on: $0) }),
+            ("Remove failed", { await HistorySheet.act("docs", .remove, on: $0) }),
+            ("Rename failed", { await SessionListView.rename("docs", to: "x", on: $0) }),
+            ("Sync from Mac", { await SessionListView.attempt("Sync from Mac", on: $0) { _ = try await $0.library(etag: nil); return [] } }),
+        ]
+        for (title, run) in runs {
+            let (mac, got, l) = try await droppingMac()
+            defer { l.cancel() }
+            let f = await run(mac)
+            XCTAssertNotNil(got.v, "the request went out")
+            XCTAssertEqual(f?.title, title)
+            XCTAssertEqual(f?.message, unreachable, title)
+        }
+    }
+
+    /// Cancelling closes the connection, which ends the read as a drop does: no alert.
+    func testACancelledVerbShowsNoAlert() async throws {
+        let (mac, got, l) = try await fakeMac(0x14, #"{"names":["docs"]}"#, delay: 10)
+        defer { l.cancel() }
+        mac.replyDeadline = nil   // as in the app
+        let task = Task { await self.restart(["docs"], on: mac) }
+        let end = Date().addingTimeInterval(5)
+        while got.v == nil, Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertNotNil(got.v, "the request went out")
+        let start = Date()
+        task.cancel()
+        let f = await task.value
+        XCTAssertNil(f, "\(String(describing: f))")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5, "the cancel ended it, not the reply")
+    }
+
+    /// The errors loopback can't make: a suspended phone, keepalive, a network gone.
+    func testAnyConnectionErrorIsALostReplyForAnActionOnly() {
+        for code in [POSIXErrorCode.ECONNABORTED, .ETIMEDOUT, .ENETDOWN, .ENOTCONN] {
+            let e = NWError.posix(code)
+            guard case TransportError.replyLost("stop") = ProsperTransport.unanswered(e, action: "stop") else {
+                XCTFail("\(code)"); continue
+            }
+            XCTAssertEqual(ProsperTransport.unanswered(e, action: nil) as? NWError, e, "any other request: as it was")
+        }
+        for e in [TransportError.protocolError("frame too large"), .hostUnreachable("timed out")] {
+            XCTAssertEqual(ProsperTransport.unanswered(e, action: "stop").localizedDescription, e.localizedDescription)
+        }
+    }
+
     /// No `ops` (an older Mac) means no controls; a subset means only those.
     func testOpsGate() {
         func ops(_ json: String) -> Set<SessionVerb>? {

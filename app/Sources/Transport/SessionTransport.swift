@@ -416,6 +416,9 @@ enum TransportError: Error, LocalizedError {
     case server(String)
     /// #827: dch serve's gate turned this peer away (error 0x13 with a "code"): `message` as written.
     case refused(code: String, message: String)
+    /// #2814: the request went out, then the link dropped with no reply. The Mac carries on with
+    /// it, so this is not a failure. `action` is a noun: "restart", "stop", "resume".
+    case replyLost(action: String)
 
     /// #827: a refusal no retry lifts: every code but "busy" (the connection limit), unknown ones too.
     var isRefusal: Bool {
@@ -431,7 +434,15 @@ enum TransportError: Error, LocalizedError {
         case .protocolError(let m):    return "Protocol error: \(m)"
         case .server(let m):           return m
         case .refused(_, let m):       return m
+        case .replyLost(let action):
+            return "The connection dropped before the Mac replied. The \(action) may still be running on the Mac."
         }
+    }
+
+    /// #2814: the alert title over `error`: `failTitle`, unless the action may still be running.
+    static func title(_ error: Error, failTitle: String) -> String {
+        if case TransportError.replyLost = error { return "No reply from the Mac" }
+        return failTitle
     }
 
     /// #801: one line for a host that doesn't answer, named as the session list names it.

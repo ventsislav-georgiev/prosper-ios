@@ -711,8 +711,8 @@ struct SessionListView: View {
         return DchSession.shown(g, tab: chosenTab).map { (g.sections[$0].group.name, g.sections[$0].sessions) } ?? ("Sessions", g.primary)
     }
 
-    /// #590: run a verb, `rows` showing `text` until its one reply lands (minutes, for a
-    /// restart), then re-list. Its error goes up as the Mac wrote it, under `title` (#589).
+    /// #590: run a verb, `rows` showing `text` until its one reply lands (hours, for a
+    /// queued restart), then re-list. Its error goes up as the Mac wrote it, under `title` (#589).
     private func run(_ title: String, _ text: String, _ rows: [String],
                      _ op: @escaping (SessionTransport) async throws -> [String]) {
         for n in rows { running[n] = text }
@@ -725,11 +725,12 @@ struct SessionListView: View {
     }
 
     /// #589: one verb's reply as its alert: nil when it went through (or was cancelled),
-    /// else `title` over the Mac's message as written ("2 resumed, 1 failed").
+    /// else `title` over the Mac's message as written ("2 resumed, 1 failed"). #2814: a lost
+    /// reply has its own title, not a failure's.
     static func attempt(_ title: String, on t: SessionTransport,
                         _ op: (SessionTransport) async throws -> [String]) async -> (title: String, message: String)? {
         do { _ = try await op(t); return nil } catch {
-            return isCancellation(error) ? nil : (title, error.localizedDescription)
+            return isCancellation(error) ? nil : (TransportError.title(error, failTitle: title), error.localizedDescription)
         }
     }
 
