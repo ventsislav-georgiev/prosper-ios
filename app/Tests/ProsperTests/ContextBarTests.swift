@@ -390,16 +390,19 @@ final class ContextBarTests: XCTestCase {
         let top = vc.view.convert(vc.view.bounds, to: window).minY
         XCTAssertGreaterThanOrEqual(top - nav.navigationBar.frame.maxY, 30, "the terminal is under the context bar")
 
-        // #2100: the grid's top is a whole row; the partial strip SwiftTerm leaves there is masked.
+        // #2100: the grid's top is a whole row; the partial strip SwiftTerm leaves there once
+        // rows have scrolled is masked, and nothing is before (#2830).
         let tvv = try XCTUnwrap(vc.view.subviews.first { $0 is SwiftTerm.TerminalView } as? SwiftTerm.TerminalView)
         let cell = tvv.caretFrame.height
         let strip = tvv.bounds.height.truncatingRemainder(dividingBy: cell)
+        XCTAssertEqual(try XCTUnwrap(vc.view.layer.mask).frame.minY, 0, accuracy: 0.5, "nothing has scrolled")
+        tvv.feed(text: String(repeating: "x\r\n", count: 80))
+        spin(0.1)
         let mask = try XCTUnwrap(vc.view.layer.mask, "the view masks the partial row")
         XCTAssertEqual(mask.frame.minY, strip, accuracy: 0.5)
         XCTAssertEqual(mask.frame.maxY, vc.view.bounds.maxY, "the mask leaves the rest whole")
 
         // #2108: no mask while the keyboard lifts the content; one at the row edge once it lands.
-        tvv.feed(text: String(repeating: "x\r\n", count: 80))
         func post(_ name: Notification.Name, _ frame: CGRect) {
             NotificationCenter.default.post(name: name, object: nil, userInfo: [
                 UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: frame),
@@ -460,5 +463,136 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(spy.lists, 2, "opening the drawer lists at once")
         host.dismiss(animated: false)
         until { host.presentedViewController == nil }
+    }
+
+    /// The terminal's host in a window whose height leaves about half a row over, so an offset
+    /// at the content's end cuts a row in half.
+    @MainActor private func maskRig() throws -> (UIWindow, TerminalHostVC, SwiftTerm.TerminalView) {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        let vc = TerminalHostVC(conn: SessionConnection(transport: SpyTransport(), session: DchSession(name: "t")),
+                                handle: TermHandle())
+        // In the app the safe area above is the header's, outside this view.
+        let parent = UIViewController()
+        parent.addChild(vc)
+        parent.view.addSubview(vc.view)
+        vc.didMove(toParent: parent)
+        window.rootViewController = parent
+        window.makeKeyAndVisible()
+        vc.view.frame = CGRect(x: 0, y: 100, width: 390, height: 600)
+        vc.view.layoutIfNeeded()
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is SwiftTerm.TerminalView } as? SwiftTerm.TerminalView)
+        let cell = tv.caretFrame.height
+        vc.view.frame.size.height += cell * 1.5 - tv.bounds.height.truncatingRemainder(dividingBy: cell)
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(tv.frame.minY, 0, "the terminal starts at the view's top")
+        XCTAssertEqual(tv.bounds.height.truncatingRemainder(dividingBy: cell), cell / 2, accuracy: 1)
+        return (window, vc, tv)
+    }
+
+    /// Where the first whole row starts in the host's view, measured from the drawn rows: line i
+    /// is `caretFrame.height` tall and the caret sits on line yBase + y.
+    @MainActor private func firstWholeRow(_ vc: TerminalHostVC, _ tv: SwiftTerm.TerminalView) -> CGFloat {
+        var top = tv.convert(tv.caretFrame, to: vc.view).minY
+        let cell = tv.caretFrame.height
+        while top >= cell - 0.5 { top -= cell }
+        while top < -0.5 { top += cell }
+        return top
+    }
+
+    @MainActor private func assertMask(_ vc: TerminalHostVC, _ tv: SwiftTerm.TerminalView, cuts: Bool, _ what: String,
+                            line: UInt = #line) throws {
+        let mask = try XCTUnwrap(vc.view.layer.mask, what, line: line)
+        let row = firstWholeRow(vc, tv)
+        if cuts { XCTAssertGreaterThan(row, 1, "\(what): a row is cut", line: line) }
+        else { XCTAssertEqual(row, 0, accuracy: 0.5, "\(what): the first row is whole", line: line) }
+        XCTAssertEqual(mask.frame.minY, row, accuracy: 0.5, what, line: line)
+        XCTAssertEqual(mask.frame.maxY, vc.view.bounds.maxY, accuracy: 0.5, what, line: line)
+        XCTAssertNil(mask.animationKeys(), "\(what): the mask never animates", line: line)
+    }
+
+    private func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+
+    /// #2830: until something scrolls the first row is whole; the mask comes with the first
+    /// scrolled row and goes with a clear, on the alternate screen and after a resize too.
+    @MainActor func testTheMaskFollowsTheRealOffset() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        spin(0.1)
+        try assertMask(vc, tv, cuts: false, "empty")
+        tv.feed(text: "one\r\ntwo")
+        spin(0.1)
+        try assertMask(vc, tv, cuts: false, "short")
+
+        tv.feed(text: String(repeating: "\r\nx", count: tv.getTerminal().rows - 1))   // one row past the last
+        spin(0.1)
+        XCTAssertEqual(tv.getTerminal().buffer.yDisp, 1)
+        try assertMask(vc, tv, cuts: true, "short, then filled")
+        // Output that moves nothing writes nothing.
+        let mask = try XCTUnwrap(vc.view.layer.mask)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.backgroundColor = UIColor.red.cgColor
+        CATransaction.commit()
+        tv.feed(text: "y")
+        tv.setNeedsLayout()
+        spin(0.1)
+        XCTAssertEqual(mask.backgroundColor, UIColor.red.cgColor, "an unchanged mask was written again")
+        tv.feed(text: String(repeating: "x\r\n", count: 80))
+        spin(0.1)
+        try assertMask(vc, tv, cuts: true, "more rows than fit")
+
+        tv.feed(text: "\u{1b}[?1049h\u{1b}[Hfull screen")
+        spin(0.1)
+        XCTAssertTrue(tv.getTerminal().isCurrentBufferAlternate)
+        try assertMask(vc, tv, cuts: false, "alternate screen")
+        tv.feed(text: "\u{1b}[?1049l")
+        spin(0.1)
+        try assertMask(vc, tv, cuts: true, "back from the alternate screen")
+
+        vc.view.frame.size.height -= 3
+        spin(0.1)
+        try assertMask(vc, tv, cuts: true, "resized")
+
+        tv.feed(text: "\u{1b}cagain")
+        spin(0.1)
+        XCTAssertEqual(tv.getTerminal().buffer.yDisp, 0)
+        try assertMask(vc, tv, cuts: false, "filled, then cleared")
+    }
+
+    /// #2830 with the keyboard up: no lift leaves a short session's first row whole; a lift that
+    /// cuts a row masks it, with rows scrolled off and without.
+    @MainActor func testTheMaskFollowsTheLift() throws {
+        let (window, vc, tv) = try maskRig()
+        defer { window.isHidden = true }
+        let cell = tv.caretFrame.height
+        func raise() {
+            let v = vc.view.convert(vc.view.bounds, to: nil)
+            NotificationCenter.default.post(name: UIResponder.keyboardWillChangeFrameNotification, object: nil, userInfo: [
+                UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: v.maxY - 200, width: 390, height: 200)),
+                UIResponder.keyboardAnimationDurationUserInfoKey: 0.2])
+        }
+        tv.feed(text: "one\r\ntwo")
+        raise()
+        spin(0.4)
+        XCTAssertEqual(tv.transform.ty, 0, "two rows need no lift")
+        try assertMask(vc, tv, cuts: false, "short, keyboard up")
+
+        // Fills the grid without scrolling; the next keyboard frame lifts it.
+        let rows = tv.getTerminal().rows
+        tv.feed(text: "\u{1b}[\(rows);1Hlast")
+        raise()
+        XCTAssertNil(vc.view.layer.mask, "no mask while the content slides")
+        tv.feed(text: "\r\nmore")   // the offset moves mid-slide
+        tv.layoutIfNeeded()
+        XCTAssertNil(vc.view.layer.mask, "a moved offset mid-slide keeps it off")
+        spin(0.4)
+        XCTAssertLessThan(tv.transform.ty, -cell, "a full grid lifts")
+        try assertMask(vc, tv, cuts: true, "scrolled and lifted")
+
+        tv.feed(text: "\u{1b}c\u{1b}[\(rows);1Hlast")
+        spin(0.1)
+        XCTAssertEqual(tv.contentOffset.y, 0)
+        try assertMask(vc, tv, cuts: true, "lifted, nothing scrolled")
     }
 }

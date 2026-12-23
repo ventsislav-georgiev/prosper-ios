@@ -485,6 +485,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
                 self?.conn.resize(cols: cols, rows: rows)
             }
         }
+        tv.laidOut = { [weak self] in   // #2830: the offset moved, the first whole row may have too
+            guard let self, !self.kbAnimating else { return }
+            self.clipPartialRow()
+        }
         tv.onSelectionEnded = { [weak self] in self?.selection = nil }
         tv.onCopy = { [weak self] in
             guard let self, self.selection != nil else { return false }
@@ -1467,10 +1471,14 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         animateKeyboard(n, offset: 0)
     }
 
-    /// #2100: the top of the view shows whole rows only. At the live bottom SwiftTerm pins the
-    /// offset so the strip under the last row (bounds mod cell height) sits at the top, and the
-    /// keyboard lift cuts a row anywhere: either left half a scrollback row under the context
-    /// bar. The mask starts at the first row boundary. Only the view's own content is masked:
+    /// #2100: the top of the view shows whole rows only. Once rows have scrolled off, SwiftTerm
+    /// pins the offset to the content's end, which cuts a scrollback row at the top, and the
+    /// keyboard lift cuts a row anywhere: either left half a row under the context bar. The mask
+    /// starts at the first row boundary.
+    /// #2830: that boundary comes from the real offset (buffer line i is drawn at i × cell
+    /// height). Until something scrolls, and on the alternate screen, the offset is 0 and the
+    /// first row is whole. `tv.laidOut` re-runs this when the offset moves.
+    /// Only the view's own content is masked:
     /// the status chip, keyboard and accessory live elsewhere.
     ///
     /// #2108 (ruling: "slide under the bar"): while the keyboard moves the content, the mask
@@ -1481,14 +1489,20 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     func clipPartialRow() {
         let cell = tv.caretFrame.height
         guard cell > 0, tv.bounds.height >= cell else { view.layer.mask = nil; return }
-        let strip = tv.bounds.height.truncatingRemainder(dividingBy: cell)
-        var m = (tv.frame.minY + strip).truncatingRemainder(dividingBy: cell)
+        var m = (tv.frame.minY - tv.contentOffset.y).truncatingRemainder(dividingBy: cell)
         if m < 0 { m += cell }
         if m < 0.5 || cell - m < 0.5 { m = 0 }   // aligned (or a pixel off): nothing to hide
+        let frame = CGRect(x: 0, y: m, width: view.bounds.width, height: view.bounds.height - m)
+        // Unchanged: no work (output lays the terminal out). A layer derives its frame from its
+        // position, so the origin comes back a rounding error off.
+        if let old = view.layer.mask, old.bounds.size == frame.size, abs(old.frame.minY - m) < 0.01 { return }
         let mask = (view.layer.mask as? CALayer) ?? CALayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)   // a bare layer animates its frame by itself
         mask.backgroundColor = UIColor.black.cgColor
-        mask.frame = CGRect(x: 0, y: m, width: view.bounds.width, height: view.bounds.height - m)
+        mask.frame = frame
         view.layer.mask = mask
+        CATransaction.commit()
     }
 
     /// Re-run the lift as content streams in (output fills the screen, the caret
@@ -2019,6 +2033,9 @@ private final class ScrollThumb: UIView {
 
 private final class DchTerminalView: TerminalView {
     var onResize: ((Int, Int) -> Void)?
+    /// After each layout pass: a scroll view has one per frame in which its offset moved,
+    /// however much output moved it.
+    var laidOut: (() -> Void)?
     /// The clipboard text of a `paste:` (Cmd-V, edit menu).
     var onPaste: (String) -> Void = { _ in }
     /// Whether `onPaste` wraps the text as a bracketed paste (#1008).
@@ -2256,6 +2273,7 @@ private final class DchTerminalView: TerminalView {
             lastRows = t.rows
             onResize?(t.cols, t.rows)
         }
+        laidOut?()
     }
 
     /// Y (tv-local, pre-transform) of the bottom edge of the lowest non-empty row.
