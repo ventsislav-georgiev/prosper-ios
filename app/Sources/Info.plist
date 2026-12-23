@@ -17,5 +17,10 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<!-- Without it iOS refuses the share sheet's suggestions (#2798, ShareSuggestions). -->
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>INSendMessageIntent</string>
+	</array>
 </dict>
 </plist>

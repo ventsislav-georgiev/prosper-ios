@@ -377,8 +377,11 @@ final class ShareTests: XCTestCase {
         XCTAssertEqual(intent.speakableGroupName?.spokenPhrase, "Main work")
     }
 
-    /// The sheet is offered as a suggestion only while its Info.plist names the intent.
-    func testTheExtensionSupportsTheIntent() throws {
+    /// iOS takes a donation only while the app's Info.plist names the intent, and offers the
+    /// sheet for it only while the extension's does.
+    func testTheAppAndTheExtensionDeclareTheIntent() throws {
+        let app = Bundle(for: ShareModel.self).infoDictionary
+        XCTAssertEqual(app?["NSUserActivityTypes"] as? [String], ["INSendMessageIntent"])
         let url = try XCTUnwrap(Bundle(for: ShareModel.self).builtInPlugInsURL).appendingPathComponent("ProsperShare.appex")
         let ext = try XCTUnwrap(Bundle(url: url)?.infoDictionary?["NSExtension"] as? [String: Any])
         let attributes = try XCTUnwrap(ext["NSExtensionAttributes"] as? [String: Any])
