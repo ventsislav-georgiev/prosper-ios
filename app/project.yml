@@ -242,6 +242,8 @@ targets:
               NSExtensionActivationSupportsText: true
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
               NSExtensionActivationSupportsImageWithMaxCount: 1
+            # Sessions suggested in the share sheet's top row (#2798, ShareSuggestions).
+            IntentsSupported: [INSendMessageIntent]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: eu.illegible.prosperios.share

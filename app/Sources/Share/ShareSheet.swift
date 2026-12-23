@@ -8,7 +8,17 @@ import UniformTypeIdentifiers
 @MainActor
 final class ShareModel: ObservableObject {
     @Published var machines: [Machine]
-    @Published var machine: UUID?
+    @Published var machine: UUID? {
+        didSet {
+            guard machine != oldValue else { return }
+            target = nil
+            ended = false
+        }
+    }
+    /// The suggestion tapped in the share sheet's top row (#2798), until the user picks another Mac.
+    private var target: ShareTarget?
+    /// `target` isn't listed: nothing is picked, and the sheet says so.
+    @Published var ended = false
     @Published var sessions: [DchSession] = []
     @Published var selected: String?
     @Published var text: String?
@@ -21,9 +31,17 @@ final class ShareModel: ObservableObject {
     /// Settable for tests: the live list, as the app's session list dials it.
     var list: (Machine) async throws -> [DchSession] = { try await connectFirstTransport($0.addresses).sessions }
 
-    init(machines: [Machine] = ShareInbox.machines()) {
+    init(machines: [Machine] = ShareInbox.machines(), target: ShareTarget? = nil) {
         self.machines = machines
-        machine = machines.first { $0.id == ShareInbox.last?.machine }?.id ?? machines.first?.id
+        let wanted = (target ?? ShareInbox.last)?.machine
+        machine = machines.first { $0.id == wanted }?.id ?? machines.first?.id
+        self.target = target   // last: setting `machine` clears it, here too
+    }
+
+    /// Send handed `item` over: its session is the next preselection, and suggested.
+    func sent(_ item: ShareItem) {
+        ShareInbox.last = item.target
+        ShareSuggestions.used(item.target, title: sessions.first { $0.name == item.target.session }?.title ?? item.target.session)
     }
 
     /// The item Send hands over: nil until a session is picked and there is something to send.
@@ -41,7 +59,9 @@ final class ShareModel: ObservableObject {
         defer { loading = false }
         do {
             sessions = try await list(m)
-            selected = ShareInbox.preselect(sessions, on: m.id)
+            let listed = target.map { t in t.machine == m.id && sessions.contains { $0.name == t.session } }
+            ended = listed == false
+            selected = ended ? nil : target?.session ?? ShareInbox.preselect(sessions, on: m.id)
             note = sessions.isEmpty ? "No sessions on \(m.name)." : nil
         } catch {
             sessions = []
@@ -118,6 +138,9 @@ struct ShareSheet: View {
                 } else {
                     Section("Session") {
                         if model.loading && model.sessions.isEmpty { ProgressView() }
+                        if model.ended && model.selected == nil {
+                            Text("That session has ended. Pick another.").foregroundStyle(.secondary)
+                        }
                         ForEach(model.sessions) { s in
                             Button { model.selected = s.name } label: {
                                 HStack {

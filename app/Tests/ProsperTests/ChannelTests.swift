@@ -489,6 +489,9 @@ final class ChannelTests: XCTestCase {
         await m.send("queued", picked: nil)
         defaults.set("keep", forKey: "unrelated")
         XCTAssertNotNil(defaults.data(forKey: ChannelStore.prefix + mac))
+        let deleteAll = ShareSuggestions.deleteAll   // #2798: never the system's store
+        ShareSuggestions.deleteAll = {}
+        defer { ShareSuggestions.deleteAll = deleteAll }
         let account = AccountStore(stored: .some(nil), channelDefaults: defaults)
         await account.signOut()
         XCTAssertNil(defaults.data(forKey: ChannelStore.prefix + mac))

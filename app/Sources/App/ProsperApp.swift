@@ -550,7 +550,11 @@ struct SessionListView: View {
                                ops: ops)   // #2083
                     .onAppear {
                         LiveStatus.shared.attached = LiveTarget(macId: liveMachine?.serverDeviceId, session: open.name)
-                        if let machine { ShareInbox.last = ShareTarget(machine: machine.id, session: open.name) }   // #610
+                        if let machine {
+                            let target = ShareTarget(machine: machine.id, session: open.name)
+                            ShareInbox.last = target   // #610
+                            ShareSuggestions.used(target, title: open.title)   // #2798
+                        }
                     }
                     .onDisappear {
                         // Only our own: after a switch the next terminal's onAppear can run first.
@@ -917,9 +921,12 @@ struct SessionListView: View {
     }
     static let newerProtocol = "This host needs a newer Prosper. Update the app."
 
-    /// The sessions widget's snapshot (#611): a saved Mac's list, as just listed.
+    /// The sessions widget's snapshot (#611): a saved Mac's list, as just listed. The share
+    /// sheet's suggestions (#2798) lose the sessions it no longer has.
     private func remember(_ list: [DchSession]) {
-        if let m = liveMachine ?? machine { SessionsSnapshot.save(SessionsSnapshot(machine: m, sessions: list)) }
+        guard let m = liveMachine ?? machine else { return }
+        SessionsSnapshot.save(SessionsSnapshot(machine: m, sessions: list))
+        ShareSuggestions.listed(list, on: m.id)
     }
 
     /// List the sessions, walking the machine's addresses in priority order (PLAN §3).

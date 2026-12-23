@@ -1,3 +1,4 @@
+import Intents
 import SwiftUI
 import UIKit
 
@@ -7,7 +8,9 @@ import UIKit
 /// Launched by the system under the extension memory cap: images are decoded only at the
 /// size sent (`ShareInbox.png`), and no session is held open.
 final class ShareViewController: UIViewController {
-    private let model = ShareModel()
+    /// On the session of the suggestion tapped, if one was (#2798).
+    private lazy var model = ShareModel(
+        target: ShareSuggestions.target((extensionContext?.intent as? INSendMessageIntent)?.conversationIdentifier))
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -28,7 +31,7 @@ final class ShareViewController: UIViewController {
 
     private func send(_ item: ShareItem) {
         guard let url = ShareInbox.post(item) else { model.note = "Couldn't hand it to Prosper."; return }
-        ShareInbox.last = item.target
+        model.sent(item)
         openApp(url) { [weak self] opened in
             if opened { self?.extensionContext?.completeRequest(returningItems: nil) }
             else { self?.model.note = "Couldn't open Prosper. Open it, then share again." }

@@ -218,5 +218,6 @@ final class AccountStore: ObservableObject {
         session = nil
         Keychain.clear()
         ChannelStore.clearAll(defaults: channelDefaults)   // #2773 failure row 9: outbox, cursors, messages
+        ShareSuggestions.clear()   // #2798: no session names left in the share sheet
     }
 }

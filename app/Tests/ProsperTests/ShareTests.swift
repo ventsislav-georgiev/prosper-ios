@@ -1,3 +1,5 @@
+import Intents
+import SwiftUI
 import XCTest
 import UIKit
 import UniformTypeIdentifiers
@@ -10,6 +12,11 @@ final class ShareTests: XCTestCase {
     private let mac = UUID()
     private var dir: URL!
     private var suite: String!
+    /// What reached the suggestions' store (#2798), in place of the system's.
+    private var donated: [INInteraction] = []
+    private var deleted: [String] = []
+    private var deletedAll = 0
+    private let system = (ShareSuggestions.donate, ShareSuggestions.delete, ShareSuggestions.deleteAll)
 
     override func setUp() {
         super.setUp()
@@ -19,7 +26,11 @@ final class ShareTests: XCTestCase {
         let (d, s) = (dir, suite!)
         ShareInbox.dir = { d }
         ShareInbox.defaults = { UserDefaults(suiteName: s) }
+        SessionsSnapshot.dir = { d }
         ShareInbox.pending = nil
+        ShareSuggestions.donate = { [unowned self] in donated.append($0) }
+        ShareSuggestions.delete = { [unowned self] in deleted.append($0) }
+        ShareSuggestions.deleteAll = { [unowned self] in deletedAll += 1 }
     }
 
     override func tearDown() {
@@ -27,7 +38,9 @@ final class ShareTests: XCTestCase {
         UserDefaults().removePersistentDomain(forName: suite)
         ShareInbox.dir = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ShareInbox.group) }
         ShareInbox.defaults = { UserDefaults(suiteName: ShareInbox.group) }
+        SessionsSnapshot.dir = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SessionsSnapshot.group) }
         ShareInbox.pending = nil
+        (ShareSuggestions.donate, ShareSuggestions.delete, ShareSuggestions.deleteAll) = system
         super.tearDown()
     }
 
@@ -212,6 +225,165 @@ final class ShareTests: XCTestCase {
         await model.load()
         XCTAssertEqual(model.note, "Can't reach Studio. Check Tailscale, and that Prosper or dch serve is running on it.")
         XCTAssertNil(model.item)
+    }
+
+    // MARK: - Suggestions (#2798)
+
+    func testSuggestionIdentifierRoundTripsAnyNameAndRefusesAMalformedOne() {
+        for name in ["main", "two words", "a.b:c", "x/y//z/", "/lead", " ", "сесия №1", "\u{301}accent", UUID().uuidString] {
+            let t = ShareTarget(machine: mac, session: name)
+            XCTAssertEqual(ShareSuggestions.target(ShareSuggestions.id(t)), t, name)
+            XCTAssertEqual(ShareSuggestions.intent(t, title: "Title").conversationIdentifier, ShareSuggestions.id(t))
+        }
+        for bad in [nil, "", "main", mac.uuidString, "\(mac.uuidString)/", "\(mac.uuidString):main", "not-a-uuid/main"] {
+            XCTAssertNil(ShareSuggestions.target(bad), bad ?? "nil")
+        }
+    }
+
+    /// Two Macs, `last` on the first: the sheet as opened from `target`'s suggestion.
+    private func suggested(_ session: String, gone: Bool = false) -> (model: ShareModel, a: Machine, b: Machine) {
+        let a = Machine(name: "Studio", addresses: ["studio"]), b = Machine(name: "Laptop", addresses: ["laptop"])
+        ShareInbox.last = ShareTarget(machine: a.id, session: "one")
+        let model = ShareModel(machines: [a, b], target: ShareTarget(machine: gone ? UUID() : b.id, session: session))
+        model.list = { _ in [DchSession(name: "one"), DchSession(name: "two")] }
+        model.text = "x"
+        return (model, a, b)
+    }
+
+    func testATappedSuggestionWinsOverTheLastSession() async {
+        let (model, a, b) = suggested("two")
+        XCTAssertEqual(model.machine, b.id)
+        await model.load()
+        XCTAssertEqual(model.item?.target, ShareTarget(machine: b.id, session: "two"))
+        XCTAssertFalse(model.ended)
+
+        model.machine = a.id
+        await model.load()
+        XCTAssertEqual(model.selected, "one", "another Mac: the last session there, as ever")
+    }
+
+    func testAnEndedSuggestionPicksNothingAndSaysSo() async {
+        let (model, a, b) = suggested("three")
+        ShareInbox.last = ShareTarget(machine: b.id, session: "one")
+        await model.load()
+        XCTAssertNil(model.selected, "not the last session in its place")
+        XCTAssertNil(model.item)
+        XCTAssertTrue(model.ended)
+        XCTAssertNil(model.note, "the list still shows")
+        XCTAssertEqual(model.sessions.count, 2)
+
+        model.list = { _ in [DchSession(name: "only")] }
+        await model.load()
+        XCTAssertNil(model.selected, "nor the only one")
+
+        model.machine = a.id
+        XCTAssertFalse(model.ended)
+        await model.load()
+        XCTAssertEqual(model.selected, "only", "another Mac: as ever")
+        XCTAssertFalse(model.ended)
+
+        let removed = suggested("one", gone: true).model
+        await removed.load()
+        XCTAssertNil(removed.selected, "a removed Mac's session is not another Mac's by the same name")
+        XCTAssertTrue(removed.ended)
+    }
+
+    func testASentSessionIsLastAndSuggestedByItsTitle() async throws {
+        let (model, _, b) = suggested("two")
+        model.list = { _ in [DchSession(name: "two", alias: "API refactor")] }
+        await model.load()
+        model.sent(try XCTUnwrap(model.item))
+        let target = ShareTarget(machine: b.id, session: "two")
+        XCTAssertEqual(ShareInbox.last, target)
+        let intent = try XCTUnwrap(donated.first?.intent as? INSendMessageIntent)
+        XCTAssertEqual(donated.count, 1)
+        XCTAssertEqual(intent.speakableGroupName?.spokenPhrase, "API refactor")
+        XCTAssertEqual(ShareSuggestions.target(intent.conversationIdentifier), target)
+        XCTAssertEqual(donated.first?.groupIdentifier, intent.conversationIdentifier, "what a delete names")
+        XCTAssertNil(intent.content, "nothing shared is donated")
+    }
+
+    func testOnlyAMacsEndedSessionsAreDeletedAndEachOnce() {
+        let other = UUID()
+        for (m, s) in [(mac, "a"), (mac, "b"), (mac, "b"), (other, "b")] {
+            ShareSuggestions.used(ShareTarget(machine: m, session: s), title: s)
+        }
+        ShareSuggestions.listed([DchSession(name: "a"), DchSession(name: "c")], on: mac)
+        XCTAssertEqual(deleted, ["\(mac.uuidString)/b"])
+        ShareSuggestions.listed([DchSession(name: "a")], on: mac)
+        XCTAssertEqual(deleted.count, 1, "already gone")
+
+        ShareInbox.save(machines: [Machine(id: mac, name: "Studio", addresses: [])])
+        XCTAssertEqual(deleted, ["\(mac.uuidString)/b", "\(other.uuidString)/b"], "the removed Mac's")
+        XCTAssertEqual(deletedAll, 0)
+    }
+
+    func testSignOutDeletesEverySuggestion() async throws {
+        ShareSuggestions.used(ShareTarget(machine: mac, session: "a"), title: "a")
+        let channel = try XCTUnwrap(UserDefaults(suiteName: suite))
+        await AccountStore(stored: .some(nil), channelDefaults: channel).signOut()
+        XCTAssertEqual(deletedAll, 1)
+        ShareSuggestions.listed([], on: mac)
+        XCTAssertEqual(deleted, [], "none left to delete")
+    }
+
+    /// The app's session list on `transport`, opening `session`, until `done` or 3 s; with no
+    /// addresses the list goes through `transport` itself.
+    private func showList(_ transport: SessionTransport, _ machine: Machine?, open session: String? = nil,
+                          until done: () -> Bool) async throws {
+        let store = MachineStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        store.machines = machine.map { [$0] } ?? []
+        // In the app's scene: without one the pushed terminal never finishes appearing.
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
+            SessionListView(transport: transport, title: "Studio", machine: machine, store: store,
+                            account: AccountStore(stored: .some(nil)), openSession: session)
+        })
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for _ in 0..<60 where !done() { try await Task.sleep(nanoseconds: 50_000_000) }
+    }
+
+    func testAListThatFailsDeletesNothingAndOneThatLandsDeletesTheEnded() async throws {
+        let studio = Machine(id: mac, name: "Studio", addresses: [])
+        ShareSuggestions.used(ShareTarget(machine: mac, session: "gone"), title: "gone")
+        for error in [TransportError.server("no"), TransportError.hostUnreachable("asleep"), CancellationError()] as [Error] {
+            let failing = SpyTransport()
+            failing.failure = error
+            try await showList(failing, studio) { failing.lists > 0 }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertGreaterThan(failing.lists, 0, "it never listed")
+            XCTAssertEqual(deleted, [], "\(error)")
+        }
+        let landing = SpyTransport()
+        landing.list = [DchSession(name: "main")]
+        try await showList(landing, studio) { !deleted.isEmpty }
+        XCTAssertEqual(deleted, ["\(mac.uuidString)/gone"])
+    }
+
+    func testAnOpenedSessionIsSuggestedAndTheDemosIsNot() async throws {
+        let demo = SpyTransport()
+        demo.list = [DchSession(name: "main", alias: "Main work")]
+        try await showList(demo, nil, open: "main") { !demo.stream.resizes.isEmpty }
+        XCTAssertFalse(demo.stream.resizes.isEmpty, "the demo's session never opened")
+        XCTAssertEqual(donated.count, 0)
+
+        let real = SpyTransport()
+        real.list = demo.list
+        try await showList(real, Machine(id: mac, name: "Studio", addresses: []), open: "main") { !donated.isEmpty }
+        let intent = try XCTUnwrap(donated.first?.intent as? INSendMessageIntent, "not donated")
+        XCTAssertEqual(ShareSuggestions.target(intent.conversationIdentifier), ShareTarget(machine: mac, session: "main"))
+        XCTAssertEqual(intent.speakableGroupName?.spokenPhrase, "Main work")
+    }
+
+    /// The sheet is offered as a suggestion only while its Info.plist names the intent.
+    func testTheExtensionSupportsTheIntent() throws {
+        let url = try XCTUnwrap(Bundle(for: ShareModel.self).builtInPlugInsURL).appendingPathComponent("ProsperShare.appex")
+        let ext = try XCTUnwrap(Bundle(url: url)?.infoDictionary?["NSExtension"] as? [String: Any])
+        let attributes = try XCTUnwrap(ext["NSExtensionAttributes"] as? [String: Any])
+        XCTAssertEqual(attributes["IntentsSupported"] as? [String], ["INSendMessageIntent"])
+        XCTAssertNotNil(attributes["NSExtensionActivationRule"])
     }
 
     // MARK: - Handoff

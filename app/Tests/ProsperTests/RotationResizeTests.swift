@@ -246,8 +246,13 @@ final class RotationResizeTests: XCTestCase {
 final class SpyTransport: SessionTransport {
     let stream = SpyStream()
     var list: [DchSession] = []   // #2081: what listSessions returns
+    var failure: Error?   // #2798: thrown in its place
     var lists = 0
-    func listSessions() async throws -> [DchSession] { lists += 1; return list }
+    func listSessions() async throws -> [DchSession] {
+        lists += 1
+        if let failure { throw failure }
+        return list
+    }
     /// #2086: the watch stream's events, yielded and then held open; nil refuses the stream.
     var events: [WatchEvent]?
     var watches = 0
