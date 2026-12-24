@@ -3,7 +3,14 @@
     "name": "Prosper Passkey Trial",
     "description": "Asks your passkey a question from the Prosper app, on the demo site webauthn.io only.",
     "version": "1.0",
-    "background": { "scripts": ["background.js"] },
+    "icons": {
+        "48": "icon-48.png",
+        "96": "icon-96.png",
+        "128": "icon-128.png",
+        "256": "icon-256.png",
+        "512": "icon-512.png"
+    },
+    "background": { "scripts": ["background.js"], "persistent": false },
     "content_scripts": [
         {
             "matches": ["https://webauthn.io/*"],

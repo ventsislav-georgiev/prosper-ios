@@ -207,7 +207,7 @@ final class PasskeyTrialTests: XCTestCase {
     /// Another host, permission or a page's own way in must be a change here too.
     func testTheManifestNamesTheOneSite() throws {
         let m = try XCTUnwrap(JSONSerialization.jsonObject(with: webFile("manifest.json")) as? [String: Any])
-        XCTAssertEqual(Set(m.keys), ["manifest_version", "name", "description", "version", "background", "content_scripts", "permissions"])
+        XCTAssertEqual(Set(m.keys), ["manifest_version", "name", "description", "version", "icons", "background", "content_scripts", "permissions"])
         XCTAssertEqual(m["manifest_version"] as? Int, 3)
         XCTAssertEqual(m["permissions"] as? [String], ["nativeMessaging"])
         let scripts = try XCTUnwrap(m["content_scripts"] as? [[String: Any]])
@@ -218,6 +218,11 @@ final class PasskeyTrialTests: XCTestCase {
             for f in s["js"] as? [String] ?? [] { XCTAssertFalse(try webFile(f).isEmpty) }
         }
         XCTAssertFalse(try webFile("background.js").isEmpty)
+        // App Store Connect refuses the upload without these two.
+        XCTAssertEqual((m["background"] as? [String: Any])?["persistent"] as? Bool, false)
+        let icons = try XCTUnwrap(m["icons"] as? [String: String])
+        XCTAssertFalse(icons.isEmpty)
+        for (size, file) in icons { XCTAssertEqual(UIImage(data: try webFile(file))?.size.width, Double(size).map { CGFloat($0) }, file) }
         let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: webFile("Info.plist"), format: nil) as? [String: Any])
         XCTAssertEqual(info["CFBundleIdentifier"] as? String, PasskeyTrialScreen.extensionID)
         XCTAssertEqual(info["CFBundleShortVersionString"] as? String,
