@@ -12,5 +12,11 @@
 	<array>
 		<string>group.eu.illegible.prosperios</string>
 	</array>
+	<!-- #2951: the app's own group stays first: iOS saves there what names no group (Auth.swift). -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)eu.illegible.prosperios</string>
+		<string>$(AppIdentifierPrefix)eu.illegible.prosperios.passkey-trial</string>
+	</array>
 </dict>
 </plist>

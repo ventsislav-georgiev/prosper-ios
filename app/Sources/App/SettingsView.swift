@@ -441,6 +441,10 @@ struct SettingsView: View {
             } footer: {
                 Text("Tests signing in on this device for a command on your Mac, and connecting through Tailscale only.")
             }
+
+            Section {
+                NavigationLink("Passkey Trial") { PasskeyTrialScreen() }   // #2951
+            }
             #endif
 
             if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }

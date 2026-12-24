@@ -61,6 +61,10 @@ targets:
       - target: ProsperShare
         embed: true
         platformFilter: iOS
+      # The Safari extension of the passkey trial (#2951), on webauthn.io only.
+      - target: ProsperSafari
+        embed: true
+        platformFilter: iOS
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: eu.illegible.prosperios
@@ -249,6 +253,33 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: eu.illegible.prosperios.share
         # The app's App Group: the machines, the last session and the handoff (ShareInbox).
         CODE_SIGN_ENTITLEMENTS: Share/Share.entitlements
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        CODE_SIGNING_ALLOWED: NO
+  # #2951: a trial Safari web extension: the iCloud passkey answers the app's question, on
+  # webauthn.io only (Resources/manifest.json). Shares one keychain group with the app and
+  # nothing else: no App Group. Resources/ lands at the root of the .appex, as Safari wants it.
+  ProsperSafari:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SafariExtension
+      - path: Sources/PasskeyTrial
+    # As in ProsperKeyboard: a real NSExtension dict.
+    info:
+      path: SafariExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Prosper Passkey Trial
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.Safari.web-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SafariWebExtensionHandler
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: eu.illegible.prosperios.safari
+        CODE_SIGN_ENTITLEMENTS: SafariExtension/SafariExtension.entitlements
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
