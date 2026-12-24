@@ -27,7 +27,7 @@ final class ProsperTransport: SessionTransport {
     }
 
     // Mirror of the server's DchFrame type bytes.
-    private enum F {
+    enum F {
         static let attach: UInt8 = 0x01, create: UInt8 = 0x02, list: UInt8 = 0x03
         static let kill: UInt8 = 0x04, resize: UInt8 = 0x05, rename: UInt8 = 0x06
         static let machineInfo: UInt8 = 0x08, snapshot: UInt8 = 0x09, putClipboard: UInt8 = 0x0a
@@ -691,10 +691,18 @@ final class ProsperTransport: SessionTransport {
         return tcp
     }
 
-    private func connect(timeout: TimeInterval = 6) async throws -> NWConnection {
+    /// What every connection to the Mac is made with. #2936: `tunnelOnly`, for the Sign-in Trial's check
+    /// alone, refuses Wi-Fi, mobile data and cable as the path, so only a tunnel (Tailscale) is left.
+    static func parameters(tunnelOnly: Bool = false) -> NWParameters {
+        let p = NWParameters(tls: nil, tcp: tcpOptions())
+        if tunnelOnly { p.prohibitedInterfaceTypes = [.wifi, .cellular, .wiredEthernet] }
+        return p
+    }
+
+    func connect(timeout: TimeInterval = 6, tunnelOnly: Bool = false) async throws -> NWConnection {
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: port)!,
-                                using: NWParameters(tls: nil, tcp: Self.tcpOptions()))
+                                using: Self.parameters(tunnelOnly: tunnelOnly))
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let lock = NSLock()
             var resumed = false

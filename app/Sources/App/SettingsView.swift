@@ -434,6 +434,13 @@ struct SettingsView: View {
             } footer: {
                 Text("Add Dictate to the System Keyboard Toolbar, then tap it in any app to type what you say: in English, or in any of 25 languages, Bulgarian among them, once a speech model is on this iPhone; with both, Speech Model picks the one dictation uses. The first tap opens Prosper to turn the mic on; tap ◀ to go back and keep talking. Done or ✕ ends the dictation, and the mic stays ready, hearing nothing, for the time you choose, so the next tap starts at once. Stop the Mic turns it off. Dictation Language holds it to Bulgarian (with a speech model) or English; tap the language on the dictation strip to switch. Needs Full Access and iOS 26.\n\nClean Up Dictation: when you tap Done, Apple Intelligence on this iPhone fixes the punctuation, capitals and misheard words and drops fillers like “um”, keeping your words. If you edit the text before it finishes, your text stays as you said it. Needs Apple Intelligence.\n\nSpeech models: NVIDIA Parakeet TDT 0.6B v3, post-trained by Moondream, Core ML by FluidInference, under CC BY 4.0; NVIDIA Nemotron Unified ASR 0.6B, Core ML by FluidInference, under OpenMDW 1.1; both run with FluidAudio, under the Apache License 2.0.")
             }
+
+            // #2936: does a sign-in's localhost redirect reach this app, and does Tailscale alone reach the Mac?
+            Section {
+                NavigationLink("Sign-in Trial") { SignInTrialView(machines: machines.machines) }
+            } footer: {
+                Text("Tests signing in on this device for a command on your Mac, and connecting through Tailscale only.")
+            }
             #endif
 
             if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }
