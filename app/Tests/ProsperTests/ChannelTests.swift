@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Prosper
 
@@ -118,7 +119,10 @@ final class ChannelTests: XCTestCase {
         XCTAssertNil(m.state.outbox.first?.failure)
         stub.answers["/channel/send"] = [(Data(#"{"error":"mac_not_enrolled"}"#.utf8), 409), (Data("{}".utf8), 201)]
         await m.send("b", picked: nil)
-        XCTAssertEqual(m.state.outbox.map(\.failure), ["the channel is off on this Mac"])
+        let off = "the channel is off on this Mac. Turn on Prosper Remote messages in Settings > Account on the Mac, then refresh"
+        XCTAssertEqual(m.state.outbox.map(\.failure), [off])
+        guard case .send(_, _, _, let status, true)? = m.rows.last else { return XCTFail("\(m.rows)") }
+        XCTAssertEqual(status, "not sent: \(off)")
         stub.requests = []
         await m.sync()
         XCTAssertTrue(stub.posts.isEmpty, "a refused send waits for a manual retry")
@@ -396,6 +400,132 @@ final class ChannelTests: XCTestCase {
         s.merge(page)
         XCTAssertEqual(s.afterUp, 14, "an unknown kind still moves the cursor")
         XCTAssertEqual(ChannelRow.rows(s).map(\.id), ["u_13", "u_14"], "unknown kinds and a receipt with no status show nothing")
+    }
+
+    // MARK: the session list in the feed (#2864)
+
+    private func sessions(_ id: String, _ seq: Int, at: Double, _ body: [String: Any]) -> ChannelEnvelope {
+        ChannelEnvelope(id: id, seq: seq, dir: "up", kind: "sessions", createdAt: at, bodyJSON: Self.body(body))
+    }
+
+    /// Only the newest list shows, at its place between the messages.
+    func testTheNewestSessionListShowsAtItsPlaceInTheFeed() {
+        var s = ChannelState()
+        s.add([sessions("u_1", 1, at: 1, ["sessions": [["name": "old"]]]),
+               ChannelEnvelope(id: "m_1", seq: 1, dir: "down", kind: "list_request", createdAt: 2, bodyJSON: "{}"),
+               sessions("u_2", 2, at: 3, ["default": "api", "sessions": [["name": "api", "title": "API", "state": "idle"], ["name": "web"]]]),
+               ChannelEnvelope(id: "u_3", seq: 3, dir: "up", kind: "reply", createdAt: 4, bodyJSON: Self.body(["text": "ok"]))])
+        XCTAssertEqual(ChannelRow.rows(s).map(\.id), ["m_1", "u_2", "u_3"])
+        guard case .sessions(_, let defaultName, let list, _) = ChannelRow.rows(s)[1] else { return XCTFail("\(ChannelRow.rows(s))") }
+        XCTAssertEqual(defaultName, "api")
+        XCTAssertEqual(list.map { $0.line(defaultName: defaultName) }, ["API · idle · default", "web"])
+        XCTAssertEqual(list.map { $0.line() }, ["API · idle", "web"], "the menu's lines")
+    }
+
+    /// The Mac sends no receipt for a list request: the list after it is the answer.
+    func testAListAfterTheRequestAnswersIt() {
+        func request(_ id: String, _ seq: Int, at: Double) -> ChannelEnvelope {
+            ChannelEnvelope(id: id, seq: seq, dir: "down", kind: "list_request", createdAt: at, bodyJSON: "{}")
+        }
+        func statuses(_ s: ChannelState) -> [String] {
+            ChannelRow.rows(s).compactMap { if case .send(_, _, _, let status, _) = $0 { status } else { nil } }
+        }
+        var s = ChannelState()
+        s.add([request("m_1", 1, at: 1), sessions("u_1", 1, at: 2, ["sessions": [["name": "api"]]]), request("m_2", 2, at: 3)])
+        XCTAssertEqual(statuses(s).first, "answered")
+        XCTAssertTrue(statuses(s).last?.hasPrefix("waiting for the Mac") == true, "\(statuses(s))")
+        s.add([sessions("u_2", 2, at: 4, ["sessions": []])])
+        XCTAssertEqual(statuses(s), ["answered", "answered"])
+    }
+
+    /// An empty list is an answer too, and it replaces an older one.
+    func testAnEmptySessionListStillShows() {
+        var s = ChannelState()
+        s.add([sessions("u_1", 1, at: 1, ["sessions": [["name": "old"]]]), sessions("u_2", 2, at: 2, ["sessions": []])])
+        XCTAssertEqual(ChannelRow.rows(s), [.sessions(id: "u_2", defaultName: nil, [], time: Channel.time(2))])
+    }
+
+    // MARK: the screen (#2864)
+
+    /// The real screen in a window, with a feed longer than the screen that ends in a session list.
+    private func screen(_ style: UIUserInterfaceStyle = .light) async throws -> (ChannelModel, UIWindow, UICollectionView) {
+        stub.on("/channel/macs", 200, macs())
+        stub.on("/channel/send", 201, "{}")
+        stub.on("/channel/feed", 200, feed((1...12).map {
+            env("r_\($0)", $0, "up", "reply", at: 1200 + $0, ["session": ["name": "api"], "text": "Reply number \($0)"])
+        } + [env("m_1", 1, "down", "list_request", at: 1220, [:]),
+             env("u_20", 20, "up", "sessions", at: 1221, ["default": "api", "sessions": [
+                ["name": "api", "title": "API", "state": "idle"], ["name": "web", "state": "working"], ["name": "docs"]]])]))
+        let m = model()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = style
+        window.rootViewController = UIHostingController(rootView: NavigationStack { ChannelScreen(macId: mac, model: m) })
+        window.makeKeyAndVisible()
+        try await settle { !m.rows.isEmpty }
+        func find(_ v: UIView) -> UICollectionView? { (v as? UICollectionView) ?? v.subviews.lazy.compactMap(find).first }
+        return (m, window, try XCTUnwrap(find(window)))
+    }
+
+    private func settle(_ ok: () -> Bool) async throws {
+        for _ in 0..<60 where !ok() { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .milliseconds(800))
+    }
+
+    /// The gap from the last row's bottom edge to the bottom of the list's visible part.
+    private func gapUnderTheLastRow(_ list: UICollectionView) throws -> CGFloat {
+        let section = list.numberOfSections - 1
+        let last = IndexPath(item: list.numberOfItems(inSection: section) - 1, section: section)
+        let frame = try XCTUnwrap(list.layoutAttributesForItem(at: last)).frame
+        return list.bounds.maxY - list.adjustedContentInset.bottom - frame.maxY
+    }
+
+    /// The last message ends its card (nothing hidden under it), and new rows scroll to the end,
+    /// also a new session list that takes the old one's place and leaves the count as it was.
+    func testTheLastRowEndsTheCardAndNewRowsScrollToTheEnd() async throws {
+        let (m, window, list) = try await screen()
+        defer { window.isHidden = true }
+        XCTAssertEqual(list.numberOfItems(inSection: list.numberOfSections - 1), m.rows.count)
+        XCTAssertGreaterThan(list.contentSize.height, list.bounds.height, "a feed longer than the screen")
+        XCTAssertGreaterThanOrEqual(try gapUnderTheLastRow(list), -1, "opens at the end")
+        let count = m.rows.count
+        list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
+        try await settle { true }
+        XCTAssertLessThan(try gapUnderTheLastRow(list), -1, "scrolled away from the end")
+        stub.answers["/channel/feed"] = [(Data(feed([env("u_21", 21, "up", "sessions", at: 1230, ["sessions": [["name": "new"]]])]).utf8), 200)]
+        await m.refresh()
+        try await settle { true }
+        XCTAssertEqual(m.rows.count, count)
+        XCTAssertGreaterThanOrEqual(try gapUnderTheLastRow(list), -1, "a new list scrolls to the end")
+        stub.answers["/channel/send"] = [(Data("{}".utf8), 409)]
+        await m.requestList()
+        try await settle { true }
+        XCTAssertGreaterThanOrEqual(try gapUnderTheLastRow(list), -1, "a refusal's longer text is not cut off")
+    }
+
+    /// A session in the feed's list is its own button, and it picks that session for the composer.
+    func testASessionInTheFeedPicksItForTheComposer() async throws {
+        // SwiftUI builds its accessibility nodes only for an assistive client (as in ContextBarTests).
+        let sym = try XCTUnwrap(dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled"))
+        let automation = unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
+        automation(true)
+        defer { automation(false) }
+        let (_, window, _) = try await screen()
+        defer { window.isHidden = true }
+        func find(_ o: NSObject, _ label: String, _ depth: Int = 0) -> NSObject? {
+            if o.isAccessibilityElement, o.accessibilityLabel == label { return o }
+            guard depth < 60 else { return nil }
+            var kids = (o.accessibilityElements as? [NSObject]) ?? []
+            let n = o.accessibilityElementCount()
+            if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
+            if let v = o as? UIView { kids += v.subviews }
+            return kids.lazy.compactMap { find($0, label, depth + 1) }.first
+        }
+        XCTAssertNotNil(find(window, "API · idle · default"))
+        XCTAssertNil(find(window, "@web"))
+        XCTAssertTrue(try XCTUnwrap(find(window, "web · working"), "its own element").accessibilityActivate())
+        try await settle { find(window, "@web") != nil }
+        XCTAssertNotNil(find(window, "@web"), "the composer's picked session")
     }
 
     /// Newest `sessions` list wins, for the picker.

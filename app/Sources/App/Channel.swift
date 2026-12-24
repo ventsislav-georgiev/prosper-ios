@@ -61,6 +61,11 @@ struct ChannelSession: Equatable, Hashable {
     var state: String?
     var label: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? name }
 
+    /// One line in the picker menu and in the feed's list, which also marks the default.
+    func line(defaultName: String? = nil) -> String {
+        [label, state, name == defaultName ? "default" : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
     init(name: String, title: String? = nil, state: String? = nil) {
         self.name = name; self.title = title; self.state = state
     }
@@ -356,7 +361,8 @@ enum Channel {
         switch (code, error) {
         case (401, _): return "signed out on the server; sign in again"
         case (403, _): return "this Mac isn't on your account"
-        case (409, _): return "the channel is off on this Mac"
+        case (409, _):
+            return "the channel is off on this Mac. Turn on Prosper Remote messages in Settings > Account on the Mac, then refresh"
         case (413, _), (_, "text_too_long"): return "the message is too long"
         default: return "refused (\(error ?? String(code)))"
         }
@@ -435,30 +441,37 @@ enum ChannelRow: Identifiable, Equatable {
     case send(id: String, text: String, session: String?, status: String, queued: Bool)
     case reply(id: String, ChannelContent.Reply, time: String)
     case prompt(id: String, ChannelContent.Prompt)
+    case sessions(id: String, defaultName: String?, [ChannelSession], time: String)
     case note(id: String, String)
 
     var id: String {
         switch self {
-        case .send(let id, _, _, _, _), .reply(let id, _, _), .prompt(let id, _), .note(let id, _): return id
+        case .send(let id, _, _, _, _), .reply(let id, _, _), .prompt(let id, _), .sessions(let id, _, _, _), .note(let id, _):
+            return id
         }
     }
 
     /// The feed in order, then the outbox ("not sent yet"). Receipts fold into their send;
-    /// one with no send on the phone shows as a note. Unknown kinds show nothing.
+    /// one with no send on the phone shows as a note. Only the newest session list shows.
+    /// Unknown kinds show nothing.
     static func rows(_ state: ChannelState) -> [ChannelRow] {
         let sendIds = Set(state.messages.filter { $0.dir == "down" }.map(\.id))
+        let newestList = state.messages.lastIndex { $0.dir == "up" && $0.kind == "sessions" }
         var rows: [ChannelRow] = []
-        for e in state.messages {
+        for (i, e) in state.messages.enumerated() {
             switch e.content {
             case .send(let text, let session, _) where e.dir == "down":
                 rows.append(.send(id: e.id, text: text, session: session, status: Channel.status(for: e.id, in: state), queued: false))
             case .listRequest where e.dir == "down":
+                // The Mac answers with the list itself, no receipt.
                 rows.append(.send(id: e.id, text: "Asked for the session list", session: nil,
-                                  status: Channel.status(for: e.id, in: state), queued: false))
+                                  status: newestList.map { $0 > i } == true ? "answered" : Channel.status(for: e.id, in: state), queued: false))
             case .reply(let r) where e.dir == "up":
                 rows.append(.reply(id: e.id, r, time: Channel.time(e.createdAt)))
             case .prompt(let p) where e.dir == "up":
                 rows.append(.prompt(id: e.id, p))
+            case .sessions(let defaultName, let list) where i == newestList:
+                rows.append(.sessions(id: e.id, defaultName: defaultName, list, time: Channel.time(e.createdAt)))
             case .receipt(let r) where e.dir == "up" && !(r.forId.map(sendIds.contains) ?? false):
                 rows.append(.note(id: e.id, "Receipt: \(r.status)" + (r.session.map { " (\($0.label))" } ?? "")))
             default: break

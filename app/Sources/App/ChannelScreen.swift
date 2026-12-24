@@ -4,7 +4,7 @@ import SwiftUI
 /// a composer with a session picker, and the outbox. Opened from Home or a channel alert.
 struct ChannelScreen: View {
     let macId: String?
-    @StateObject private var model = ChannelModel()
+    @StateObject var model = ChannelModel()   // tests pass their own
     @ObservedObject private var live = LiveStatus.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
@@ -23,10 +23,13 @@ struct ChannelScreen: View {
                             }
                         }
                 }
-                Color.clear.frame(height: 1).id("end").listRowBackground(Color.clear)
             }
             .refreshable { await model.sync(manual: true) }
-            .onChange(of: model.rows.count) { proxy.scrollTo("end", anchor: .bottom) }
+            // Ids, not the count: a new session list takes the old one's place. And a refusal,
+            // whose text makes its row taller.
+            .onChange(of: model.rows.map(\.id) + model.state.outbox.compactMap(\.failure)) {
+                if let last = model.rows.last?.id { proxy.scrollTo(last, anchor: .bottom) }
+            }
         }
         .safeAreaInset(edge: .bottom) { if model.macId != nil { composer } }
         .navigationTitle(model.macName)
@@ -81,6 +84,7 @@ struct ChannelScreen: View {
                 Text(text).padding(10)
                     .background(Color.accentColor.opacity(queued ? 0.08 : 0.18), in: RoundedRectangle(cornerRadius: 14))
                 Text(status).font(.caption).foregroundStyle(queued ? .orange : .secondary)
+                    .multilineTextAlignment(.trailing)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         case .reply(_, let reply, let time):
@@ -106,6 +110,20 @@ struct ChannelScreen: View {
                 }
                 Text("Answer by sending a message.").font(.caption).foregroundStyle(.secondary)
             }
+        case .sessions(_, let defaultName, let sessions, let time):
+            VStack(alignment: .leading, spacing: 0) {
+                Text(["Sessions", time].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+                if sessions.isEmpty { Text("No sessions on this Mac.").font(.callout).padding(.top, 4) }
+                ForEach(sessions, id: \.name) { s in
+                    Button { picked = s.name } label: {
+                        Text(s.line(defaultName: defaultName)).font(.callout).multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)   // several buttons in one row: each takes its own tap
+                }
+            }
         case .note(_, let text):
             Text(text).font(.caption).foregroundStyle(.secondary)
         }
@@ -120,7 +138,7 @@ struct ChannelScreen: View {
                 Menu {
                     Button("Default session" + (list.defaultName.map { " (\($0))" } ?? "")) { picked = nil }
                     ForEach(list.sessions, id: \.name) { s in
-                        Button("\(s.label)" + (s.state.map { " · \($0)" } ?? "")) { picked = s.name }
+                        Button(s.line()) { picked = s.name }
                     }
                     Divider()
                     if let picked {
