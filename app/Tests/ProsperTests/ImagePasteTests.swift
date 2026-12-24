@@ -1632,7 +1632,7 @@ final class ImagePasteTests: XCTestCase {
 
     /// A link that wraps through prose fills its middle row in one hue, yet is no command.
     func testLongPressOnAWrappedLinkInProseCopiesTheParagraph() async throws {
-        let (_, tv, hold) = try await holdTerminal(cols: 60)
+        let (_, tv, hold) = try await holdTerminal(cols: 44)   // "signing" would not have fit on the first row
         let blue = "\u{1b}[34m"
         tv.feed(text: "\u{1b}[?1049h\u{1b}[H\u{1b}[2J" + [
             "  The steps are in " + blue + "the long guide on" + plain,
@@ -1642,6 +1642,21 @@ final class ImagePasteTests: XCTestCase {
         for row in 0...2 {
             XCTAssertEqual(hold(row), "The steps are in the long guide on signing in to the example service and its notes.", "row \(row)")
         }
+    }
+
+    /// #2868: the row above the command ends in inline code of its colour, well short of the edge.
+    func testLongPressOnACommandUnderInlineCodeOfItsColour() async throws {
+        let (_, tv, hold) = try await holdTerminal(cols: 54)
+        tv.feed(text: "\u{1b}[?1049h\u{1b}[H\u{1b}[2J" + [
+            "  Check it first with " + code + "gh auth status" + plain,
+            code + "  gh workflow disable release.yml --repo" + plain,
+            code + "  example/tools-and-more" + plain,
+            "  It prints one line when it is done.",
+        ].joined(separator: "\r\n"))
+        let command = "gh workflow disable release.yml --repo example/tools-and-more"
+        for row in [1, 2] { XCTAssertEqual(hold(row), command, "row \(row)") }
+        let all = "Check it first with gh auth status " + command + " It prints one line when it is done."
+        for row in [0, 3] { XCTAssertEqual(hold(row), all, "row \(row)") }
     }
 
     /// The command as the block's first row, under a ● in another colour, and as its last, where

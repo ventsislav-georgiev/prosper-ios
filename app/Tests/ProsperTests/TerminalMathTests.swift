@@ -622,6 +622,45 @@ final class TerminalMathTests: XCTestCase {
         XCTAssertEqual(TerminalMath.commandBlock(rows, at: 1) { c[$0] }, ["link"])
     }
 
+    /// #2868: inline code of the command's hue at the end of the row above, where the command's
+    /// first word would have fitted, is no wrap: the command alone. Likewise below it.
+    func testCommandBlockLeavesInlineCodeOfItsHueThatDidNotWrap() {
+        let command = ["  gh workflow disable release.yml --repo", "  example/tools-and-more"]
+        let above = ["  Check it first with gh auth status"] + command + ["  It prints one line when it is done."]
+        var c = [[white, lavender], [lavender], [lavender], [white]]
+        for row in [1, 2] { XCTAssertEqual(TerminalMath.commandBlock(above, at: row, cols: 54) { c[$0] }, command, "row \(row)") }
+        for row in [0, 3] { XCTAssertEqual(TerminalMath.commandBlock(above, at: row, cols: 54) { c[$0] }, above, "row \(row)") }
+
+        let below = ["  Turn the job off first:"] + command + ["  gh auth status tells you if it worked."]
+        c = [[white], [lavender], [lavender], [lavender, white]]
+        for row in [1, 2] { XCTAssertEqual(TerminalMath.commandBlock(below, at: row, cols: 54) { c[$0] }, command, "row \(row)") }
+        for row in [0, 3] { XCTAssertEqual(TerminalMath.commandBlock(below, at: row, cols: 54) { c[$0] }, below, "row \(row)") }
+    }
+
+    /// The same width with a link that did wrap, over either edge: the paragraph.
+    func testCommandBlockKeepsProseWhoseHueWrapped() {
+        let rows = ["  The steps are in the example team's long guide on", "  signing in to the example service from a new laptop", "  or phone and its notes."]
+        for c in [[[white, lavender], [lavender], [white]], [[white], [lavender], [lavender, white]], [[white, lavender], [lavender], [lavender, white]]] {
+            for row in 0...2 { XCTAssertEqual(TerminalMath.commandBlock(rows, at: row, cols: 54) { c[$0] }, rows, "row \(row)") }
+        }
+    }
+
+    /// The edge itself, above and below the held row: "  see code" and " longer" end at column 17,
+    /// which Claude Code's box has at 18 columns and not at 17.
+    func testCommandBlockHueRunsOnOnlyOverARealWrap() {
+        let rows = ["  see code", "  longer"]
+        for (held, c) in [(1, [[white, lavender], [lavender]]), (0, [[lavender], [lavender, white]])] {
+            let block = { TerminalMath.commandBlock(rows, at: held, cols: $0, widths: $1) { c[$0] } }
+            XCTAssertEqual(block(17, []), rows, "held \(held)")
+            XCTAssertEqual(block(18, []), [rows[held]], "held \(held)")
+            XCTAssertEqual(block(40, [17]), rows, "held \(held): drawn at 17 before a rotation")
+            XCTAssertEqual(block(0, []), rows, "held \(held): width unknown")
+            // a shell continuation runs on at any width
+            let slash = ["  see code \\", "  longer"]
+            XCTAssertEqual(TerminalMath.commandBlock(slash, at: held, cols: 60) { c[$0] }, slash, "held \(held)")
+        }
+    }
+
     func testOnlyARealHueMarksCode() {
         for c: Attribute.Color in [lavender, .ansi256(code: 1), .ansi256(code: 12), .ansi256(code: 17), .ansi256(code: 153), .ansi256(code: 230)] {
             XCTAssertTrue(TerminalMath.isHue(c), "\(c)")

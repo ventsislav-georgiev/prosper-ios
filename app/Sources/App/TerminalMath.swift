@@ -134,13 +134,32 @@ enum TerminalMath {
         }
     }
 
+    private static func indent(_ s: Substring) -> Int { s.prefix(while: \.isWhitespace).count }
+    /// The columns the row fills.
+    private static func right(_ s: String) -> Int { s.reversed().drop(while: \.isWhitespace).count }
+
+    /// The width `rows` were drawn at, as in `oneLine`. A line longer than every width is one
+    /// the terminal soft-wrapped: its last screen row counts.
+    private static func wrapBox(_ rows: ArraySlice<String>, cols: Int, widths: Set<Int>) -> Int {
+        let widest = rows.map(right).max() ?? 0
+        return widths.union([cols]).filter { $0 >= widest }.min() ?? cols
+    }
+
+    /// Whether `upper` wrapped onto `lower` in `box` columns: it ends in " \", or the first token
+    /// of `lower`, indented `inset` or more, would not have fit after it.
+    private static func wraps(_ upper: String, onto lower: String, box: Int, inset: Int = 0) -> Bool {
+        let filled = right(upper), start = indent(lower[...])
+        if upper.prefix(filled).hasSuffix(" \\") { return true }
+        guard start >= inset else { return false }
+        let token = lower.dropFirst(start).prefix(while: { !$0.isWhitespace }).count
+        return (filled - 1) % box + 1 + 1 + token > box - claudeWrapMargin
+    }
+
     /// #2833: the rows in `block` of the "! " or "$ " command `row` is in, nil when it is in
     /// none: its head row and the real wraps under it, as the Mac's Run and Copy read them
     /// (XrayGridMarksView.commandBlock, #2347). A row wrapped when it ends in " \", or the
     /// next row's first token would not have fit after it. `cols` 0: unknown, so none.
     static func commandRows(_ rows: [String], at row: Int, in block: ClosedRange<Int>, cols: Int, widths: Set<Int>) -> ClosedRange<Int>? {
-        func indent(_ s: Substring) -> Int { s.prefix(while: \.isWhitespace).count }
-        func right(_ i: Int) -> Int { rows[i].reversed().drop(while: \.isWhitespace).count }
         /// The column of the row's "!" or "$", past a head marker.
         func head(_ i: Int) -> Int? {
             var col = indent(rows[i][...])
@@ -149,20 +168,11 @@ enum TerminalMath {
             return text.hasPrefix("! ") || text.hasPrefix("$ ") ? col : nil
         }
         guard cols > claudeWrapMargin, let top = (block.lowerBound...row).last(where: { head($0) != nil }), let col = head(top) else { return nil }
-        // The width the rows were drawn at, as in `oneLine`. A line longer than every width is
-        // one the terminal soft-wrapped: its last screen row counts.
-        let widest = block.map(right).max() ?? 0
-        let box = widths.union([cols]).filter { $0 >= widest }.min() ?? cols
-        func wraps(_ i: Int) -> Bool {
-            if rows[i].prefix(right(i)).hasSuffix(" \\") { return true }
-            let next = rows[i + 1][...], inset = indent(next)
-            // A "$ " at column 0 is a shell's own: what follows is its output (the Mac's #2401).
-            guard !rows[top].hasPrefix("$"), inset >= max(col, 2) else { return false }
-            let token = next.dropFirst(inset).prefix(while: { !$0.isWhitespace }).count
-            return (right(i) - 1) % box + 1 + 1 + token > box - claudeWrapMargin
-        }
+        let box = wrapBox(rows[block], cols: cols, widths: widths)
+        // A "$ " at column 0 is a shell's own: what follows is its output (the Mac's #2401).
+        let inset = rows[top].hasPrefix("$") ? Int.max : max(col, 2)
         var bottom = top
-        while bottom < block.upperBound, head(bottom + 1) == nil, wraps(bottom) { bottom += 1 }
+        while bottom < block.upperBound, head(bottom + 1) == nil, wraps(rows[bottom], onto: rows[bottom + 1], box: box, inset: inset) { bottom += 1 }
         return row <= bottom ? top...bottom : nil
     }
 
@@ -177,8 +187,9 @@ enum TerminalMath {
     /// #2833: with no blank rows around it, a command is told from prose by its colour. A held
     /// row drawn whole in one hue keeps only its neighbours drawn whole in it too. `colours`
     /// gives a row's text colours in order, repeats collapsed. If the row above ends in that
-    /// hue or the one below starts in it, it is a link or inline code wrapping through prose,
-    /// not a command. Where colour does not tell, `commandRows` does; else the block stays.
+    /// hue or the one below starts in it, and the text did wrap there, it is a link or inline
+    /// code wrapping through prose, not a command. Where colour does not tell, `commandRows`
+    /// does; else the block stays.
     static func commandBlock(_ rows: [String], at row: Int, stops: Set<Int> = [], cols: Int = 0, widths: Set<Int> = [],
                              colours: (Int) -> [Attribute.Color] = { _ in [] }) -> [String] {
         func blank(_ i: Int) -> Bool { rows[i].allSatisfy(\.isWhitespace) }
@@ -196,7 +207,11 @@ enum TerminalMath {
         }
         // Commands on rows right under each other, all in the hue: each is its own, as on the Mac.
         func bang(_ i: Int) -> Bool { let s = rows[i].drop(while: \.isWhitespace); return s.hasPrefix("! ") || s.hasPrefix("$ ") }
-        let runsOn = (first > top && colours(first - 1).last == held) || (last < bottom && colours(last + 1).first == held)
+        // #2868: the hue runs on only where the row did wrap; with no width to tell by, wherever it touches.
+        let box = cols > claudeWrapMargin ? wrapBox(rows[top...bottom], cols: cols, widths: widths) : nil
+        func wrapped(_ i: Int) -> Bool { box.map { wraps(rows[i], onto: rows[i + 1], box: $0) } ?? true }
+        let runsOn = (first > top && colours(first - 1).last == held && wrapped(first - 1))
+            || (last < bottom && colours(last + 1).first == held && wrapped(last))
         if held != nil, !runsOn {
             top = (first...row).last(where: bang) ?? first
             bottom = (row..<last).first { bang($0 + 1) } ?? last
