@@ -119,6 +119,14 @@ final class RemoteHostTests: XCTestCase {
         XCTAssertEqual(ProsperTransport.decodeMessage(Data("{}".utf8)), "The host refused the request.")
     }
 
+    /// #2898: the countdown adds to the cadence and counts it in seconds: one past a day reads as absent.
+    func testAWakeCadenceOutOfRangeReadsAsAbsent() throws {
+        for (raw, want) in [("9223372036854775807", 300), ("-1", 300), ("1e300", 300), ("86401", 300), ("86400", 86_400), ("0", 0)] {
+            let o = try JSONSerialization.jsonObject(with: Data(#"{"known":true,"enabled":true,"intervalBatt":\#(raw)}"#.utf8))
+            XCTAssertEqual(WakeClient.parseMeta(try XCTUnwrap(o as? [String: Any])), .enabled(intervalBatt: want, batteryFloor: nil), raw)
+        }
+    }
+
     // MARK: - The stored machine
 
     func testDchHostLabelAndNoWake() throws {

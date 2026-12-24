@@ -48,7 +48,8 @@ struct WakeClient {
     static func parseMeta(_ o: [String: Any]) -> WakeMeta {
         guard (o["known"] as? Bool) == true else { return .unknown }
         guard (o["enabled"] as? Bool) == true else { return .disabled }
-        let batt = (o["intervalBatt"] as? Int) ?? 300
+        // #2898: seconds the countdown adds to and draws; past a day reads as absent.
+        let batt = (o["intervalBatt"] as? Int).flatMap { (0...86_400).contains($0) ? $0 : nil } ?? 300
         let floor = o["batteryFloor"] as? Int
         return .enabled(intervalBatt: batt, batteryFloor: floor)
     }

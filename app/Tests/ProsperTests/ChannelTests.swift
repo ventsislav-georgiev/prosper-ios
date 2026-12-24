@@ -402,6 +402,25 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(ChannelRow.rows(s).map(\.id), ["u_13", "u_14"], "unknown kinds and a receipt with no status show nothing")
     }
 
+    // MARK: numbers no Int holds (#2898)
+
+    func testAHugeOrFractionalSeqDropsTheElementNotThePage() throws {
+        let json = feed(["1e300", "-1e300", "9223372036854775808", "1.5"].map { #"{"id":"u_\#($0)","seq":\#($0),"dir":"up","kind":"reply"}"# }
+            + [env("u_7", 7, "up", "reply", ["text": "ok"])])
+        XCTAssertEqual(try XCTUnwrap(ChannelFeedPage(data: Data(json.utf8))).messages.map(\.id), ["u_7"])
+    }
+
+    func testAHugeOptionDigitReadsAsAbsent() {
+        let body = #"{"options":[{"digit":1e300,"label":"Yes"},{"digit":2,"label":"No"}]}"#
+        guard case .prompt(let p) = ChannelContent(kind: "prompt", bodyJSON: body) else { return XCTFail() }
+        XCTAssertEqual(p.options, [.init(digit: "", label: "Yes", detail: nil), .init(digit: "2", label: "No", detail: nil)])
+    }
+
+    func testAHugeLastPullStillReads() {
+        XCTAssertEqual(Channel.waiting(lastPull: 1e300, serverNow: 1300), "waiting for the Mac (last checked in just now)")
+        XCTAssertTrue(Channel.waiting(lastPull: -1e300, serverNow: 1300).hasSuffix(" d ago)"))
+    }
+
     // MARK: the session list in the feed (#2864)
 
     private func sessions(_ id: String, _ seq: Int, at: Double, _ body: [String: Any]) -> ChannelEnvelope {

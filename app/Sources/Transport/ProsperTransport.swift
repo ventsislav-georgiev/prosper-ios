@@ -641,12 +641,14 @@ final class ProsperTransport: SessionTransport {
         guard let arr = (try? JSONSerialization.jsonObject(with: payload)) as? [[String: Any]] else {
             throw TransportError.protocolError("unreadable history")
         }
+        // #2898: `Duration` traps writing out a huge one: past a century, or below 0, reads as absent.
+        func runtime(_ v: Any?) -> Int { (v as? Int).flatMap { (0...3_153_600_000).contains($0) ? $0 : nil } ?? 0 }
         return arr.compactMap { o in
             (o["name"] as? String).map {
                 DchHistoryRow(name: $0, alias: (o["alias"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                               agentName: (o["agent_name"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                               end: o["end"] as? String ?? "", lastSeen: o["last_seen"] as? Int ?? 0,
-                              started: o["started"] as? Int ?? 0, runtime: o["runtime"] as? Int ?? 0,
+                              started: o["started"] as? Int ?? 0, runtime: runtime(o["runtime"]),
                               cwd: o["cwd"] as? String, command: o["command"] as? [String],
                               takes: o["takes"] as? Bool ?? false, pinned: o["pinned"] as? Bool ?? false)
             }

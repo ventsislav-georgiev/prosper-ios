@@ -390,6 +390,12 @@ final class SessionVerbTests: XCTestCase {
         XCTAssertEqual(r.title, "API", "the alias outranks the agent name")
     }
 
+    /// #2898: a runtime the History row can't write out (it crashed) reads as absent.
+    func testAHugeHistoryRuntimeReadsAsAbsent() throws {
+        let json = ["9223372036854775807", "-1", "3153600001", "3153600000"].map { #"{"name":"a","runtime":\#($0)}"# }.joined(separator: ",")
+        XCTAssertEqual(try ProsperTransport.decodeHistory(Data("[\(json)]".utf8)).map(\.runtime), [0, 0, 0, 3_153_600_000])
+    }
+
     func testResumeInterruptedCountsOnlyTakes() {
         func row(_ name: String, _ takes: Bool) -> DchHistoryRow {
             DchHistoryRow(name: name, alias: nil, agentName: nil, end: "signal 9", lastSeen: 2, started: 1, runtime: 1,

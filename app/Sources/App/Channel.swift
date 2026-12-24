@@ -46,7 +46,7 @@ struct ChannelEnvelope: Codable, Equatable, Identifiable {
     }
 
     init?(_ o: [String: Any]) {
-        guard let id = o["id"] as? String, let seq = Channel.number(o["seq"]).map(Int.init),
+        guard let id = o["id"] as? String, let seq = Channel.int(o["seq"]),
               let dir = o["dir"] as? String, let kind = o["kind"] as? String else { return nil }
         self.init(id: id, seq: seq, dir: dir, kind: kind, clientId: o["client_id"] as? String,
                   createdAt: Channel.number(o["created_at"]), bodyJSON: o["body_json"] as? String)
@@ -134,7 +134,7 @@ enum ChannelContent: Equatable {
         case "prompt":
             let options: [Option] = ((o["options"] as? [Any]) ?? []).compactMap {
                 guard let x = $0 as? [String: Any], let label = x["label"] as? String else { return nil }
-                let digit = (x["digit"] as? String) ?? Channel.number(x["digit"]).map { String(Int($0)) } ?? ""
+                let digit = (x["digit"] as? String) ?? Channel.int(x["digit"]).map(String.init) ?? ""
                 return Option(digit: digit, label: label, detail: x["detail"] as? String)
             }
             self = .prompt(.init(forId: o["for"] as? String, session: ChannelSession(o["session"]),
@@ -325,6 +325,9 @@ enum Channel {
         return nil
     }
 
+    /// #2898: a whole number an Int holds; 1e300 or 1.5 reads as absent (`Int(_:)` traps on the first).
+    static func int(_ any: Any?) -> Int? { number(any).flatMap(Int.init(exactly:)) }
+
     /// Relay clock first, then the up/down seq: a stable order for one Mac.
     static func order(_ a: ChannelEnvelope, _ b: ChannelEnvelope) -> Bool {
         if (a.createdAt ?? 0) != (b.createdAt ?? 0) { return (a.createdAt ?? 0) < (b.createdAt ?? 0) }
@@ -369,7 +372,7 @@ enum Channel {
     }
 
     static func ago(_ seconds: Double) -> String {
-        let s = max(0, Int(seconds))
+        let s = Int(min(max(0, seconds), 1e15))   // #2898: any Double
         if s < 60 { return "just now" }
         if s < 3600 { return "\(s / 60) min ago" }
         if s < 86400 { return "\(s / 3600) h ago" }
