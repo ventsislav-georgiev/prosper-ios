@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftTerm
 
 /// Pure geometry for the terminal gestures — kept side-effect free so the unit
 /// tests can pin the scroll/selection feel without UIKit.
@@ -118,6 +119,53 @@ enum TerminalMath {
         return out
     }
 
+    /// Claude Code's marks in front of a block's text, never part of it.
+    static let headMarkers = "⏺●⎿│"
+
+    /// #2833: a colour that can mark code. Prose is drawn in the default colour or an
+    /// explicit white or grey, so those never do.
+    static func isHue(_ c: Attribute.Color) -> Bool {
+        switch c {
+        case .defaultColor, .defaultInvertedColor: return false
+        case .trueColor(let r, let g, let b): return max(r, g, b) - min(r, g, b) >= 32   // an off-white is tinted a little
+        case .ansi256(let n):
+            if n < 16 { return ![0, 7, 8, 15].contains(n) }
+            return n < 232 && (n - 16) % 43 != 0   // every 43rd step of the 6×6×6 cube is a grey
+        }
+    }
+
+    /// #2833: the rows in `block` of the "! " or "$ " command `row` is in, nil when it is in
+    /// none: its head row and the real wraps under it, as the Mac's Run and Copy read them
+    /// (XrayGridMarksView.commandBlock, #2347). A row wrapped when it ends in " \", or the
+    /// next row's first token would not have fit after it. `cols` 0: unknown, so none.
+    static func commandRows(_ rows: [String], at row: Int, in block: ClosedRange<Int>, cols: Int, widths: Set<Int>) -> ClosedRange<Int>? {
+        func indent(_ s: Substring) -> Int { s.prefix(while: \.isWhitespace).count }
+        func right(_ i: Int) -> Int { rows[i].reversed().drop(while: \.isWhitespace).count }
+        /// The column of the row's "!" or "$", past a head marker.
+        func head(_ i: Int) -> Int? {
+            var col = indent(rows[i][...])
+            if let m = rows[i].dropFirst(col).first, headMarkers.contains(m) { col += 1 + indent(rows[i].dropFirst(col + 1)) }
+            let text = rows[i].dropFirst(col)
+            return text.hasPrefix("! ") || text.hasPrefix("$ ") ? col : nil
+        }
+        guard cols > claudeWrapMargin, let top = (block.lowerBound...row).last(where: { head($0) != nil }), let col = head(top) else { return nil }
+        // The width the rows were drawn at, as in `oneLine`. A line longer than every width is
+        // one the terminal soft-wrapped: its last screen row counts.
+        let widest = block.map(right).max() ?? 0
+        let box = widths.union([cols]).filter { $0 >= widest }.min() ?? cols
+        func wraps(_ i: Int) -> Bool {
+            if rows[i].prefix(right(i)).hasSuffix(" \\") { return true }
+            let next = rows[i + 1][...], inset = indent(next)
+            // A "$ " at column 0 is a shell's own: what follows is its output (the Mac's #2401).
+            guard !rows[top].hasPrefix("$"), inset >= max(col, 2) else { return false }
+            let token = next.dropFirst(inset).prefix(while: { !$0.isWhitespace }).count
+            return (right(i) - 1) % box + 1 + 1 + token > box - claudeWrapMargin
+        }
+        var bottom = top
+        while bottom < block.upperBound, head(bottom + 1) == nil, wraps(bottom) { bottom += 1 }
+        return row <= bottom ? top...bottom : nil
+    }
+
     /// The rows a long-press copies (#458): the maximal run of non-blank rows around
     /// `row`, empty when `row` itself is blank. A Claude Code marker row (⏺, or ● off
     /// macOS; ⎿ │ ╭ ╰ first) above is the block's head and ends it; one below starts the
@@ -125,16 +173,40 @@ enum TerminalMath {
     /// than vanish: `oneLine` trims them anyway, and the row keeps its width, so a full
     /// head row still counts as full there. A block never takes a row in `stops` (#977: a
     /// shell's prompt rows) unless it is that row.
-    static func commandBlock(_ rows: [String], at row: Int, stops: Set<Int> = []) -> [String] {
+    ///
+    /// #2833: with no blank rows around it, a command is told from prose by its colour. A held
+    /// row drawn whole in one hue keeps only its neighbours drawn whole in it too. `colours`
+    /// gives a row's text colours in order, repeats collapsed. If the row above ends in that
+    /// hue or the one below starts in it, it is a link or inline code wrapping through prose,
+    /// not a command. Where colour does not tell, `commandRows` does; else the block stays.
+    static func commandBlock(_ rows: [String], at row: Int, stops: Set<Int> = [], cols: Int = 0, widths: Set<Int> = [],
+                             colours: (Int) -> [Attribute.Color] = { _ in [] }) -> [String] {
         func blank(_ i: Int) -> Bool { rows[i].allSatisfy(\.isWhitespace) }
         func marker(_ i: Int) -> Bool { rows[i].first { !$0.isWhitespace }.map { "⏺●⎿│╭╰".contains($0) } ?? false }
         guard rows.indices.contains(row), !blank(row) else { return [] }
         var top = row, bottom = row
         while !marker(top), !stops.contains(top), top > 0, !blank(top - 1), !stops.contains(top - 1) { top -= 1 }
         while !stops.contains(bottom), bottom + 1 < rows.count, !blank(bottom + 1), !marker(bottom + 1), !stops.contains(bottom + 1) { bottom += 1 }
+        func hue(_ i: Int) -> Attribute.Color? { let c = colours(i); return c.count == 1 && isHue(c[0]) ? c[0] : nil }
+        let held = hue(row)
+        var first = row, last = row
+        if held != nil {
+            while first > top, hue(first - 1) == held { first -= 1 }
+            while last < bottom, hue(last + 1) == held { last += 1 }
+        }
+        // Commands on rows right under each other, all in the hue: each is its own, as on the Mac.
+        func bang(_ i: Int) -> Bool { let s = rows[i].drop(while: \.isWhitespace); return s.hasPrefix("! ") || s.hasPrefix("$ ") }
+        let runsOn = (first > top && colours(first - 1).last == held) || (last < bottom && colours(last + 1).first == held)
+        if held != nil, !runsOn {
+            top = (first...row).last(where: bang) ?? first
+            bottom = (row..<last).first { bang($0 + 1) } ?? last
+        } else if let r = commandRows(rows, at: row, in: top...bottom, cols: cols, widths: widths),
+                  hue(r.lowerBound) == nil || hue(r.lowerBound) == held {   // prose under a coloured command is not its wrap
+            (top, bottom) = (r.lowerBound, r.upperBound)
+        }
         var block = Array(rows[top...bottom])
         let head = block[0]
-        if let i = head.firstIndex(where: { !$0.isWhitespace }), "⏺●⎿│".contains(head[i]) {
+        if let i = head.firstIndex(where: { !$0.isWhitespace }), headMarkers.contains(head[i]) {
             let next = head.index(after: i)
             let end = next < head.endIndex && head[next] == " " ? head.index(after: next) : next
             block[0].replaceSubrange(i..<end, with: String(repeating: " ", count: head.distance(from: i, to: end)))

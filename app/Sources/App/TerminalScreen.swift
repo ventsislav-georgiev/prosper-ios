@@ -1210,7 +1210,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         // (isWrapped: a shell line typed past the edge) is appended to the row above with no
         // glue: that wrap falls at any column, mid-word too, so oneLine's word-wrap rule
         // must never see it as a row break (QA #287).
-        var rows: [String] = []
+        var rows: [String] = [], starts: [Int] = []   // starts: each merged row's first buffer line
         // #977: a shell's prompt rows (OSC 133 marks them, or they start with the learned prompt).
         var marked: Set<Int> = [], learned: [Int: String] = [:]
         let shell = !term.isCurrentBufferAlternate
@@ -1223,6 +1223,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
                 if shell, l.count > 0, case .prompt = l[0].semanticContent { marked.insert(rows.count) }
                 if shell, let pr = shellPrompts.filter(s.hasPrefix).max(by: { $0.count < $1.count }) { learned[rows.count] = pr }
                 rows.append(s)
+                starts.append(i)
             }
             if i - term.buffer.totalLinesTrimmed == touched { line = rows.count - 1 }
             i += 1
@@ -1236,7 +1237,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             && (learned[r] == shellPrompt || learned[r + 1] == shellPrompt || marked.contains(r + 1)) })
         // ponytail: in vim/less, whose `~` rows and status line are never blank, a hold
         // joins the whole paragraph under the finger; detect those apps if that bites.
-        let block = TerminalMath.commandBlock(rows, at: line, stops: stops)
+        let block = TerminalMath.commandBlock(rows, at: line, stops: stops, cols: term.cols, widths: wrapWidths) {
+            Self.textColours(term, from: starts[$0])
+        }
         let text = stops.contains(line) ? shellLine(touched + term.buffer.totalLinesTrimmed, prompt: learned[line])
             : TerminalMath.oneLine(block.joined(separator: "\n"), cols: term.cols, widths: wrapWidths)
         guard !text.isEmpty else { return }
@@ -1254,6 +1257,24 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         l.translateToString(trimRight: true, skipNullCellsFollowingWide: true) {
             if case .prompt = $0.semanticContent { return " " } else { return $0.getCharacter() }
         }.replacingOccurrences(of: "\0", with: " ")
+    }
+
+    /// #2833: the text colours of the line at `row` and its soft-wrapped rest, in order, repeats
+    /// collapsed: one entry is a line drawn whole in it. Blanks and a head marker don't count.
+    private static func textColours(_ term: Terminal, from row: Int) -> [Attribute.Color] {
+        var out: [Attribute.Color] = [], atStart = true
+        var i = row
+        while let l = term.getScrollInvariantLine(row: i), i == row || l.isWrapped {
+            for c in 0..<l.count {
+                let ch = l[c].getCharacter()
+                if ch == "\0" || ch.isWhitespace { continue }
+                defer { atStart = false }
+                if atStart, TerminalMath.headMarkers.contains(ch) { continue }
+                if out.last != l[c].attribute.fg { out.append(l[c].attribute.fg) }
+            }
+            i += 1
+        }
+        return out
     }
 
     /// A pill under the nav bar that fades out by itself.

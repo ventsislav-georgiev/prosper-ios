@@ -1,4 +1,5 @@
 import XCTest
+import SwiftTerm
 @testable import Prosper
 
 final class TerminalMathTests: XCTestCase {
@@ -578,6 +579,105 @@ final class TerminalMathTests: XCTestCase {
         XCTAssertEqual(TerminalMath.commandBlock(claude, at: 99), [])
         XCTAssertEqual(TerminalMath.commandBlock(claude, at: -1), [])
         XCTAssertEqual(TerminalMath.commandBlock([], at: 0), [])
+    }
+
+    // MARK: commandBlock — a command with no blank rows around it (#2833)
+
+    private let lavender = Attribute.Color.trueColor(red: 177, green: 185, blue: 249)
+    private let white = Attribute.Color.trueColor(red: 255, green: 255, blue: 255)
+
+    /// A row whole in the held row's hue takes only its neighbours whole in it too; prose
+    /// rows, two commands in one block and the block's first and last rows alike.
+    func testCommandBlockTakesTheRowsWholeInTheHeldHue() {
+        let rows = ["Run", "cmd a", "  b", "then", "cmd c"]
+        let c = [[white], [lavender], [lavender], [.defaultColor, white], [lavender]]
+        let block = { TerminalMath.commandBlock(rows, at: $0) { c[$0] } }
+        XCTAssertEqual(block(1), ["cmd a", "  b"])
+        XCTAssertEqual(block(2), ["cmd a", "  b"])
+        XCTAssertEqual(block(4), ["cmd c"])
+        XCTAssertEqual(block(0), rows)
+        XCTAssertEqual(block(3), rows)
+        // the limits stay: a blank row and a head marker end a run of one hue
+        XCTAssertEqual(TerminalMath.commandBlock(["a", "", "b", "● c", "d"], at: 2) { _ in [self.lavender] }, ["b"])
+        XCTAssertEqual(TerminalMath.commandBlock(["a", "", "b", "● c", "d"], at: 4) { _ in [self.lavender] }, ["  c", "d"])
+    }
+
+    /// "! " commands on rows right under each other, in one hue: only the held one, with its wrap.
+    func testCommandBlockSplitsCommandsOfOneHue() {
+        let rows = ["Run", "  ! cmd a", "  ! cmd b", "  wrapped", "  $ cmd c", "then"]
+        let block = { TerminalMath.commandBlock(rows, at: $0) { (1...4).contains($0) ? [self.lavender] : [self.white] } }
+        XCTAssertEqual(block(1), ["  ! cmd a"])
+        for row in [2, 3] { XCTAssertEqual(block(row), ["  ! cmd b", "  wrapped"], "row \(row)") }
+        XCTAssertEqual(block(4), ["  $ cmd c"])
+    }
+
+    /// The hue running on into the prose above or below is a link or inline code: the whole block.
+    func testCommandBlockKeepsProseWhoseHueRunsOn() {
+        let rows = ["see", "link", "end"]
+        for c in [[[white, lavender], [lavender], [white]], [[white], [lavender], [lavender, white]]] {
+            XCTAssertEqual(TerminalMath.commandBlock(rows, at: 1) { c[$0] }, rows)
+        }
+        // the hue elsewhere in those rows is unrelated
+        let c = [[lavender, white], [lavender], [white, lavender]]
+        XCTAssertEqual(TerminalMath.commandBlock(rows, at: 1) { c[$0] }, ["link"])
+    }
+
+    func testOnlyARealHueMarksCode() {
+        for c: Attribute.Color in [lavender, .ansi256(code: 1), .ansi256(code: 12), .ansi256(code: 17), .ansi256(code: 153), .ansi256(code: 230)] {
+            XCTAssertTrue(TerminalMath.isHue(c), "\(c)")
+        }
+        let greys: [UInt8] = [0, 7, 8, 15, 16, 59, 102, 145, 188, 231, 232, 244, 255]
+        for c in [.defaultColor, .defaultInvertedColor, white, .trueColor(red: 0, green: 0, blue: 0), .trueColor(red: 153, green: 153, blue: 153),
+                  .trueColor(red: 248, green: 248, blue: 242)] + greys.map({ Attribute.Color.ansi256(code: $0) }) {
+            XCTAssertFalse(TerminalMath.isHue(c), "\(c)")
+        }
+    }
+
+    /// No colour to tell by: a "! " or "$ " row and its real wraps (the Mac's testOnlyARealWrapJoins).
+    func testCommandBlockWithoutColoursTakesTheBangRowAndItsWraps() {
+        let list = ["  1.", "  ! gh workflow disable release.yml", "  2.", "  $ echo yes", "  3."]
+        XCTAssertEqual(TerminalMath.commandBlock(list, at: 1, cols: 60), [list[1]])
+        XCTAssertEqual(TerminalMath.commandBlock(list, at: 3, cols: 60), [list[3]])
+        for row in [0, 2, 4] { XCTAssertEqual(TerminalMath.commandBlock(list, at: row, cols: 60), list, "row \(row)") }
+
+        let wrap = ["  Run this:", "  ! gcloud run deploy api --project=demo", "  --region=eu", "  2. Then sign in."]
+        for row in [1, 2] { XCTAssertEqual(TerminalMath.commandBlock(wrap, at: row, cols: 45), Array(wrap[1...2]), "row \(row)") }
+        for row in [0, 3] { XCTAssertEqual(TerminalMath.commandBlock(wrap, at: row, cols: 45), wrap, "row \(row)") }
+        // the edge: at 53 columns " --region=eu" would have fit Claude Code's box, at 52 not
+        XCTAssertEqual(TerminalMath.commandBlock(wrap, at: 1, cols: 53), [wrap[1]])
+        XCTAssertEqual(TerminalMath.commandBlock(wrap, at: 1, cols: 52), Array(wrap[1...2]))
+        // drawn at 45 before a rotation to 90; a width some row exceeds is not the one
+        XCTAssertEqual(TerminalMath.commandBlock(wrap, at: 1, cols: 90, widths: [45]), Array(wrap[1...2]))
+        let wide = ["  " + String(repeating: "w", count: 48)] + wrap[1...]
+        XCTAssertEqual(TerminalMath.commandBlock(wide, at: 1, cols: 90, widths: [45]), [wrap[1]])
+
+        let slash = ["● ! docker run \\", "    -it ubuntu", "  Then exit."]
+        XCTAssertEqual(TerminalMath.commandBlock(slash, at: 1, cols: 60), ["  ! docker run \\", "    -it ubuntu"])
+        // two commands: the second starts its own even where the first filled its row
+        let two = ["  ! echo aaaaaaaaaaaa", "  ! echo b"]
+        XCTAssertEqual(TerminalMath.commandBlock(two, at: 0, cols: 22), [two[0]])
+        // a line the terminal soft-wrapped at 20: its last screen row is short
+        let soft = ["  ! echo " + String(repeating: "a", count: 16), "  2. Next"]
+        XCTAssertEqual(TerminalMath.commandBlock(soft, at: 0, cols: 20), [soft[0]])
+        // less indented, and a shell's own "$ " at column 0: output, not a wrap
+        XCTAssertEqual(TerminalMath.commandBlock(["    ! echo aaaaaaaaa", "  bbbb"], at: 0, cols: 21), ["    ! echo aaaaaaaaa"])
+        XCTAssertEqual(TerminalMath.commandBlock(["$ echo aaaaaaaaaaaaa", "  bbbb"], at: 0, cols: 21), ["$ echo aaaaaaaaaaaaa"])
+    }
+
+    /// The captured wraps are whole with the width known, too.
+    func testCommandBlockWithTheWidthTakesTheCapturedWrapsWhole() {
+        for row in 0...4 { XCTAssertEqual(TerminalMath.commandBlock(capture, at: row, cols: 107), Array(capture[0...4]), "row \(row)") }
+        for row in 11...14 { XCTAssertEqual(TerminalMath.commandBlock(capture, at: row, cols: 107), Array(capture[11...14]), "row \(row)") }
+    }
+
+    /// A command 3 columns short of the edge, then prose whose first word would not have fit:
+    /// only the colour tells (the Mac's #2393). Held on the prose, the whole block.
+    func testCommandBlockColourTellsProseFromAWrap() {
+        let rows = ["  ! echo aaaaaaaa", "  Afterwards sign in.", "  Done."]
+        let c = [[lavender], [white], [white]]
+        XCTAssertEqual(TerminalMath.commandBlock(rows, at: 0, cols: 20) { c[$0] }, [rows[0]])
+        XCTAssertEqual(TerminalMath.commandBlock(rows, at: 1, cols: 20) { c[$0] }, rows)
+        XCTAssertEqual(TerminalMath.commandBlock(rows, at: 0, cols: 20), Array(rows[0...1]), "no colours: read as a wrap")
     }
 
     // MARK: modified — the shortcut bar's sticky modifiers

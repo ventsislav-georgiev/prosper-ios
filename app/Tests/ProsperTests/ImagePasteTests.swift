@@ -1579,6 +1579,115 @@ final class ImagePasteTests: XCTestCase {
                        "! for c in gke_example-ci_europe-west4-b_ci-primary gke_example-system_europe-west1-b_ci-primary; do kubectl --context $c -n web-frontend-controller rollout restart deploy/web-frontend-controller; done")
     }
 
+    // MARK: a command with no blank rows around it (#2833)
+
+    private let code = "\u{1b}[38;2;177;185;249m", plain = "\u{1b}[0m"
+
+    /// A terminal `cols` wide on a private pasteboard; `hold` copies at a row and returns what landed.
+    private func holdTerminal(cols: Int) async throws -> (vc: TerminalHostVC, tv: TerminalView, hold: (Int) -> String?) {
+        let (vc, _) = try await makeVC()
+        let pb = try XCTUnwrap(UIPasteboard(name: .init("prosper.test.\(UUID())"), create: true))
+        addTeardownBlock { UIPasteboard.remove(withName: pb.name) }
+        vc.pasteboard = pb
+        let (_, tv) = try barAndTerminal(vc)
+        for _ in 0..<5 where tv.getTerminal().cols != cols {
+            vc.view.frame.size.width += CGFloat(cols - tv.getTerminal().cols) * tv.caretFrame.width
+            vc.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(tv.getTerminal().cols, cols, "precondition: the width the rows were drawn at")
+        return (vc, tv, { row in
+            pb.string = "none"
+            vc.copyLine(at: self.rowPoint(tv, row))
+            return pb.string
+        })
+    }
+
+    /// The reported screen: Claude Code fullscreen, numbered steps with two wrapped commands
+    /// in its code colour and no blank rows. A hold on a command copies it alone.
+    func testLongPressCopiesOnlyTheColouredCommandInsideProse() async throws {
+        for (screen, prose) in [("\u{1b}[?1049h", plain), ("\u{1b}[?1049h", "\u{1b}[38;2;255;255;255m"), ("", plain)] {
+            let (_, tv, hold) = try await holdTerminal(cols: 64)
+            let path = "~/.config/prosper/kits/io.github.example.prosper-agentkit/b"
+            let rows = [
+                prose + "  1. \u{1b}[1mRun this\u{1b}[22m:",
+                code + "  ! " + path,
+                code + "  in/autologin \u{1b}[1m--setup\u{1b}[22m",
+                prose + "  2. Sign in: use your work account in the window that opens,",
+                prose + "     including the 2-step check.",
+                prose + "  3. Log in right away, because it can take up to 30 minutes:",
+                code + "  ! " + path,
+                code + "  in/autologin --login aws",
+                prose + "     This only works weekdays 08:00 to 20:00.",
+            ]
+            tv.feed(text: screen + "\u{1b}[H\u{1b}[2J" + rows.map { $0 + plain }.joined(separator: "\r\n"))
+            let bin = "! ~/.config/prosper/kits/io.github.example.prosper-agentkit/bin/autologin "
+            for row in [1, 2] { XCTAssertEqual(hold(row), bin + "--setup", "row \(row)") }
+            for row in [6, 7] { XCTAssertEqual(hold(row), bin + "--login aws", "row \(row)") }
+            let all = "1. Run this: " + bin + "--setup 2. Sign in: use your work account in the window that opens, "
+                + "including the 2-step check. 3. Log in right away, because it can take up to 30 minutes: "
+                + bin + "--login aws This only works weekdays 08:00 to 20:00."
+            for row in [0, 3, 4, 5, 8] { XCTAssertEqual(hold(row), all, "prose row \(row)") }
+        }
+    }
+
+    /// A link that wraps through prose fills its middle row in one hue, yet is no command.
+    func testLongPressOnAWrappedLinkInProseCopiesTheParagraph() async throws {
+        let (_, tv, hold) = try await holdTerminal(cols: 60)
+        let blue = "\u{1b}[34m"
+        tv.feed(text: "\u{1b}[?1049h\u{1b}[H\u{1b}[2J" + [
+            "  The steps are in " + blue + "the long guide on" + plain,
+            blue + "  signing in to the example" + plain,
+            blue + "  service" + plain + " and its notes.",
+        ].joined(separator: "\r\n"))
+        for row in 0...2 {
+            XCTAssertEqual(hold(row), "The steps are in the long guide on signing in to the example service and its notes.", "row \(row)")
+        }
+    }
+
+    /// The command as the block's first row, under a ● in another colour, and as its last, where
+    /// the terminal itself wraps it: a hold on either screen row takes the whole line.
+    func testLongPressOnAColouredCommandAtTheBlocksEnds() async throws {
+        let (_, tv, hold) = try await holdTerminal(cols: 50)
+        let long = "make " + String(repeating: "x", count: 60) + " end"
+        tv.feed(text: "\u{1b}[H\u{1b}[2J" + [
+            "\u{1b}[32m● " + code + "make first" + plain,
+            "  Then run this one:",
+            code + long + plain,
+        ].joined(separator: "\r\n"))
+        XCTAssertEqual(tv.getTerminal().getLine(row: 3)?.isWrapped, true, "precondition: the last command soft-wraps")
+        XCTAssertEqual(hold(0), "make first")
+        for row in [2, 3] { XCTAssertEqual(hold(row), long, "row \(row)") }
+        XCTAssertEqual(hold(1), "make first Then run this one: " + long)
+    }
+
+    /// A line whose first screen row is all in the hue but whose soft-wrapped rest is not is prose.
+    func testLongPressReadsTheColourOfTheWholeSoftWrappedLine() async throws {
+        let (_, tv, hold) = try await holdTerminal(cols: 50)
+        let name = String(repeating: "x", count: 50)
+        tv.feed(text: "\u{1b}[H\u{1b}[2JFirst\r\n" + code + name + plain + " is slow.\r\nLast")
+        for row in 0...3 { XCTAssertEqual(hold(row), "First " + name + " is slow. Last", "row \(row)") }
+    }
+
+    /// No colours: a "! " row that ran to the edge takes its wrap and leaves the steps around it.
+    func testLongPressOnAnUncolouredBangCommandInsideProse() async throws {
+        for screen in ["\u{1b}[?1049h", ""] {
+            let (vc, tv, hold) = try await holdTerminal(cols: 45)
+            tv.feed(text: screen + "\u{1b}[H\u{1b}[2J" + ["  1. Run this:", "  ! gcloud run deploy api --project=demo", "  --region=eu", "  2. Sign in."]
+                .joined(separator: "\r\n"))
+            let command = "! gcloud run deploy api --project=demo --region=eu"
+            for row in [1, 2] { XCTAssertEqual(hold(row), command, "row \(row)") }
+            guard screen.isEmpty else { continue }
+            // the normal screen keeps rows as they were drawn: held after a rotation to a wider one
+            vc.view.frame.size.width = 800
+            vc.view.layoutIfNeeded()
+            XCTAssertGreaterThan(tv.getTerminal().cols, 60, "precondition: the wrap would have fit")
+            let row = try XCTUnwrap((0..<tv.getTerminal().rows).first {
+                tv.getTerminal().getLine(row: $0)?.translateToString(trimRight: true).hasPrefix("  ! gcloud") == true
+            })
+            XCTAssertEqual(hold(row), command, "after the rotation")
+        }
+    }
+
     /// SwiftTerm's own soft wrap (a shell line typed past the right edge, `isWrapped`)
     /// splits at any column, mid-word too: a hold on either row gives back exactly what
     /// was typed — no space inside "hello" or the URL, the one space kept when the wrap
