@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import Network
 @testable import Prosper
@@ -358,5 +359,279 @@ final class GateRefusalTests: XCTestCase {
                 XCTAssertEqual(m, "history is off")
             }
         }
+    }
+}
+
+/// #2944: `connect` refuses a connection that does not go through Tailscale. No simulator has a tunnel, so
+/// loopback, allowed there for the fakes, is refused here (`allowsLoopback` off).
+@MainActor
+final class TailnetRuleTests: XCTestCase {
+    override func setUp() async throws { ProsperTransport.allowsLoopback = false }
+    override func tearDown() async throws { ProsperTransport.allowsLoopback = true }
+
+    /// A loopback Mac: `reply` answers whatever it is sent, on a connection it can also drop.
+    private final class Mac {
+        let listener: NWListener
+        let wire = Wire(), accepted = Box(0), ended = Box(0), open = Box<NWConnection?>(nil)
+        var transport: ProsperTransport {
+            let t = ProsperTransport(host: "127.0.0.1", port: listener.port!.rawValue)
+            t.watchSilence = 2   // a request that does go through ends
+            t.replyDeadline = 2
+            return t
+        }
+
+        init(_ reply: Data) throws {
+            let wire = wire, accepted = accepted, ended = ended, open = open
+            listener = try loopbackServer { c in
+                accepted.v += 1
+                open.v = c
+                var answered = false
+                func read() {
+                    c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, err in
+                        if let d {
+                            wire.bytes.append(d)
+                            if !answered { c.send(content: reply, completion: .idempotent) }
+                            answered = true
+                        }
+                        if done || err != nil { ended.v += 1 } else { read() }
+                    }
+                }
+                read()
+            }
+        }
+    }
+
+    private func until(_ what: String, _ ok: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(5)
+        while !ok() {
+            if Date() > end { return XCTFail("timed out waiting for: \(what)") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private func mac(_ type: UInt8 = 0x11, _ payload: String = "[]") async throws -> Mac {
+        let mac = try Mac(FrameCodec.encode(type, Data(payload.utf8)))
+        try await until("listening") { (mac.listener.port?.rawValue ?? 0) != 0 }
+        return mac
+    }
+
+    func testEveryRequestIsRefusedAndSendsNothing() async throws {
+        let mac = try await mac()
+        defer { mac.listener.cancel() }
+        let clip = ClipboardUpload(id: UUID(), date: Date(), data: Data("secret".utf8), kind: "text", live: true)
+        let requests: [(String, (ProsperTransport) async throws -> Void)] = [
+            ("list", { _ = try await $0.listSessions() }),
+            ("kill", { try await $0.kill(name: "a") }),
+            ("attach", { _ = try await $0.attach(name: "a", cols: 80, rows: 24) }),
+            ("create", { _ = try await $0.create(name: "a", command: ["ls"], cols: 80, rows: 24, group: nil) }),
+            ("clip push", { _ = try await $0.clipboardUpload(clip) }),
+            ("clip pull", { _ = try await $0.clipboardItem(id: "a", max: 9, maxSide: nil) }),
+            ("handshake", { _ = try await $0.machineInfo() }),
+            ("ctl", { _ = try await $0.ctl(argv: ["ls"]) }),
+            ("ctl stream", { for try await _ in $0.ctlStream(argv: ["ls"]) {} }),
+            ("chat", { for try await _ in $0.chat([]) {} }),
+            ("watch", { for try await _ in $0.watch(device: "d") {} }),
+        ]
+        for (name, request) in requests {
+            do {
+                try await request(mac.transport)
+                XCTFail("\(name) went through")
+            } catch {
+                guard case TransportError.notTailscale(.ownOutside) = error else { XCTFail("\(name): \(error)"); continue }
+            }
+        }
+        try await until("each closed by connect") { mac.ended.v == requests.count }
+        XCTAssertEqual(mac.ended.v, requests.count)
+        XCTAssertEqual(mac.accepted.v, requests.count)
+        XCTAssertEqual(mac.wire.bytes, Data(), "not one byte")
+    }
+
+    /// The simulator's exception needs loopback on both sides.
+    func testOnlyBothSidesOnLoopbackAreLoopback() {
+        func end(_ s: String) -> NWEndpoint {
+            .hostPort(host: s.contains(":") ? .ipv6(IPv6Address(s)!) : .ipv4(IPv4Address(s)!), port: 1)
+        }
+        for (own, peer, want) in [("127.0.0.1", "127.0.0.1", true), ("127.0.0.1", "127.9.9.9", true), ("::1", "::1", true),
+                                  ("::ffff:127.0.0.1", "::1", true), ("127.0.0.1", "192.168.1.5", false), ("192.168.1.5", "127.0.0.1", false),
+                                  ("::1", "::2", false), ("fe80::1", "::1", false), ("128.0.0.1", "128.0.0.1", false)] {
+            let path = TailnetPath(local: end(own), remote: end(peer), interfaces: [])
+            XCTAssertEqual(path.isLoopback, want, "\(own) \(peer)")
+            ProsperTransport.allowsLoopback = true
+            XCTAssertEqual(ProsperTransport.refusal(path), want ? nil : .ownOutside, "\(own) \(peer)")
+            ProsperTransport.allowsLoopback = false
+            XCTAssertEqual(ProsperTransport.refusal(path), .ownOutside, "\(own) \(peer), with the exception off")
+        }
+        XCTAssertFalse(TailnetPath(local: nil, remote: nil, interfaces: []).isLoopback)
+        XCTAssertFalse(TailnetPath(local: end("::1"), remote: nil, interfaces: []).isLoopback)
+    }
+
+    func testTheWalkGoesOnToAGoodAddress() async throws {
+        let bad = try await mac(), good = try await mac()
+        defer { bad.listener.cancel(); good.listener.cancel() }
+        let (_, addr) = try await connectFirst(["bad", "good"]) { addr -> [DchSession] in
+            await MainActor.run { ProsperTransport.allowsLoopback = addr == "good" }
+            return try await (addr == "good" ? good : bad).transport.listSessions()
+        }
+        XCTAssertEqual(addr, "good")
+        XCTAssertEqual(bad.accepted.v, 1)
+        XCTAssertEqual(bad.wire.bytes, Data())
+    }
+
+    /// No answer from a later address does not hide it; any other answer does.
+    func testWhichErrorIsShownWhenNoAddressWorks() async {
+        let off = TransportError.notTailscale(.ownOutside), silent = TransportError.hostUnreachable("timed out")
+        for (errors, want) in [([off, silent], off), ([silent, off], off), ([off, silent, silent], off), ([silent], silent),
+                               ([off, .server("off")], .server("off")), ([off, .notTailscale(.peerOutside)], .notTailscale(.peerOutside))] {
+            let left = Box(errors)
+            do {
+                _ = try await connectFirst(errors.map { _ in "a" }) { _ -> Int in throw left.v.removeFirst() }
+                XCTFail("no address works")
+            } catch { XCTAssertEqual("\(error)", "\(want)") }
+            XCTAssertEqual(left.v.count, 0, "every address was tried")
+        }
+    }
+
+    /// Tailscale off in the middle of a session: it goes on trying, and what was typed meanwhile arrives
+    /// once Tailscale is back.
+    func testASessionKeepsTryingAndKeepsWhatWasTyped() async throws {
+        let mac = try await mac(0x10, "$ ")
+        defer { mac.listener.cancel() }
+        ProsperTransport.allowsLoopback = true
+        let conn = SessionConnection(transport: mac.transport, session: DchSession(name: "t", alias: nil))
+        defer { conn.close() }
+        let shown = Box(0)
+        conn.onBytes = { _ in shown.v += 1 }
+        conn.start(cols: 80, rows: 24)
+        try await until("live") { shown.v == 1 && conn.state == .connected }
+
+        ProsperTransport.allowsLoopback = false
+        mac.open.v?.cancel()
+        try await until("dropped") { conn.state != .connected }
+        let before = mac.wire.bytes
+        conn.send(Array("ls".utf8)[...])
+        try await until("two refused attempts") { mac.accepted.v >= 3 }
+        if case .failed(let why) = conn.state { XCTFail("gave up: \(why)") }
+        XCTAssertEqual(conn.queuedByteCount, 2)
+        XCTAssertEqual(mac.wire.bytes, before, "nothing sent on a refused connection")
+
+        ProsperTransport.allowsLoopback = true
+        try await until("typed text arrives") { mac.wire.input == [Array("ls".utf8)] }
+        XCTAssertEqual(conn.state, .connected)
+    }
+
+    /// The list's stream opens again by itself too.
+    func testTheWatchComesBack() async throws {
+        let mac = try await mac()
+        defer { mac.listener.cancel() }
+        SessionWatch.reopen = 0.05
+        defer { SessionWatch.reopen = 1 }
+        let lists = Box(0)
+        let run = Task { await SessionWatch.run(mac.transport, device: "d") { _ in lists.v += 1 } }
+        try await until("two refused attempts") { mac.accepted.v >= 2 }
+        XCTAssertEqual(mac.wire.bytes, Data())
+        ProsperTransport.allowsLoopback = true
+        try await until("a list") { lists.v == 1 }
+        run.cancel()
+        let polls = await run.value
+        XCTAssertFalse(polls, "not handed to the poll as a refusal")
+    }
+
+    func testWhatIsShown() async throws {
+        let phone = "Can't reach Studio. Turn on Tailscale on this device. If it is on, use the Tailscale address of Studio."
+        let address = "Can't reach Studio. Its address is not a Tailscale address, so Prosper does not connect to it."
+        for (why, line, short) in [(.ownUnreadable, phone, "Turn on Tailscale"), (.ownOutside, phone, "Turn on Tailscale"),
+                                   (.notOnTunnel, phone, "Turn on Tailscale"), (.peerUnreadable, address, "Not a Tailscale address"),
+                                   (.peerOutside, address, "Not a Tailscale address")] as [(TailnetPath.Refusal, String, String)] {
+            let e = TransportError.notTailscale(why)
+            XCTAssertEqual(TransportError.message(e, host: "Studio"), line)
+            XCTAssertEqual(e.localizedDescription, line.replacingOccurrences(of: "Studio", with: "this host"))
+            XCTAssertEqual(why.short, short)
+            XCTAssertFalse(e.isRefusal)
+            XCTAssertTrue(e.isDown, "the list's poll dials again")
+            XCTAssertNil(SessionListView.retryWait(e))
+            for server in [nil, "prosper", "dch"] { XCTAssertFalse(SessionListView.offersWake(e, server: server), "waking changes nothing") }
+        }
+        let silent = TransportError.hostUnreachable("timed out")
+        XCTAssertTrue(silent.isDown)
+        XCTAssertTrue(SessionListView.offersWake(silent, server: nil))
+        XCTAssertTrue(SessionListView.offersWake(silent, server: "prosper"))
+        XCTAssertFalse(SessionListView.offersWake(silent, server: "dch"), "a dch host has no wake")
+        for e in [TransportError.server("no"), .refused(code: "denied", message: "no"), .protocolError("x"), .notConnected] {
+            XCTAssertFalse(e.isDown, "\(e)")
+            XCTAssertFalse(SessionListView.offersWake(e, server: nil), "\(e)")
+        }
+
+        let mac = try await mac()
+        defer { mac.listener.cancel() }
+        let port = mac.listener.port!.rawValue
+        do {
+            _ = try await CommandsSession.reach(["127.0.0.1"]) { ProsperTransport(host: $0, port: port) }()
+            XCTFail("refused")
+        } catch { XCTAssertEqual(error.localizedDescription, "Turn on Tailscale", "the keyboard's line") }
+    }
+
+    /// The session list as a person sees it: the Wake card for a Mac that says nothing, the plain line alone
+    /// when Tailscale is off.
+    func testTheListShowsNoWakeCard() async throws {
+        // SwiftUI builds its accessibility nodes only for an assistive client (as in ContextBarTests).
+        let sym = try XCTUnwrap(dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled"))
+        let automation = unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
+        automation(true)
+        defer { automation(false) }
+        func labels(_ o: NSObject, _ depth: Int = 0) -> [String] {
+            guard depth < 60 else { return [] }
+            var kids = (o.accessibilityElements as? [NSObject]) ?? []
+            let n = o.accessibilityElementCount()
+            if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
+            if let v = o as? UIView { kids += v.subviews }
+            return [o.accessibilityLabel].compactMap { $0 } + kids.flatMap { labels($0, depth + 1) }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let suite = "tailnet-rule-tests", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let wake = "Connect once while the Mac is awake to enable remote wake."
+        for (error, card) in [(TransportError.hostUnreachable("timed out"), true), (.notTailscale(.ownOutside), false), (.notTailscale(.peerOutside), false)] {
+            // No address: the list asks the transport it was given, so nothing is dialled.
+            let mac = Machine(name: "Studio", addresses: []), store = MachineStore(defaults: defaults)
+            store.machines = [mac]
+            let window = UIWindow(windowScene: scene)
+            defer { window.isHidden = true }
+            window.rootViewController = UIHostingController(rootView: NavigationStack {
+                SessionListView(transport: DownMac(error: error), title: "Studio", machine: mac, store: store,
+                                account: AccountStore(stored: .some(nil), channelDefaults: defaults))
+            })
+            window.makeKeyAndVisible()
+            let line = TransportError.message(error, host: "Studio")
+            try await until("the line for \(error)") { labels(window).contains { $0.contains(line) } }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(labels(window).contains(wake), card, "\(error)")
+        }
+    }
+
+    private final class DownMac: SessionTransport {
+        let error: TransportError
+        init(error: TransportError) { self.error = error }
+        func listSessions() async throws -> [DchSession] { throw error }
+        func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw error }
+        func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw error }
+        func kill(name: String) async throws {}
+        func rename(name: String, alias: String?) async throws {}
+    }
+
+    /// One place opens connections to a Mac, and the way round the rule has one caller.
+    func testNothingGoesRoundTheRule() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var opens: [String] = [], unguarded: [String] = []
+        for dir in ["Sources", "Keyboard", "KeyboardBulgarian", "Share", "Widgets", "SafariExtension"] {
+            for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(at: app.appendingPathComponent(dir), includingPropertiesForKeys: nil))
+            where url.pathExtension == "swift" {
+                let source = try String(contentsOf: url, encoding: .utf8)
+                func count(_ s: String) -> [String] { Array(repeating: url.lastPathComponent, count: source.components(separatedBy: s).count - 1) }
+                opens += count("NWConnection(") + count("NWConnectionGroup(") + count("NWConnection.init")
+                unguarded += count("connectUnguardedForSignInTrial(")
+            }
+        }
+        XCTAssertEqual(opens, ["ProsperTransport.swift"])
+        XCTAssertEqual(unguarded.sorted(), ["ProsperTransport.swift", "ProsperTransport.swift", "SignInTrial.swift"], "connect, its own line, the page")
     }
 }

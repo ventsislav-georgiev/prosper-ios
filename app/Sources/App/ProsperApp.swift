@@ -365,7 +365,7 @@ struct SessionListView: View {
     @State private var notice: String?             // agent refusal; unlike `error`, gates nothing
     @State private var loading = false             // connect/list round-trip in flight
     @State private var trying: String?             // address being dialed right now
-    @State private var unreachable: String?        // host-unreachable → offer Wake
+    @State private var unreachable: TransportError?   // `isDown`: the poll dials again; `offersWake`: the Wake card
     @State private var open: DchSession?          // programmatic push target
     @State private var connected = false           // the full refresh and its handshake ran here
     @State private var pollRound = 0               // bumped to list at once and poll fast again
@@ -471,10 +471,10 @@ struct SessionListView: View {
                     Text(connectLabel).foregroundStyle(.secondary)
                 }
             }
-            // Host unreachable + a real machine → the Wake gating/waking card; a dch host has no wake (#779).
-            if let msg = unreachable, let m = machine, liveMachine?.server != "dch" {
+            // Host unreachable + a real machine → the Wake gating/waking card.
+            if let e = unreachable, let m = machine, Self.offersWake(e, server: liveMachine?.server) {
                 Section {
-                    WakeFailedView(machine: m, message: msg, account: account, machines: store) { t, _ in
+                    WakeFailedView(machine: m, message: TransportError.message(e, host: title), account: account, machines: store) { t, _ in
                         transport = t
                         unreachable = nil
                         Task { await refresh() }
@@ -482,7 +482,7 @@ struct SessionListView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .listRowBackground(Color.clear)
                 }
-            } else if let line = error ?? notice ?? unreachable {
+            } else if let line = error ?? notice ?? unreachable.map({ TransportError.message($0, host: title) }) {
                 Text(line).foregroundStyle(.secondary)
             }
             if let line = running[""] {
@@ -876,10 +876,10 @@ struct SessionListView: View {
         } catch let e as TransportError {
             loading = false
             busyWait = Self.retryWait(e)
-            // Host-unreachable on a real machine → surface the Wake card; other errors
-            // (protocol/rejected) are plain text since waking won't help.
-            if case .hostUnreachable = e, machine != nil {
-                unreachable = TransportError.message(e, host: title)
+            // Down on a real machine → the poll dials again, under the Wake card where waking can
+            // help; other errors (protocol/rejected) are plain text and hold until a refresh.
+            if e.isDown, machine != nil {
+                unreachable = e
                 error = nil
             } else {
                 error = TransportError.message(e, host: title)
@@ -904,6 +904,13 @@ struct SessionListView: View {
             guard !Task.isCancelled else { return }
             if error != nil, !loading { await refresh() }   // not over a manual refresh still in flight
         }
+    }
+
+    /// The Wake card for `e`: not on a dch host, which has no wake (#779), nor for a Mac that Tailscale
+    /// does not reach (#2944): waking it changes nothing.
+    static func offersWake(_ e: TransportError, server: String?) -> Bool {
+        if case .hostUnreachable = e { return server != "dch" }
+        return false
     }
 
     /// #827: the wait before a refresh turned away "busy" (the host's connection limit) tries

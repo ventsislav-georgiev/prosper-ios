@@ -631,7 +631,7 @@ extension ProsperTransport {
         var check = PathCheck()
         let waiting = OSAllocatedUnfairLock<(why: String, path: String?)?>(initialState: nil)
         do {
-            let conn = try await connect(timeout: timeout) { error, path in
+            let conn = try await connectUnguardedForSignInTrial(timeout: timeout) { error, path in
                 let why = path?.unsatisfiedReason == .localNetworkDenied ? "iOS does not let Prosper use the local network" : "\(error)"
                 waiting.withLock { $0 = (why, path.map(PathCheck.interface)) }
             }

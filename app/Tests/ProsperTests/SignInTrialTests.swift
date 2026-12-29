@@ -790,6 +790,8 @@ final class SignInTrialTests: XCTestCase {
     }
 
     func testEveryAddressIsCheckedAndARefusedOneIsSentNothing() async throws {
+        ProsperTransport.allowsLoopback = false   // `connect` would refuse: the page must show the addresses all the same
+        defer { ProsperTransport.allowsLoopback = true }
         let got = Box(Data()), ended = Box(0)
         let l = try await mac(info, got, ended: ended)
         defer { l.cancel() }
@@ -818,7 +820,7 @@ final class SignInTrialTests: XCTestCase {
         XCTAssertEqual(got.v, ask)
     }
 
-    /// The rule guards no other connection yet.
+    /// In the simulator alone (`allowsLoopback`): the fake Macs of these tests and of QA.
     func testAnOrdinaryConnectionStillReachesLoopback() async throws {
         let got = Box(Data())
         let l = try await mac(info, got)

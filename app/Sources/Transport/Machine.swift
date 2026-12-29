@@ -43,7 +43,7 @@ struct WakeInfo: Codable, Equatable {
 }
 
 /// A saved machine (PLAN §3): a display name plus an ordered, priority-ranked list of
-/// addresses (any IP / domain / MagicDNS). Identity fields are filled opportunistically
+/// addresses (Tailscale IPs or names). Identity fields are filled opportunistically
 /// from the handshake and overwritten on every successful connect (not first-write-wins),
 /// so a re-keyed Mac self-heals.
 struct Machine: Codable, Identifiable, Equatable {
@@ -160,7 +160,8 @@ func isCancellation(_ error: Error) -> Bool {
 
 /// Try `addresses` in priority order, each with its own `timeout`; the first to answer
 /// wins (PLAN §3). `onTry` fires with each address as it is dialed, so the caller can
-/// show which one is being attempted. Throws the last error when every address fails.
+/// show which one is being attempted. Throws the last error when every address fails,
+/// but `notTailscale` over a later `hostUnreachable`.
 ///
 /// `probe` decides what "connected" means and is what the tests substitute; the shipping
 /// callers use `connectFirstTransport`, which probes with a real round-trip.
@@ -181,6 +182,8 @@ func connectFirst<T>(_ addresses: [String], timeout: TimeInterval = addressAttem
             if isCancellation(error) || (error as? TransportError)?.isRefusal == true { throw error }
             Logger(subsystem: "eu.illegible.prosper", category: "transport")
                 .error("\(addr, privacy: .public) failed: \(error, privacy: .public)")   // #801: the UI shows only the label
+            // #2944: a later address that says nothing does not hide that Tailscale is off.
+            if case TransportError.notTailscale = lastError, case TransportError.hostUnreachable = error { continue }
             lastError = error
         }
     }

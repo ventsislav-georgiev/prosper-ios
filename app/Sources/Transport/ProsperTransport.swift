@@ -7,8 +7,9 @@ import OSLog
 /// protocol (see the server's `DchFrame`). One TCP connection per operation:
 /// list/kill are request→response; attach/create return a live `ProsperStream`.
 ///
-/// Trust: Tailscale is the boundary. No tokens — the server only binds to its
-/// Tailscale address and re-checks the peer is on the tailnet.
+/// Trust: Tailscale is the boundary. No tokens — the server binds to its Tailscale
+/// address and re-checks the peer is on the tailnet, and `connect` refuses what does not
+/// go through Tailscale: a Mac's LAN address does not work (#2944).
 final class ProsperTransport: SessionTransport {
     private let host: String
     private let port: UInt16
@@ -691,8 +692,33 @@ final class ProsperTransport: SessionTransport {
         return tcp
     }
 
-    /// #2944: `onWaiting`, for the Sign-in Trial's check alone, is told why a connection is not ready yet.
-    func connect(timeout: TimeInterval = 6, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
+    /// #2944: every connection to a Mac. One that does not go through Tailscale is closed here, before
+    /// any caller can send on it.
+    func connect(timeout: TimeInterval = 6) async throws -> NWConnection {
+        let conn = try await connectUnguardedForSignInTrial(timeout: timeout)
+        guard let refusal = Self.refusal(TailnetPath(conn)) else { return conn }
+        conn.cancel()
+        Self.log.error("\(self.host, privacy: .public): refused: \(refusal.rawValue, privacy: .public)")
+        throw TransportError.notTailscale(refusal)
+    }
+
+    /// Why `path` may not be used. In the simulator alone, both sides on loopback may.
+    static func refusal(_ path: TailnetPath) -> TailnetPath.Refusal? {
+        #if targetEnvironment(simulator)
+        if allowsLoopback, path.isLoopback { return nil }
+        #endif
+        return path.refusal
+    }
+
+    #if targetEnvironment(simulator)
+    /// #2944: the fake Macs of the tests and QA are on this computer's loopback. Not in a device's build.
+    /// Off only in the tests of the rule.
+    static var allowsLoopback = true
+    #endif
+
+    /// #2944: without the Tailscale rule. For the Sign-in Trial's check alone, which shows what the rule says
+    /// of a connection; anything else calls `connect`. `onWaiting` is told why it is not ready yet.
+    func connectUnguardedForSignInTrial(timeout: TimeInterval, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: port)!,
                                 using: NWParameters(tls: nil, tcp: Self.tcpOptions()))
@@ -1022,7 +1048,7 @@ final class ProsperStream: TerminalStream {
 
 /// #2944: whether a connection that is ready goes through Tailscale, from what the connection itself
 /// uses: its own address, the interface that holds it, and the other side's address. What cannot be
-/// read is refused. The Sign-in Trial's check alone asks this yet; no other connection does.
+/// read is refused. `ProsperTransport.connect` asks this of every connection.
 struct TailnetPath {
     enum Refusal: String, CaseIterable {
         case ownUnreadable = "this device's own address cannot be read"
@@ -1030,6 +1056,11 @@ struct TailnetPath {
         case notOnTunnel = "this device's own address is not on a tunnel (utun)"
         case peerUnreadable = "the other side's address cannot be read"
         case peerOutside = "the other side's address is not a Tailscale address"
+
+        /// The other side's address is the reason, not this device.
+        var isPeers: Bool { self == .peerUnreadable || self == .peerOutside }
+        /// For one line in a keyboard's panel.
+        var short: String { isPeers ? "Not a Tailscale address" : "Turn on Tailscale" }
     }
 
     let own: NWEndpoint?
@@ -1062,6 +1093,16 @@ struct TailnetPath {
         let path = conn.currentPath
         self.init(local: path?.localEndpoint, remote: path?.remoteEndpoint, interfaces: Self.interfaces())
     }
+
+    #if targetEnvironment(simulator)
+    /// Both sides are 127.0.0.0/8 or ::1.
+    var isLoopback: Bool {
+        [own, peer].allSatisfy { end in
+            guard let b = end.flatMap(Self.bytes) else { return false }
+            return b.count == 4 ? b[0] == 127 : b == [UInt8](repeating: 0, count: 15) + [1]
+        }
+    }
+    #endif
 
     /// 100.64.0.0/10 or fd7a:115c:a1e0::/48.
     private static func isTailscale(_ b: [UInt8]) -> Bool {

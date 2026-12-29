@@ -198,6 +198,8 @@ extension CommandsSession {
                 }.0
             } catch TransportError.hostUnreachable(_) {
                 throw TransportError.server("Mac not reachable")
+            } catch TransportError.notTailscale(let why) {   // #2944
+                throw TransportError.server(why.short)
             }
         }
     }

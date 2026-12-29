@@ -410,6 +410,8 @@ enum TransportError: Error, LocalizedError {
     /// The host never answered, or dropped the request with no reply. The value is the reason,
     /// for the log only: the UI names the host by its label (`message(_:host:)`, #801).
     case hostUnreachable(String)
+    /// #2944: something answered, but not through Tailscale. It was sent nothing.
+    case notTailscale(TailnetPath.Refusal)
     case rejected(String)
     case protocolError(String)
     /// #590: the server's error 0x13 message, written to be shown as is.
@@ -426,10 +428,19 @@ enum TransportError: Error, LocalizedError {
         return false
     }
 
+    /// #2944: the host was not reached; the next address or a later try may reach it.
+    var isDown: Bool {
+        switch self {
+        case .hostUnreachable, .notTailscale: return true
+        default: return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .notConnected:            return "Not connected."
         case .hostUnreachable:         return Self.unreachable("this host")
+        case .notTailscale(let why):   return Self.notTailscale(why, "this host")
         case .rejected(let r):         return "Connection rejected: \(r)"
         case .protocolError(let m):    return "Protocol error: \(m)"
         case .server(let m):           return m
@@ -450,9 +461,18 @@ enum TransportError: Error, LocalizedError {
         "Can't reach \(label). Check Tailscale, and that Prosper or dch serve is running on it."
     }
 
+    /// #2944: `hostUnreachable`'s line for a connection that does not go through Tailscale. A LAN address
+    /// is refused for this device's own address, so with Tailscale on too: hence the second hint.
+    static func notTailscale(_ why: TailnetPath.Refusal, _ label: String) -> String {
+        why.isPeers
+            ? "Can't reach \(label). Its address is not a Tailscale address, so Prosper does not connect to it."
+            : "Can't reach \(label). Turn on Tailscale on this device. If it is on, use the Tailscale address of \(label)."
+    }
+
     /// What to show for `error` on the host the user calls `label`.
     static func message(_ error: Error, host label: String) -> String {
         if case TransportError.hostUnreachable = error { return unreachable(label) }
+        if case TransportError.notTailscale(let why) = error { return notTailscale(why, label) }
         return error.localizedDescription
     }
 }
