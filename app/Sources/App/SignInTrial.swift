@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Network
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -555,21 +556,38 @@ struct SignInTrialView: View {
     }
 }
 
-// MARK: - Tailscale-only connection
+// MARK: - Tailscale check
 
-/// #2936: what one connection to a saved address of a Mac gave (`ProsperTransport.checkPath`).
+/// #2944: what one connection to an address gave (`ProsperTransport.checkPath`), measured on the
+/// device before the rule guards the app's own connections.
 struct PathCheck {
-    var tunnelOnly: Bool
-    var connected = false
+    /// nil: the connection never got ready.
+    var tailnet: TailnetPath?
     var answered = false
     var reason: String?
     var seconds: TimeInterval = 0
     var interface: String?
 
-    var text: String {
-        let result = answered ? "Connected and answered" : connected ? "Connected, no answer" : "Not connected"
-        return [result + (reason.map { ": \($0)" } ?? ""), String(format: "%.2f s", seconds), interface]
-            .compactMap { $0 }.joined(separator: ", ")
+    var verdict: String {
+        guard let tailnet else { return "Not connected: \(reason ?? "no reason given")" }
+        return tailnet.refusal.map { "Refused: \($0.rawValue)" } ?? "Would connect"
+    }
+
+    /// The lines under the verdict.
+    var details: [String] {
+        var lines: [String] = []
+        if let tailnet {
+            if tailnet.refusal == nil { lines.append(answered ? "The Mac answered" : "No answer: \(reason ?? "no reason given")") }
+            lines.append("Own address: \(Self.address(tailnet.own))")
+            lines.append("On interface: \(tailnet.interfaces.isEmpty ? "none" : tailnet.interfaces.joined(separator: ", "))")
+            lines.append("Other side: \(Self.address(tailnet.peer))")
+        }
+        return lines + ["Path: \(interface ?? "unknown")", String(format: "Time: %.2f s", seconds)]
+    }
+
+    private static func address(_ endpoint: NWEndpoint?) -> String {
+        guard case .hostPort(let host, _)? = endpoint else { return endpoint.map { "\($0)" } ?? "not known" }
+        return "\(host)"
     }
 
     /// The types `path` uses and its first interface's name: "other (utun4)" for a tunnel.
@@ -580,45 +598,64 @@ struct PathCheck {
         return (used.isEmpty ? "unknown" : used) + (path.availableInterfaces.first.map { " (\($0.name))" } ?? "")
     }
 
-    /// Every saved address in order, first through a tunnel only, then again as the app connects.
+    /// Every saved address in order.
     @MainActor
     static func run(_ machines: [Machine], port: UInt16 = 8771, timeout: TimeInterval = 6,
                     each: (_ mac: String, _ address: String, PathCheck) -> Void) async {
-        for tunnelOnly in [true, false] {
-            for mac in machines {
-                for address in mac.addresses {
-                    let check = await ProsperTransport(host: address, port: port).checkPath(tunnelOnly: tunnelOnly, timeout: timeout)
-                    if Task.isCancelled { return }   // the page is gone
-                    each(mac.label, address, check)
-                }
+        for mac in machines {
+            for address in mac.addresses {
+                let check = await ProsperTransport(host: address, port: port).checkPath(timeout: timeout)
+                if Task.isCancelled { return }   // the page is gone
+                each(mac.label, address, check)
             }
         }
+    }
+
+    static let badTestAddress = "Type an IPv4 address and a port, like 192.168.1.20:9000."
+
+    /// "192.168.1.20:9000"; nil for anything else.
+    static func testAddress(_ typed: String) -> (host: String, port: UInt16)? {
+        let parts = typed.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: ":")
+        guard parts.count == 2, let ip = IPv4Address(parts[0]), let port = UInt16(parts[1]), port > 0,
+              ip.rawValue.map(String.init).joined(separator: ".") == parts[0], String(port) == parts[1] else { return nil }
+        return (parts[0], port)
     }
 }
 
 extension ProsperTransport {
-    /// #2936: one handshake over a connection of its own, for the Sign-in Trial page. Never throws:
-    /// a failure is the result.
-    func checkPath(tunnelOnly: Bool, timeout: TimeInterval = 6) async -> PathCheck {
+    /// #2944: one connection of its own for the Sign-in Trial page. The rule looks at it before anything
+    /// is sent: refused, it closes with nothing sent; else one handshake. Never throws: a failure is
+    /// the result. `judge` is settable for tests, which have no tunnel.
+    func checkPath(timeout: TimeInterval = 6, judge: (NWConnection) -> TailnetPath = { TailnetPath($0) }) async -> PathCheck {
         let start = Date()
-        var check = PathCheck(tunnelOnly: tunnelOnly)
+        var check = PathCheck()
+        let waiting = OSAllocatedUnfairLock<(why: String, path: String?)?>(initialState: nil)
         do {
-            let conn = try await connect(timeout: timeout, tunnelOnly: tunnelOnly)
-            defer { conn.cancel() }
-            check.connected = true
-            check.tunnelOnly = !(conn.parameters.prohibitedInterfaceTypes ?? []).isEmpty   // what it ran with, not what was asked
-            check.interface = conn.currentPath.map(PathCheck.interface)
-            conn.send(content: FrameCodec.encode(F.machineInfo, Self.machineInfoRequest), completion: .contentProcessed { _ in })
-            let (type, payload) = try await withDeadline(seconds: timeout) {
-                try await withTaskCancellationHandler { try await FrameCodec.readOne(from: conn) } onCancel: { conn.cancel() }
+            let conn = try await connect(timeout: timeout) { error, path in
+                let why = path?.unsatisfiedReason == .localNetworkDenied ? "iOS does not let Prosper use the local network" : "\(error)"
+                waiting.withLock { $0 = (why, path.map(PathCheck.interface)) }
             }
-            if type == F.error { throw Self.decodeError(payload) }
-            check.answered = type == F.machineInfoResp && Self.decodeMachineInfo(payload) != nil
-            if !check.answered { check.reason = "unreadable answer" }
+            defer { conn.cancel() }
+            check.interface = conn.currentPath.map(PathCheck.interface)
+            let tailnet = judge(conn)
+            check.tailnet = tailnet
+            if tailnet.refusal == nil {
+                conn.send(content: FrameCodec.encode(F.machineInfo, Self.machineInfoRequest), completion: .contentProcessed { _ in })
+                let (type, payload) = try await withDeadline(seconds: timeout) {
+                    try await withTaskCancellationHandler { try await FrameCodec.readOne(from: conn) } onCancel: { conn.cancel() }
+                }
+                if type == F.error { throw Self.decodeError(payload) }
+                check.answered = type == F.machineInfoResp && Self.decodeMachineInfo(payload) != nil
+                if !check.answered { check.reason = "unreadable answer" }
+            }
         } catch TransportError.hostUnreachable(let why) {
             check.reason = why
         } catch {
             check.reason = error.localizedDescription
+        }
+        if check.tailnet == nil, let last = waiting.withLock({ $0 }) {
+            check.reason = [check.reason, last.why].compactMap { $0 }.joined(separator: ", ")
+            check.interface = last.path
         }
         check.seconds = Date().timeIntervalSince(start)
         return check
@@ -629,31 +666,52 @@ private struct PathCheckSection: View {
     let machines: [Machine]
     @State private var results: [(mac: String, address: String, check: PathCheck)] = []
     @State private var task: Task<Void, Never>?
+    @State private var typed = ""
+    @State private var refused = false
 
     var body: some View {
         Section {
             Button(task == nil ? "Check" : "Checking…") {
-                results = []
-                task = Task {
-                    await PathCheck.run(machines) { results.append(($0, $1, $2)) }
-                    task = nil
-                }
+                start { await PathCheck.run(machines) { results.append(($0, $1, $2)) } }
             }
             .disabled(task != nil || machines.isEmpty)
+            TextField("Test address, host:port", text: $typed)
+                .keyboardType(.numbersAndPunctuation)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onChange(of: typed) { refused = false }
+            Button("Check Test Address") {
+                guard let (host, port) = PathCheck.testAddress(typed) else { refused = true; return }
+                start {
+                    let check = await ProsperTransport(host: host, port: port).checkPath()
+                    if !Task.isCancelled { results.append(("Test address", "\(host):\(port)", check)) }
+                }
+            }
+            .disabled(task != nil || typed.isEmpty)
+            if refused { Text(PathCheck.badTestAddress).foregroundStyle(.red) }
             ForEach(results.indices, id: \.self) { i in
                 let r = results[i]
                 VStack(alignment: .leading) {
-                    Text(r.check.tunnelOnly ? "Tailscale only" : "Any connection").font(.headline)
                     Text("\(r.mac), \(r.address)")
-                    Text(r.check.text).foregroundStyle(.secondary)
+                    Text(r.check.verdict).font(.headline)
+                    ForEach(r.check.details, id: \.self) { Text($0).foregroundStyle(.secondary) }
                 }
                 .accessibilityElement(children: .combine)
             }
         } header: {
-            Text("Tailscale-only Connection")
+            Text("Tailscale Check")
         } footer: {
-            Text(machines.isEmpty ? "Add a Mac first." : "Asks each saved Mac who it is, first with Wi-Fi, mobile data and cable refused, then as usual. Run it once with Tailscale on and once with it off.")
+            Text((machines.isEmpty ? "Add a Mac first. " : "") + "Opens a connection to each saved Mac and looks if it goes through Tailscale. Only then does it ask the Mac who it is; else it closes and sends nothing. The test address is for a listener outside Tailscale. If iOS asks about the local network, answer, then check again.")
         }
         .onDisappear { task?.cancel() }
+    }
+
+    private func start(_ work: @escaping @MainActor () async -> Void) {
+        results = []
+        refused = false
+        task = Task {
+            await work()
+            task = nil
+        }
     }
 }

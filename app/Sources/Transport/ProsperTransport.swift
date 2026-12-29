@@ -691,18 +691,11 @@ final class ProsperTransport: SessionTransport {
         return tcp
     }
 
-    /// What every connection to the Mac is made with. #2936: `tunnelOnly`, for the Sign-in Trial's check
-    /// alone, refuses Wi-Fi, mobile data and cable as the path, so only a tunnel (Tailscale) is left.
-    static func parameters(tunnelOnly: Bool = false) -> NWParameters {
-        let p = NWParameters(tls: nil, tcp: tcpOptions())
-        if tunnelOnly { p.prohibitedInterfaceTypes = [.wifi, .cellular, .wiredEthernet] }
-        return p
-    }
-
-    func connect(timeout: TimeInterval = 6, tunnelOnly: Bool = false) async throws -> NWConnection {
+    /// #2944: `onWaiting`, for the Sign-in Trial's check alone, is told why a connection is not ready yet.
+    func connect(timeout: TimeInterval = 6, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: port)!,
-                                using: Self.parameters(tunnelOnly: tunnelOnly))
+                                using: NWParameters(tls: nil, tcp: Self.tcpOptions()))
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let lock = NSLock()
             var resumed = false
@@ -718,13 +711,14 @@ final class ProsperTransport: SessionTransport {
                 }
                 return true
             }
-            conn.stateUpdateHandler = { state in
+            conn.stateUpdateHandler = { [weak conn] state in
                 switch state {
                 case .ready:         finish(.success(()))
                 case .failed(let e): finish(.failure(TransportError.hostUnreachable("\(e)")))
                                      Self.log.error("\(self.host, privacy: .public): connect failed: \(e, privacy: .public)")
                 case .cancelled:     finish(.failure(TransportError.notConnected))
-                default: break       // .waiting (no route to an unreachable host) sits here — the timeout below resolves it
+                case .waiting(let e): onWaiting?(e, conn?.currentPath)   // no route to an unreachable host: the timeout below resolves it
+                default: break
                 }
             }
             // Serial: ProsperStream's receive and send completions must not race.
@@ -1020,6 +1014,90 @@ final class ProsperStream: TerminalStream {
             lock.unlock()
             unsent.forEach { onUnsent?($0, true) }
             finish()
+        }
+    }
+}
+
+// MARK: - Tailscale rule
+
+/// #2944: whether a connection that is ready goes through Tailscale, from what the connection itself
+/// uses: its own address, the interface that holds it, and the other side's address. What cannot be
+/// read is refused. The Sign-in Trial's check alone asks this yet; no other connection does.
+struct TailnetPath {
+    enum Refusal: String, CaseIterable {
+        case ownUnreadable = "this device's own address cannot be read"
+        case ownOutside = "this device's own address is not a Tailscale address"
+        case notOnTunnel = "this device's own address is not on a tunnel (utun)"
+        case peerUnreadable = "the other side's address cannot be read"
+        case peerOutside = "the other side's address is not a Tailscale address"
+    }
+
+    let own: NWEndpoint?
+    let peer: NWEndpoint?
+    /// Every interface that holds the own address.
+    let interfaces: [String]
+    /// nil: goes through Tailscale.
+    let refusal: Refusal?
+
+    init(local: NWEndpoint?, remote: NWEndpoint?, interfaces list: [(name: String, address: [UInt8])]) {
+        own = local
+        peer = remote
+        let ownBytes = local.flatMap(Self.bytes), peerBytes = remote.flatMap(Self.bytes)
+        let holders = list.filter { Self.unmapped($0.address) == ownBytes }.map(\.name)
+        interfaces = holders
+        refusal = Self.judge(own: ownBytes, on: holders, peer: peerBytes)
+    }
+
+    private static func judge(own: [UInt8]?, on holders: [String], peer: [UInt8]?) -> Refusal? {
+        guard let own else { return .ownUnreadable }
+        guard isTailscale(own) else { return .ownOutside }
+        // Every holder: when Wi-Fi holds the tunnel's address too, the address no longer tells which one is used.
+        guard !holders.isEmpty, holders.allSatisfy({ $0.hasPrefix("utun") }) else { return .notOnTunnel }
+        guard let peer else { return .peerUnreadable }
+        return isTailscale(peer) ? nil : .peerOutside
+    }
+
+    /// Of a connection that is `.ready`, before anything is sent on it.
+    init(_ conn: NWConnection) {
+        let path = conn.currentPath
+        self.init(local: path?.localEndpoint, remote: path?.remoteEndpoint, interfaces: Self.interfaces())
+    }
+
+    /// 100.64.0.0/10 or fd7a:115c:a1e0::/48.
+    private static func isTailscale(_ b: [UInt8]) -> Bool {
+        b.count == 4 ? b[0] == 100 && b[1] & 0xc0 == 64 : b.starts(with: [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0])
+    }
+
+    /// The address without its scope; nil for a name or anything else that is no address.
+    private static func bytes(_ endpoint: NWEndpoint) -> [UInt8]? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let a): return [UInt8](a.rawValue)
+        case .ipv6(let a): return unmapped([UInt8](a.rawValue))
+        default: return nil
+        }
+    }
+
+    /// ::ffff:a.b.c.d is the IPv4 address in it.
+    private static func unmapped(_ b: [UInt8]) -> [UInt8] {
+        b.count == 16 && b.starts(with: [UInt8](repeating: 0, count: 10) + [0xff, 0xff]) ? Array(b[12...]) : b
+    }
+
+    /// Every address of this device with its interface's name; none when they cannot be read.
+    static func interfaces() -> [(name: String, address: [UInt8])] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return [] }
+        defer { freeifaddrs(head) }
+        return sequence(first: head) { $0.pointee.ifa_next }.compactMap { entry in
+            guard let address = entry.pointee.ifa_addr else { return nil }
+            let name = String(cString: entry.pointee.ifa_name)
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET:
+                return (name, address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } })
+            case AF_INET6:
+                return (name, address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) } })
+            default: return nil
+            }
         }
     }
 }

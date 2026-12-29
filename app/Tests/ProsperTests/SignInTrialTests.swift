@@ -4,7 +4,7 @@ import SwiftUI
 @testable import Prosper
 
 /// #2936: Settings › Sign-in Trial: the pasted address, the loopback listener over real sockets on
-/// free ports, the page's state with a fake sheet, and the Tailscale-only check. Never port 8250 or 8771.
+/// free ports, the page's state with a fake sheet, and the Tailscale check. Never port 8250 or 8771.
 /// Every secret in here has MARK in it, so any text can be checked for one.
 @MainActor
 final class SignInTrialTests: XCTestCase {
@@ -698,29 +698,81 @@ final class SignInTrialTests: XCTestCase {
         XCTAssertNil(LiveTarget(url: url))
     }
 
-    // MARK: Tailscale-only connection
+    // MARK: Tailscale check
 
-    func testOnlyTheOptionRefusesInterfaces() async throws {
-        XCTAssertEqual(ProsperTransport.parameters().prohibitedInterfaceTypes ?? [], [])
-        XCTAssertEqual(ProsperTransport.parameters(tunnelOnly: true).prohibitedInterfaceTypes, [.wifi, .cellular, .wiredEthernet])
-        let held = try hold()
-        defer { Darwin.close(held.fd) }
-        let t = ProsperTransport(host: "127.0.0.1", port: held.port)
-        let usual = try await t.connect()
-        XCTAssertEqual(usual.parameters.prohibitedInterfaceTypes ?? [], [], "what every other call makes")
-        usual.cancel()
-        let tunnel = try await t.connect(tunnelOnly: true)
-        XCTAssertEqual(tunnel.parameters.prohibitedInterfaceTypes, [.wifi, .cellular, .wiredEthernet])
-        tunnel.cancel()
+    private func v4(_ s: String) -> NWEndpoint { .hostPort(host: .ipv4(IPv4Address(s)!), port: 8771) }
+    private func v6(_ s: String) -> NWEndpoint { .hostPort(host: .ipv6(IPv6Address(s)!), port: 8771) }
+    private func raw(_ s: String) -> [UInt8] { [UInt8](IPv4Address(s)?.rawValue ?? IPv6Address(s)!.rawValue) }
+
+    /// The verdict with `own` held by utun4 and nothing else.
+    private func refusal(own: String, peer: String) -> TailnetPath.Refusal? {
+        let end = { (s: String) in s.contains(":") ? self.v6(s) : self.v4(s) }
+        return TailnetPath(local: end(own), remote: end(peer), interfaces: [("en0", raw("192.168.1.5")), ("utun4", raw(own))]).refusal
     }
 
-    private func mac(_ reply: Data?, _ got: Box<Data>) async throws -> NWListener {
+    func testTheRangesAndTheirEdges() {
+        for (address, inside) in [
+            ("100.64.0.0", true), ("100.100.100.100", true), ("100.127.255.255", true),
+            ("100.63.255.255", false), ("100.128.0.0", false), ("100.192.0.0", false), ("101.64.0.0", false), ("99.64.0.0", false),
+            ("192.168.1.5", false), ("127.0.0.1", false), ("0.0.0.0", false),
+            ("fd7a:115c:a1e0::", true), ("fd7a:115c:a1e0::1", true), ("fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", true),
+            ("fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff", false), ("fd7a:115c:a1e1::", false), ("fe80::1", false), ("::1", false),
+            ("::ffff:100.64.0.1", true), ("::ffff:192.168.1.5", false), ("::ffff:100.128.0.0", false),
+            ("::100.64.0.1", false), ("64:ff9b::100.64.0.1", false),
+        ] {
+            XCTAssertEqual(refusal(own: address, peer: "100.64.0.9"), inside ? nil : .ownOutside, "own \(address)")
+            XCTAssertEqual(refusal(own: "100.64.0.9", peer: address), inside ? nil : .peerOutside, "peer \(address)")
+        }
+    }
+
+    func testTheOwnAddressMustBeOnATunnelAlone() {
+        let own = "100.64.0.1", other = "100.64.0.2"
+        for (list, want) in [
+            ([("utun4", own)], nil), ([("lo0", other), ("utun0", own)], nil), ([("utun4", "::ffff:\(own)")], nil),
+            ([("en0", own)], .notOnTunnel), ([("en0", own), ("utun4", other)], .notOnTunnel),
+            ([("en0", own), ("utun4", own)], .notOnTunnel), ([("utun4", other)], .notOnTunnel), ([], .notOnTunnel),
+            ([("ipsec0", own)], .notOnTunnel), ([("xutun4", own)], .notOnTunnel),
+        ] as [([(String, String)], TailnetPath.Refusal?)] {
+            let path = TailnetPath(local: v4(own), remote: v4(other), interfaces: list.map { ($0.0, raw($0.1)) })
+            XCTAssertEqual(path.refusal, want, "\(list)")
+            XCTAssertEqual(path.interfaces, list.filter { $0.1.hasSuffix(own) }.map(\.0), "\(list)")
+        }
+    }
+
+    func testWhatIsNoAddressIsRefused() {
+        let good = v4("100.64.0.1"), tunnel = [("utun4", raw("100.64.0.1"))]
+        let named = NWEndpoint.hostPort(host: .name("100.64.0.1", nil), port: 8771)
+        for end in [nil, named, .hostPort(host: .name("studio.example", nil), port: 8771), .unix(path: "/100.64.0.1"),
+                    .service(name: "100.64.0.1", type: "_x._tcp", domain: "local", interface: nil)] as [NWEndpoint?] {
+            XCTAssertEqual(TailnetPath(local: end, remote: good, interfaces: tunnel).refusal, .ownUnreadable)
+            XCTAssertEqual(TailnetPath(local: good, remote: end, interfaces: tunnel).refusal, .peerUnreadable)
+        }
+    }
+
+    /// A scope is no part of the address: neither lost bytes nor a mismatch.
+    func testAScopeChangesNothing() {
+        for (s, b) in [("fd7a:115c:a1e0::1%lo0", "fd7a:115c:a1e0::1"), ("::ffff:100.64.0.1%lo0", "100.64.0.1")] {
+            let path = TailnetPath(local: v6(s), remote: v6(s), interfaces: [("utun4", raw(b))])
+            XCTAssertNil(path.refusal, s)
+            XCTAssertEqual(path.interfaces, ["utun4"])
+        }
+        XCTAssertEqual(TailnetPath(local: v6("fe80::1%lo0"), remote: v4("100.64.0.1"), interfaces: [("utun4", raw("fe80::1"))]).refusal, .ownOutside)
+    }
+
+    func testTheDevicesOwnAddressesAreRead() {
+        let all = TailnetPath.interfaces()
+        XCTAssertTrue(all.contains { $0.name == "lo0" && $0.address == [127, 0, 0, 1] }, "\(all)")
+        XCTAssertTrue(all.contains { $0.name == "lo0" && $0.address == raw("::1") }, "\(all)")
+    }
+
+    /// A loopback Mac: what it was sent, and how many connections ended.
+    private func mac(_ reply: Data?, _ got: Box<Data>, ended: Box<Int> = Box(0)) async throws -> NWListener {
         let l = try loopbackServer { c in
             func read() {
                 c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, err in
                     got.v.append(d ?? Data())
                     if d != nil, let reply { c.send(content: reply, completion: .idempotent) }
-                    if !done, err == nil { read() }
+                    if !done, err == nil { read() } else { ended.v += 1 }
                 }
             }
             read()
@@ -729,52 +781,105 @@ final class SignInTrialTests: XCTestCase {
         return l
     }
 
-    func testEveryAddressIsAskedRestrictedFirstThenAsUsual() async throws {
-        let got = Box(Data())
-        let l = try await mac(FrameCodec.encode(0x18, Data(#"{"device_id":"d"}"#.utf8)), got)
+    private let info = FrameCodec.encode(0x18, Data(#"{"device_id":"d"}"#.utf8))
+    private var ask: Data { FrameCodec.encode(0x08, ProsperTransport.machineInfoRequest) }
+    /// The rule's answer for a connection through Tailscale, which no simulator has.
+    private var passes: (NWConnection) -> TailnetPath {
+        let path = TailnetPath(local: v4("100.64.0.1"), remote: v4("100.64.0.2"), interfaces: [("utun4", raw("100.64.0.1"))])
+        return { _ in path }
+    }
+
+    func testEveryAddressIsCheckedAndARefusedOneIsSentNothing() async throws {
+        let got = Box(Data()), ended = Box(0)
+        let l = try await mac(info, got, ended: ended)
         defer { l.cancel() }
         let studio = Machine(name: "Studio", addresses: ["127.0.0.1", "localhost"]), other = Machine(name: "Mini", addresses: ["127.0.0.1"])
         var rows: [String] = [], checks: [PathCheck] = []
-        await PathCheck.run([studio, other], port: l.port!.rawValue) { rows.append("\($0) \($1) \($2.tunnelOnly)"); checks.append($2) }
-        XCTAssertEqual(rows, ["Studio 127.0.0.1 true", "Studio localhost true", "Mini 127.0.0.1 true",
-                              "Studio 127.0.0.1 false", "Studio localhost false", "Mini 127.0.0.1 false"])
+        await PathCheck.run([studio, other], port: l.port!.rawValue) { rows.append("\($0) \($1)"); checks.append($2) }
+        XCTAssertEqual(rows, ["Studio 127.0.0.1", "Studio localhost", "Mini 127.0.0.1"])
         for c in checks {
-            XCTAssertTrue(c.connected && c.answered && c.reason == nil, c.text)
-            XCTAssertTrue(c.interface?.hasPrefix("loopback") == true, c.text)
-            XCTAssertTrue(c.text.hasPrefix("Connected and answered, "), c.text)
+            XCTAssertEqual(c.verdict, "Refused: this device's own address is not a Tailscale address")
+            XCTAssertFalse(c.answered)
+            XCTAssertEqual(c.details.dropLast(), ["Own address: 127.0.0.1", "On interface: lo0", "Other side: 127.0.0.1", "Path: loopback (lo0)"])
+            XCTAssertTrue(c.details.last?.hasPrefix("Time: ") == true)
         }
-        let ask = FrameCodec.encode(0x08, ProsperTransport.machineInfoRequest)
-        XCTAssertEqual(got.v, (0..<6).reduce(into: Data()) { d, _ in d.append(ask) }, "the handshake and nothing else")
+        try await until("all closed") { ended.v == 3 }
+        XCTAssertEqual(got.v, Data(), "not one byte")
+    }
+
+    func testAPassSendsTheHandshakeAndNothingElse() async throws {
+        let got = Box(Data()), ended = Box(0)
+        let l = try await mac(info, got, ended: ended)
+        defer { l.cancel() }
+        let c = await ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue).checkPath(judge: passes)
+        XCTAssertEqual(c.verdict, "Would connect")
+        XCTAssertEqual(c.details.dropLast(), ["The Mac answered", "Own address: 100.64.0.1", "On interface: utun4", "Other side: 100.64.0.2", "Path: loopback (lo0)"])
+        try await until("closed") { ended.v == 1 }
+        XCTAssertEqual(got.v, ask)
+    }
+
+    /// The rule guards no other connection yet.
+    func testAnOrdinaryConnectionStillReachesLoopback() async throws {
+        let got = Box(Data())
+        let l = try await mac(info, got)
+        defer { l.cancel() }
+        let t = ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue)
+        let conn = try await t.connect()
+        XCTAssertEqual(conn.parameters.prohibitedInterfaceTypes ?? [], [])
+        conn.cancel()
+        let answer = try await t.machineInfo()
+        XCTAssertEqual(answer?.deviceId, "d")
+        XCTAssertEqual(got.v, ask)
     }
 
     func testAMacThatDoesNotAnswerIsSaid() async throws {
         let closedPort = try freePort()
-        let none = await ProsperTransport(host: "127.0.0.1", port: closedPort).checkPath(tunnelOnly: true, timeout: 0.5)
-        XCTAssertFalse(none.connected || none.answered)
-        XCTAssertTrue(none.tunnelOnly)
-        XCTAssertTrue(none.text.hasPrefix("Not connected: "), none.text)
+        let none = await ProsperTransport(host: "127.0.0.1", port: closedPort).checkPath(timeout: 0.5, judge: passes)
+        XCTAssertNil(none.tailnet)
+        XCTAssertTrue(none.verdict.hasPrefix("Not connected: ") && none.verdict.hasSuffix("Connection refused"), none.verdict)
+        XCTAssertEqual(none.details.count, 2, "\(none.details)")
+        XCTAssertTrue(none.details[0].hasPrefix("Path: ") && none.details[0] != "Path: unknown", none.details[0])
 
-        for (reply, want) in [(nil, "Connected, no answer: timed out, "), (FrameCodec.encode(0x14, Data()), "Connected, no answer: unreadable answer, "),
-                              (FrameCodec.encode(0x13, Data(#"{"code":"not_owner","message":"Not yours."}"#.utf8)), "Connected, no answer: Not yours., ")] as [(Data?, String)] {
+        for (reply, want) in [(nil, "No answer: timed out"), (FrameCodec.encode(0x14, Data()), "No answer: unreadable answer"),
+                              (FrameCodec.encode(0x13, Data(#"{"code":"not_owner","message":"Not yours."}"#.utf8)), "No answer: Not yours.")] as [(Data?, String)] {
             let l = try await mac(reply, Box(Data()))
-            let c = await ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue).checkPath(tunnelOnly: false, timeout: 0.5)
-            XCTAssertTrue(c.text.hasPrefix(want), c.text)
+            let c = await ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue).checkPath(timeout: 0.5, judge: passes)
+            XCTAssertEqual(c.verdict, "Would connect")
+            XCTAssertEqual(c.details.first, want)
             XCTAssertGreaterThan(c.seconds, 0)
             XCTAssertLessThan(c.seconds, 5, "a silent Mac is given up on")
             l.cancel()
         }
     }
 
+    /// A listener whose queue is full takes no connection, so the check is still under way when the page goes.
     func testLeavingThePageStopsTheCheck() async throws {
         let l = try await mac(nil, Box(Data()))
         defer { l.cancel() }
         var rows = 0
-        let run = Task { await PathCheck.run([Machine(name: "M", addresses: ["127.0.0.1", "127.0.0.1"])], port: l.port!.rawValue, timeout: 30) { _, _, _ in rows += 1 } }
-        try await Task.sleep(nanoseconds: 200_000_000)
-        let start = Date()
+        let run = Task {
+            await PathCheck.run([Machine(name: "M", addresses: ["127.0.0.1", "127.0.0.1"])], port: l.port!.rawValue) { _, _, _ in rows += 1 }
+        }
         run.cancel()
         await run.value
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         XCTAssertEqual(rows, 0)
+
+        let start = Date()
+        let silent = Task { await ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue).checkPath(timeout: 30, judge: passes) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        silent.cancel()
+        _ = await silent.value
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5, "a Mac that says nothing is not waited for")
+    }
+
+    func testTheTypedAddress() {
+        for s in ["192.168.1.20:9000", " 10.0.0.1:1\n", "255.255.255.255:65535"] { XCTAssertNotNil(PathCheck.testAddress(s), s) }
+        XCTAssertEqual(PathCheck.testAddress("192.168.1.20:9000")?.host, "192.168.1.20")
+        XCTAssertEqual(PathCheck.testAddress("192.168.1.20:9000")?.port, 9000)
+        for s in ["", "192.168.1.20", "192.168.1.20:", ":9000", "192.168.1.20:0", "192.168.1.20:65536", "192.168.1.20:+80", "192.168.1.20:080",
+                  "192.168.1:9000", "192.168.1.256:9000", "192.168.01.20:9000", "192.168.1.20%en0:9000", "studio:9000", "::1:9000",
+                  "[::1]:9000", "1:2:3", "192.168.1.20:9000:1", "192.168.1.20 :9000", "http://192.168.1.20:9000"] {
+            XCTAssertNil(PathCheck.testAddress(s), s)
+        }
     }
 }
