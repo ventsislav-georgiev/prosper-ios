@@ -1,3 +1,4 @@
+import AVFAudio
 import FluidAudio
 import XCTest
 import UIKit
@@ -883,5 +884,501 @@ extension ParakeetTests {
             _ = try await fourth.value
             XCTFail("its own error shows")
         } catch { XCTAssertTrue(error is Broken) }
+    }
+}
+
+// MARK: #3329 a voice message to a session
+
+/// Apple's engine: `heard` as the test says; `stuck`, its last phrase never comes.
+private final class FakeApple: LiveSpeech {
+    var stuck = false
+    var halts: [Bool] = []
+    func attach(to feed: Feed) {}
+    func halt(cancel: Bool) async {
+        halts.append(cancel)
+        while stuck, !cancel { try? await Task.sleep(nanoseconds: 20_000_000) }
+    }
+}
+
+/// The real service with no microphone: its sound pushed in by the test, its model and Apple's
+/// engine fakes, its files in a throwaway directory, its clock moved on by `skew`.
+@MainActor
+private final class VoiceRig {
+    let store = Dictation.Store(dir: FileManager.default.temporaryDirectory.appendingPathComponent("VoiceTests-\(UUID())"))
+    let phone = FakePhone()
+    let model: SpeechModel
+    let service: DictationService
+    let apple = FakeApple()
+    var heard: (String, Bool) -> Void = { _, _ in }
+    var skew: TimeInterval = 0
+    /// The samples of each final pass; `text` answers it, once `gate` opens.
+    var passes: [[Float]] = []
+    var text = "What are you doing?"
+    var gate = true
+    var lines: [String] = []
+    private var tap: AVAudioNodeTapBlock?
+    private(set) var running = false
+
+    init(onPhone: Bool = true, phase: SpeechModel.Phase = .downloaded) {
+        model = phone.model(.parakeet, onPhone: onPhone, phase: onPhone ? phase : .absent)
+        var start: ((@escaping AVAudioNodeTapBlock) -> Void)?, stop: (() -> Void)?, on: (() -> Bool)?
+        service = DictationService(store: store, mic: Mic(ask: { true }, start: { start?($0) }, stop: { stop?() },
+                                                          isRunning: { on?() ?? false }), models: [model])
+        start = { [unowned self] in tap = $0; running = true }
+        stop = { [unowned self] in tap = nil; running = false }
+        on = { [unowned self] in running }
+        service.spoken = { onPhone ? .bg : .auto }   // .bg: no preview by Apple
+        service.askSpeech = { .authorized }
+        service.startApple = { [unowned self] _, heard in self.heard = heard; return apple }
+        service.inFront = { false }   // where a keyboard's mic would stay ready
+        service.now = { [unowned self] in Date().addingTimeInterval(skew) }
+        service.log = { [unowned self] in lines.append($0) }
+        service.transcribe = { [unowned self] _, samples, _ in
+            passes.append(samples)
+            let answer = text
+            while !gate { try? await Task.sleep(nanoseconds: 10_000_000) }
+            return samples.count >= 16_000 ? answer : ""   // as `SpeechModel.transcribe`
+        }
+    }
+
+    var phase: Dictation.State.Phase? { service.state?.phase }
+    var phrases: [String] { service.state?.phrases ?? [] }
+
+    func sound(_ seconds: Double, _ level: Float) {
+        for _ in 0..<Int((seconds * 10).rounded()) {
+            let buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!, frameCapacity: 1_600)!
+            buffer.frameLength = 1_600
+            for i in 0..<1_600 { buffer.floatChannelData![0][i] = level }
+            tap?(buffer, AVAudioTime(hostTime: 0))
+        }
+    }
+
+    func done() {
+        service.stop()
+        model.keep(false)
+        model.release()
+        try? FileManager.default.removeItem(at: store.dir)
+    }
+}
+
+extension ParakeetTests {
+    private func listen(_ rig: VoiceRig, _ mode: VoicePause.Mode, line: UInt = #line) async -> UUID {
+        let id = UUID()
+        rig.service.startVoice(id, mode)
+        await until("listens", line: line) { rig.service.state?.id == id && rig.phase == .listening }
+        return id
+    }
+
+    private func pause(_ seconds: Double = 0.4) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
+
+    /// The pause rule alone: levels in tenths of a second, the live words, the time, the mode.
+    func testVoicePauseRule() {
+        func l(_ parts: (Double, Float)...) -> [Float] { parts.flatMap { [Float](repeating: $0.1, count: Int(($0.0 * 10).rounded())) } }
+        let rows: [(String, [Float], TimeInterval?, TimeInterval, VoicePause.Mode, VoicePause.Ending?)] = [
+            ("1.4 s after speech", l((1, 0.001), (1, 0.1), (1.4, 0.001)), nil, 3.4, .tap, nil),
+            ("1.5 s after speech", l((1, 0.001), (1, 0.1), (1.5, 0.001)), nil, 3.5, .tap, .pause),
+            ("the same held", l((1, 0.001), (1, 0.1), (60, 0.001)), nil, 62, .hold, nil),
+            ("a gap, then more", l((1, 0.1), (1.4, 0.001), (0.5, 0.1), (1, 0.001)), nil, 3.9, .tap, nil),
+            ("no speech, 7.9 s", l((7.9, 0.001)), nil, 7.9, .tap, nil),
+            ("no speech, 8 s", l((8, 0.001)), nil, 8, .tap, .noSpeech),
+            ("no speech, held", l((20, 0.001)), nil, 20, .hold, nil),
+            ("nothing recorded", [], nil, 8, .tap, .noSpeech),
+            ("quiet speech in a quiet room is a rustle", l((1, 0.001), (1, 0.009), (6, 0.001)), nil, 8, .tap, .noSpeech),
+            ("talking from the very start", l((2, 0.1), (1.5, 0.001)), nil, 3.5, .tap, .pause),
+            ("talking on, no gap yet", l((3, 0.1)), nil, 3, .tap, nil),
+            ("a noisy place, before speech", l((3, 0.03)), nil, 3, .tap, nil),
+            ("a noisy place, over the fixed level", l((1, 0.03), (1, 0.2), (1.5, 0.03)), nil, 3.5, .tap, .pause),
+            ("a noisy place, 1.4 s", l((1, 0.03), (1, 0.2), (1.4, 0.03)), nil, 3.4, .tap, nil),
+            ("noise that starts after speech", l((1, 0.001), (1, 0.2), (1, 0.001), (3, 0.03)), nil, 6, .tap, nil),
+            ("that noise 7 s on", l((1, 0.001), (1, 0.2), (1, 0.001), (7, 0.03)), nil, 10, .tap, .pause),
+            ("one knock is not speech", l((1, 0.001), (0.1, 0.3), (2, 0.001)), nil, 3.1, .tap, nil),
+            ("too soft for the levels, but words", l((8, 0.005)), 6, 8, .tap, nil),
+            ("words, 3 s old", l((9, 0.005)), 6, 9, .tap, .pause),
+            ("late words don't hold up a pause", l((1, 0.001), (1, 0.1), (1.5, 0.001)), 3.4, 3.5, .tap, .pause),
+            ("3 minutes", l((180, 0.1)), nil, 180, .tap, .tooLong),
+            ("3 minutes held", l((180, 0.1)), nil, 180, .hold, .tooLong),
+            ("just under", l((179, 0.1)), nil, 179.9, .hold, nil),
+        ]
+        for (name, levels, words, at, mode, want) in rows {
+            XCTAssertEqual(VoicePause.ending(levels: levels, words: words, at: at, mode: mode), want, name)
+        }
+        XCTAssertEqual(VoicePause.padded([1]).count, 16_000)
+        XCTAssertEqual(VoicePause.padded([1]).first, 1)
+        XCTAssertEqual(VoicePause.padded([Float](repeating: 1, count: 16_001)).count, 16_001)
+        XCTAssertEqual(VoicePause.padded([]), [], "nothing said")
+    }
+
+    /// A tap ends on its pause and gives the text; the mic goes off, wherever Prosper is; one log
+    /// line, no words in it.
+    func testATapEndsOnItsPause() async {
+        let rig = VoiceRig()
+        let id = await listen(rig, .tap)
+        rig.sound(0.5, 0.001)
+        rig.sound(0.5, 0.1)
+        rig.sound(1.4, 0.001)
+        await pause()
+        XCTAssertEqual(rig.phase, .listening)
+        XCTAssertNil(rig.service.voiceEnding)
+        rig.sound(0.1, 0.001)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.phrases, ["What are you doing?"])
+        XCTAssertEqual(rig.service.voiceEnding, .pause)
+        XCTAssertEqual(rig.passes.map(\.count), [40_000])
+        rig.service.cancelVoice(id)   // over: too late
+        await pause(0.2)
+        XCTAssertEqual(rig.phrases, ["What are you doing?"])
+        XCTAssertEqual(rig.service.voiceEnding, .pause)
+        XCTAssertFalse(rig.running)
+        XCTAssertFalse(rig.service.micLive)
+        XCTAssertEqual(rig.lines.count, 1)
+        XCTAssertNotNil(rig.lines.first?.wholeMatch(of: /voice tap pause: mic \d+\.\d\d, last speech \d+\.\d\d, listening over \d+\.\d\d, text \d+\.\d\d/), "\(rig.lines)")
+        rig.done()
+        XCTAssertEqual(rig.lines.count, 1)
+    }
+
+    /// Held, no pause ends it, nor the keyboards' 30 s; let go, it does, and 0.4 s of sound still
+    /// gives its text. A quick release makes it a tap.
+    func testAHoldEndsWhenToldAndAShortOneHasItsText() async {
+        let rig = VoiceRig()
+        var id = await listen(rig, .hold)
+        rig.sound(0.4, 0.1)
+        rig.sound(3, 0.001)
+        rig.skew = 40
+        await pause(1.3)   // the heartbeat's tick too
+        XCTAssertEqual(rig.phase, .listening)
+        rig.service.endVoice(id)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .asked)
+        XCTAssertEqual(rig.phrases, ["What are you doing?"])
+
+        id = await listen(rig, .hold)
+        rig.sound(0.4, 0.1)
+        rig.service.endVoice(id)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.passes.last?.count, 16_000)
+        XCTAssertEqual(rig.phrases, ["What are you doing?"])
+
+        id = await listen(rig, .hold)
+        rig.sound(0.4, 0.1)
+        rig.sound(2, 0.001)
+        rig.service.startVoice(id, .tap)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .pause)
+        rig.done()
+
+        let long = VoiceRig(phase: .ready)   // said to be ready, so a preview's pass loads it
+        _ = await listen(long, .hold)
+        long.sound(1, 0.1)
+        long.skew = 40
+        await until("live words go on after 30 s of quiet") { long.phone.loads.count == 1 }
+        long.done()
+    }
+
+    /// 8 s of nobody talking: over, nothing transcribed, no text. 3 minutes: over, with the text.
+    func testVoiceLimits() async {
+        let rig = VoiceRig()
+        _ = await listen(rig, .tap)
+        rig.sound(2, 0.001)
+        rig.skew = 8
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .noSpeech)
+        XCTAssertEqual(rig.phrases, [])
+        XCTAssertEqual(rig.passes.count, 0)
+
+        _ = await listen(rig, .hold)
+        rig.sound(2, 0.1)
+        rig.skew += 180
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .tooLong)
+        XCTAssertEqual(rig.phrases, ["What are you doing?"])
+        rig.done()
+    }
+
+    /// Apple's engine alone: the pause goes by the same levels, and its last phrase is waited for
+    /// 2 s, then the words as shown go. ✕ in that wait leaves none, nor does a late phrase.
+    func testVoiceWithApplesEngineAlone() async {
+        let rig = VoiceRig(onPhone: false)
+        _ = await listen(rig, .tap)
+        rig.sound(0.5, 0.001)
+        rig.sound(0.5, 0.1)
+        rig.heard("What are", true)
+        rig.heard("you doing", false)
+        XCTAssertEqual(rig.service.state?.tail, "you doing")
+        rig.apple.stuck = true
+        let start = Date()
+        rig.sound(1.5, 0.001)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .pause)
+        XCTAssertEqual(rig.phrases, ["What are", "you doing"])
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 1.9)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3.5)
+        await until("the stuck one dropped") { rig.apple.halts == [false, true] }
+        let times = rig.lines[0].matches(of: /\d+\.\d\d/).compactMap { Double($0.output) }
+        XCTAssertEqual(times.count, 4, rig.lines[0])
+        XCTAssertGreaterThan(times[3] - times[2], 1.8, "listening was over before the wait")
+        XCTAssertEqual(rig.passes.count, 0)
+
+        let id = await listen(rig, .hold)
+        rig.heard("Stop.", true)
+        rig.heard("no", false)
+        rig.service.endVoice(id)
+        await until("waits for the last phrase") { rig.phase == .finishing }
+        let cancelled = Date()
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 1, "at once, not after the wait")
+        XCTAssertEqual(rig.phrases, [], "✕ wins")
+        XCTAssertEqual(rig.service.voiceEnding, .cancelled)
+        rig.heard("late", true)
+        await pause(2.3)
+        XCTAssertEqual(rig.phrases, [])
+        XCTAssertEqual(rig.phase, .ended)
+
+        // Too soft for the levels: Apple's words say there was speech.
+        rig.apple.stuck = false
+        _ = await listen(rig, .tap)
+        rig.sound(1, 0.005)
+        rig.heard("softly said", false)
+        await pause(1.2)   // a heartbeat is no new word
+        rig.skew = 1.9
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.service.voiceEnding, .pause)
+        XCTAssertEqual(rig.phrases, ["softly said"])
+        rig.done()
+    }
+
+    /// ✕ at each step leaves no words: getting ready, listening (Apple's finished phrases too), transcribing.
+    func testVoiceCancelledLeavesNoWords() async {
+        let rig = VoiceRig()
+        var id = UUID()
+        rig.service.startVoice(id, .tap)
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertFalse(rig.running)
+        rig.gate = false
+        id = await listen(rig, .hold)
+        rig.sound(1, 0.1)
+        rig.service.endVoice(id)
+        await until("transcribes") { rig.passes.count == 1 }
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        rig.gate = true
+        await pause(0.2)
+        XCTAssertEqual(rig.phrases, [])
+        XCTAssertEqual(rig.lines.count, 2)
+        rig.done()
+
+        let apple = VoiceRig(onPhone: false)
+        id = await listen(apple, .hold)
+        apple.heard("Finished phrase.", true)
+        XCTAssertEqual(apple.phrases, ["Finished phrase."])
+        apple.service.cancelVoice(id)
+        await until("ends") { apple.phase == .ended }
+        XCTAssertEqual(apple.phrases, [])
+        apple.done()
+    }
+
+    /// The old message's text, end and ✕ never reach the one that replaced it, nor does it take
+    /// the new one's recording while it waits for a running preview.
+    func testAReplacedVoiceMessageNeverTouchesTheNewOne() async {
+        let rig = VoiceRig()
+        rig.gate = false
+        let old = await listen(rig, .hold)
+        rig.sound(1, 0.1)
+        rig.service.endVoice(old)
+        await until("transcribes") { rig.passes.count == 1 }
+        let new = await listen(rig, .hold)
+        rig.sound(2, 0.1)
+        rig.gate = true
+        rig.service.endVoice(old)
+        rig.service.cancelVoice(old)
+        await pause()
+        XCTAssertEqual(rig.service.state?.id, new)
+        XCTAssertEqual(rig.phase, .listening)
+        XCTAssertEqual(rig.phrases, [])
+        XCTAssertNil(rig.service.voiceEnding)
+        XCTAssertEqual(rig.lines.count, 1)
+        XCTAssertTrue(rig.lines[0].hasPrefix("voice hold asked"), rig.lines[0])
+        rig.service.endVoice(new)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.passes.map(\.count), [16_000, 32_000])
+
+        // An end on its way when the next starts.
+        let ending = await listen(rig, .hold)
+        rig.service.endVoice(ending)
+        let next = await listen(rig, .hold)
+        await pause(0.2)
+        XCTAssertEqual(rig.service.state?.id, next)
+        XCTAssertEqual(rig.phase, .listening)
+        rig.done()
+
+        let slow = VoiceRig(phase: .ready)   // said to be ready, so the preview's pass waits for the load
+        slow.phone.loadTime = 1_500_000_000
+        let first = await listen(slow, .hold)
+        slow.sound(1, 0.1)
+        await until("previews") { slow.phone.running == 1 }
+        slow.service.endVoice(first)
+        await until("waits for the preview") { slow.phase == .transcribing }
+        let second = await listen(slow, .hold)
+        slow.sound(2, 0.1)
+        await until("loaded") { slow.phone.running == 0 }
+        await pause()
+        XCTAssertEqual(slow.passes.count, 0, "the old one's final pass is off")
+        slow.service.endVoice(second)
+        await until("ends") { slow.phase == .ended }
+        XCTAssertEqual(slow.passes.map(\.count), [32_000])
+        slow.done()
+    }
+
+    /// The real keyboard client on the file the service writes, at every step of a voice message, even
+    /// with the message's own id: it types nothing, and no word is in the file.
+    func testNoKeyboardCanTypeAVoiceMessage() async throws {
+        let rig = VoiceRig(onPhone: false)
+        var typed: [String] = []
+        let file = rig.store.dir.appendingPathComponent("state.json")
+        func keyboards(_ id: UUID, _ step: String) throws {
+            let raw = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(raw.contains("secret"), step)
+            let s = try XCTUnwrap(rig.store.state)
+            XCTAssertEqual(s, Dictation.State(id: id, phase: s.phase, heartbeat: s.heartbeat, micBeat: s.micBeat), step)
+            for request in [id, UUID()] {
+                for leave in [{ (c: DictationClient) in c.done() }, { $0.cancel() }, { $0.disappear() }] {
+                    rig.store.request = Dictation.Request(id: request, date: Date())
+                    let c = DictationClient(store: rig.store)
+                    var late: TimeInterval = 0
+                    c.polls = false
+                    c.now = { Date().addingTimeInterval(late) }
+                    c.ping = { _ in }
+                    c.insert = { typed.append($0) }
+                    c.appear()
+                    c.sync()
+                    leave(c)
+                    late = 2.5   // Done's wait over: it types what its strip showed
+                    c.sync()
+                    c.disappear()
+                }
+            }
+            rig.store.request = nil
+            XCTAssertEqual(typed, [], step)
+        }
+        let id = await listen(rig, .hold)
+        try keyboards(id, "listening")
+        rig.heard("secret one", true)
+        rig.heard("secret two", false)
+        XCTAssertEqual(rig.phrases, ["secret one"], "the card has them")
+        try keyboards(id, "words")
+        rig.apple.stuck = true
+        rig.service.endVoice(id)
+        await until("finishing") { rig.phase == .finishing }
+        try keyboards(id, "finishing")
+        rig.apple.stuck = false
+        await until("ended") { rig.phase == .ended }
+        XCTAssertEqual(rig.phrases, ["secret one", "secret two"])
+        try keyboards(id, "ended")
+        XCTAssertFalse(rig.lines.joined().contains("secret"))
+        rig.done()
+
+        let model = VoiceRig()
+        model.text = "secret three"
+        let other = await listen(model, .hold)
+        model.sound(1, 0.1)
+        model.service.endVoice(other)
+        await until("ended") { model.phase == .ended }
+        XCTAssertEqual(model.phrases, ["secret three"])
+        XCTAssertEqual(model.store.state?.phrases, [])
+        XCTAssertFalse(model.lines.joined().contains("secret"))
+        model.done()
+    }
+
+    /// A keyboard's Done and ✕ carry no id: they never end a voice message, but its own dictation, as
+    /// before: its words in the file, over after 30 s of silence, the mic kept ready. A request taken
+    /// up before a voice message isn't taken up again after it.
+    func testKeyboardsAndVoiceKeepToTheirOwn() async throws {
+        let rig = VoiceRig()
+        _ = await listen(rig, .hold)
+        rig.sound(1, 0.1)
+        DarwinPings.post(.stop)
+        DarwinPings.post(.cancel)
+        await pause()
+        XCTAssertEqual(rig.phase, .listening)
+
+        let request = Dictation.Request(date: Date())
+        rig.store.request = request
+        rig.service.start(request.id)
+        await until("listens") { rig.service.state?.id == request.id && rig.phase == .listening }
+        XCTAssertTrue(rig.lines.last?.hasPrefix("voice hold replaced") == true, "\(rig.lines)")
+        rig.sound(1, 0.1)
+        rig.sound(2, 0.001)
+        rig.skew = 27
+        await pause(1.3)
+        XCTAssertEqual(rig.phase, .listening, "no pause rule for a keyboard")
+        rig.skew = 31
+        await until("silence") { rig.phase == .ended }
+        XCTAssertEqual(rig.store.state?.phrases, ["What are you doing?"])
+        XCTAssertNotNil(rig.store.state?.micBeat, "ready for the next")
+        XCTAssertEqual(rig.lines.count, 1, "no line for a keyboard's")
+
+        rig.service.start(UUID())
+        await until("listens") { rig.phase == .listening }
+        DarwinPings.post(.cancel)
+        await until("✕") { rig.phase == .ended }
+
+        rig.service.start(request.id)
+        let voice = await listen(rig, .tap)
+        rig.service.cancelVoice(voice)
+        await until("ends") { rig.phase == .ended }
+        rig.service.takePending()
+        XCTAssertEqual(rig.service.state?.id, voice)
+        XCTAssertFalse(rig.service.showing)
+        rig.done()
+    }
+
+    /// A card open keeps the loaded model past `idleDelay`, and a load ✕ left behind; closed, the
+    /// delay starts. A memory warning still takes it, but not from a dictation.
+    func testAnOpenVoiceCardKeepsTheModel() async {
+        let rig = VoiceRig()
+        let model = rig.model, warning = UIApplication.didReceiveMemoryWarningNotification
+        model.idleDelay = .milliseconds(100)
+        rig.phone.loadTime = 300_000_000
+        rig.service.keepModel(true)
+        XCTAssertEqual(model.phase, .downloaded, "it loads nothing itself")
+        rig.phone.held = 1   // no room yet: ✕ comes while the load waits
+        var id = await listen(rig, .hold)
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        XCTAssertEqual(rig.phone.loads, [])
+        rig.phone.held = 0
+        await until("loaded all the same") { model.phase == .ready }
+        model.release()
+        await until("gone") { rig.phone.held == 0 }
+        id = await listen(rig, .hold)   // and while it loads
+        await until("loads") { rig.phone.running == 1 }
+        rig.service.cancelVoice(id)
+        await until("loaded again") { model.phase == .ready }
+        id = await listen(rig, .hold)
+        NotificationCenter.default.post(name: warning, object: nil)
+        await pause(0.2)
+        rig.service.keepModel(false)
+        await pause(0.3)
+        XCTAssertEqual(model.phase, .ready, "it records")
+        rig.service.keepModel(true)
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        await pause()
+        XCTAssertEqual(model.phase, .ready)
+        rig.service.keepModel(false)
+        await until("let go") { model.phase == .downloaded }
+
+        model.idleDelay = .seconds(1)
+        id = await listen(rig, .hold)
+        await until("loaded") { model.phase == .ready }
+        rig.service.cancelVoice(id)
+        await until("ends") { rig.phase == .ended }
+        rig.service.keepModel(true)   // opened again within the delay
+        await pause(1.5)
+        XCTAssertEqual(model.phase, .ready)
+        NotificationCenter.default.post(name: warning, object: nil)
+        await until("memory warning") { model.phase == .downloaded }
+        rig.done()
     }
 }

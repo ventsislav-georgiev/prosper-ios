@@ -129,6 +129,8 @@ final class SpeechModel: ObservableObject {
     /// #2413: a dictation records or transcribes: the model stays.
     private(set) var inUse = false
     private(set) var idleRelease: Task<Void, Never>?
+    /// #3329: a voice card is open: no idle release (`keep`).
+    private(set) var kept = false
 
     enum Loaded {
         case parakeet(AsrManager)
@@ -258,7 +260,7 @@ final class SpeechModel: ObservableObject {
                     throw ModelError.shortOfMemory
                 }
                 guard !Task.isCancelled else { return }
-                if dictating, !inUse {   // ✕ while it waited: nobody wants it
+                if dictating, !inUse, !kept {   // ✕ while it waited: nobody wants it
                     loadTask = nil
                     return release()
                 }
@@ -267,7 +269,7 @@ final class SpeechModel: ObservableObject {
                 self.manager = loaded
                 phase = .ready
                 loadTask = nil
-                if !inUse { release() }
+                if !inUse, !kept { release() }
             } catch {
                 guard !Task.isCancelled else { return }
                 phase = .failed(error.localizedDescription)
@@ -317,6 +319,24 @@ final class SpeechModel: ObservableObject {
     func dictationEnded() {
         guard inUse else { return }
         inUse = false
+        if !kept { releaseLater() }
+    }
+
+    /// #3329: held while a voice card is open, so its next message loads nothing; let go, the
+    /// `idleDelay` starts. It loads nothing itself, and a memory warning with no dictation still
+    /// takes the model.
+    func keep(_ on: Bool) {
+        guard on != kept else { return }
+        kept = on
+        if on {
+            idleRelease?.cancel()
+            idleRelease = nil
+        } else if !inUse {
+            releaseLater()
+        }
+    }
+
+    private func releaseLater() {
         idleRelease?.cancel()
         let delay = idleDelay
         idleRelease = Task {

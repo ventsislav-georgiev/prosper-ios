@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFAudio
 import Combine
+import os
 import Speech
 
 /// Prosper's side of the keyboards' speech-to-text (#598). A keyboard can't record, and an app
@@ -28,6 +29,9 @@ import Speech
 /// Cyrillic, with no Apple preview, and without the model a note says so, not English; English
 /// keeps Apple's route, holding Parakeet to Latin; Automatic is all the above.
 ///
+/// #3329: a voice message to a session (`startVoice`): ends on a pause, by itself, or when told, by
+/// its id; its words stay in `state`, never in the file the keyboards read.
+///
 /// ponytail: a fresh analyzer per dictation (the model stays loaded, `processLifetime`); keep
 /// one running between dictations if its start lag shows on a device.
 @MainActor
@@ -36,7 +40,7 @@ final class DictationService: ObservableObject {
 
     /// The screen (`DictationScreen`): opened by the keyboard's link, closed by Stop.
     @Published var showing = false
-    /// What the keyboards read, as last written; nil before the first dictation.
+    /// What the keyboards read, as last written (#3329: a voice message without its words); nil before the first dictation.
     @Published private(set) var state: Dictation.State?
     /// Permissions and the model's download, while they hold up the start.
     @Published private(set) var status: String?
@@ -50,14 +54,30 @@ final class DictationService: ObservableObject {
     /// #2440: since when the mic is ready with no dictation.
     private var ready = MicReady()
 
-    private let store = Dictation.Store.shared()
+    private let store: Dictation.Store?
     private let engine = AVAudioEngine()
+    private let mic: Mic
+    private let models: [SpeechModel]
+    /// #3329: tests put their own in, as `mic` and `models`: Speech Recognition's permission, Apple's
+    /// engine, the model's pass, the language, Prosper in front, the clock and the log.
+    var askSpeech: () async -> SFSpeechRecognizerAuthorizationStatus = DictationService.askSpeechRecognition
+    var startApple: @MainActor (_ status: @escaping (String?) -> Void, _ heard: @escaping (String, Bool) -> Void) async throws -> LiveSpeech = DictationService.apple
+    var transcribe: @MainActor (SpeechModel, [Float], Dictation.Language) async throws -> String = { try await $0.transcribe($1, language: $2) }
+    var spoken: () -> Dictation.Language = { Dictation.language(KeyboardSettings.store()) }
+    var inFront: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
+    var now: () -> Date = Date.init
+    var log: (String) -> Void = { Logger(subsystem: "eu.illegible.prosper", category: "dictation").notice("\($0, privacy: .public)") }
     private let feed = Feed()
     private var pings: DarwinPings?
     private var beat: Timer?
     private var heardAt = Date()
     /// The running `Transcription` (iOS 26).
-    private var transcription: AnyObject?
+    private var transcription: LiveSpeech?
+    /// #3329: the voice message `state` is, or was, about; nil for a keyboard's dictation.
+    private var voice: Voice?
+    private var pauseBeat: Timer?
+    /// #3329: the last keyboard request started, so a voice message after it never brings it back (`takePending`).
+    private var taken: UUID?
     /// #2413: the dictation's engine, its recording at 16 kHz, and Apple's finished preview
     /// phrases, held back from `phrases` till Parakeet's text replaces them.
     private var engineChoice = Engine.apple
@@ -117,25 +137,28 @@ final class DictationService: ObservableObject {
     }
 
     /// #2441: the App Group's, read afresh: the strip's chip may change it mid-dictation.
-    private var language: Dictation.Language { Dictation.language(KeyboardSettings.store()) }
+    private var language: Dictation.Language { spoken() }
 
-    private init() {
+    /// `shared`; its own only in tests.
+    init(store: Dictation.Store? = .shared(), mic: Mic? = nil, models: [SpeechModel]? = nil) {
+        self.store = store
+        self.mic = mic ?? .real(engine)
+        self.models = models ?? SpeechModel.all
         let center = NotificationCenter.default
-        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in DictationService.shared.takePending() }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.takePending() }
         }
-        center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { n in
+        center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
-            Task { @MainActor in if began { DictationService.shared.end("The mic stopped for a call or Siri — tap the mic to start again") } }
+            Task { @MainActor in if began { self?.end("The mic stopped for a call or Siri — tap the mic to start again") } }
         }
-        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
+        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             // ponytail: a route change (headphones in or out) that stopped the engine ends it;
             // restart it in the foreground if that bites.
             Task { @MainActor in
-                let me = DictationService.shared
-                guard me.micOn else { return }   // #2412: our own stop (#2440: Stop, the idle timeout)
-                me.micOn = me.engine.isRunning
-                if !me.engine.isRunning, me.state?.phase != .preparing { me.end("The audio route changed — tap the mic to start again") }
+                guard let me = self, me.micOn else { return }   // #2412: our own stop (#2440: Stop, the idle timeout)
+                me.micOn = me.mic.isRunning()
+                if !me.micOn, me.state?.phase != .preparing { me.end("The audio route changed — tap the mic to start again") }
             }
         }
     }
@@ -155,8 +178,8 @@ final class DictationService: ObservableObject {
     }
 
     /// The keyboard's request when Prosper was opened by hand after its hop failed.
-    private func takePending() {
-        guard !warm, let r = store?.request, abs(r.date.timeIntervalSinceNow) < Dictation.leftover,
+    func takePending() {
+        guard !warm, let r = store?.request, r.id != taken, abs(r.date.timeIntervalSinceNow) < Dictation.leftover,
               store?.state?.id != r.id else { return }
         showing = true
         start(r.id)
@@ -164,10 +187,37 @@ final class DictationService: ObservableObject {
 
     /// Also the terminal's mic key (#604), in place: no sheet. The request is taken up at
     /// once, so its `DictationClient` finds it on the return (`appear`).
-    func start(_ id: UUID) {
+    func start(_ id: UUID) { start(id, voice: nil) }
+
+    /// #3329: a voice message, whatever runs now dropped. `.tap` ends on a pause, `.hold` when told.
+    /// Called again while `id` runs, it only changes the mode: a press starts as a hold, and a quick
+    /// release makes it a tap. Follow `state` while its `id` is this one; another id there: replaced.
+    func startVoice(_ id: UUID, _ mode: VoicePause.Mode) {
+        if voice?.id == id, runs(id) { voice?.mode = mode; return }
+        start(id, voice: Voice(id: id, mode: mode, start: now()))
+    }
+
+    /// #3329: done talking: `state` goes on to `.ended` with the text in `phrases`. Nothing if `id` is over.
+    func endVoice(_ id: UUID) { finishVoice(id, .asked) }
+
+    /// #3329: ✕, also while the text is on its way: `.ended` without words. Nothing if `id` is over.
+    func cancelVoice(_ id: UUID) { finishVoice(id, .cancelled) }
+
+    /// #3329: why the voice message in `state` ended; nil while it runs, or when it stopped otherwise
+    /// (a call, the mic, the model: `note`). Send only after `.pause` and `.asked`.
+    var voiceEnding: VoicePause.Ending? { voice?.ending }
+
+    /// #3329: a voice card opens (true) or closes: the speech model, once loaded, stays meanwhile.
+    func keepModel(_ on: Bool) { models.forEach { $0.keep(on) } }
+
+    private func start(_ id: UUID, voice new: Voice?) {
         guard !(warm && state?.id == id), #available(iOS 26, *) else { return }
         halt()
-        model = SpeechModel.current()   // #2443
+        logVoice()   // #3329: replaced
+        audio.reset()
+        voice = new
+        if new == nil { taken = id }
+        model = SpeechModel.current(among: models)   // #2443
         model.dictationStarted(language: language)   // #2413: its load, alongside the mic's start
         modelPhase = model.$phase.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.modelMoved() }
         write(Dictation.State(id: id, phase: .preparing, heartbeat: Date()))
@@ -179,7 +229,7 @@ final class DictationService: ObservableObject {
     private func modelMoved() {
         guard let s = state, warm else { return }
         if s.loading != Self.loading(s.phase, model: model) { update { _ in } }
-        if Self.endsEarly(s.phase, engine: engineChoice, model: model.phase) { Task { await finish(cancel: false) } }
+        if Self.endsEarly(s.phase, engine: engineChoice, model: model.phase) { Task { [voice] in await finish(cancel: false, voice: voice?.id) } }
     }
 
     @available(iOS 26, *)
@@ -194,36 +244,46 @@ final class DictationService: ObservableObject {
         let mine = { [weak self] in self?.runs(id) ?? false }
         do {
             status = "Asking for the microphone…"
-            guard let mic = try await Self.step(mine, { await AVAudioApplication.requestRecordPermission() }) else { return }
-            guard mic else {
+            guard let allowed = try await Self.step(mine, { await mic.ask() }) else { return }
+            guard allowed else {
                 return end("Microphone access is off — allow it in Settings › Apps › Prosper")
             }
             engineChoice = choice
             held = ""
             if choice != .parakeet(preview: false) {
                 status = "Asking for Speech Recognition…"   // #656: the second prompt, its own words
-                guard let speech = try await Self.step(mine, {
-                    await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } })
-                }) else { return }
+                guard let speech = try await Self.step(mine, { await askSpeech() }) else { return }
                 guard speech == .authorized else {
                     return end("Speech Recognition is off — allow it in Settings › Apps › Prosper")
                 }
                 guard let t = try await Self.step(mine, late: { t in Task { await t.halt(cancel: true) } }, {
-                    try await Transcription.start(status: { [weak self] in if mine() { self?.status = $0 } },
-                                                  heard: { [weak self] in if mine() { self?.heard($0, final: $1) } })
+                    try await startApple({ [weak self] in if mine() { self?.status = $0 } },
+                                         { [weak self] in if mine() { self?.heard($0, final: $1) } })
                 }) else { return }
                 transcription = t
                 t.attach(to: feed)
             }
-            if choice != .apple {   // #2413
+            if choice != .apple || voice != nil {   // #2413; #3329: with Apple alone for its levels
                 audio.reset()
                 recording.attach(Recording.format) { [audio] in audio.append($0) }
-                live = LivePreview(model)
             }
-            if !engine.isRunning { try startMic() }
+            if choice != .apple { live = LivePreview(model) }
+            if !mic.isRunning() {
+                try mic.start(Self.tap(feed, recording))
+                micOn = true
+            }
             status = nil
-            heardAt = Date()
+            heardAt = now()
+            voice?.listening = heardAt
             update { $0.phase = .listening }
+            if voice != nil {   // #3329
+                let beat = Timer(timeInterval: VoicePause.slot, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.checkPause() }
+                }
+                RunLoop.main.add(beat, forMode: .common)   // also while something scrolls
+                pauseBeat?.invalidate()
+                pauseBeat = beat
+            }
             modelMoved()   // #3315: it may have failed before
         } catch {
             end("The mic couldn't start: \(error.localizedDescription)")
@@ -245,17 +305,13 @@ final class DictationService: ObservableObject {
         return nil
     }
 
-    private func startMic() throws {
-        let session = AVAudioSession.sharedInstance()
-        // Mixable, so music plays on; the speaker, not the earpiece, for what plays.
-        try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
-        try session.setActive(true)
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0), block: Self.tap(feed, recording))
-        engine.prepare()
-        try engine.start()
-        micOn = true
+    nonisolated private static func askSpeechRecognition() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
+    }
+
+    private static func apple(status: @escaping (String?) -> Void, heard: @escaping (String, Bool) -> Void) async throws -> LiveSpeech {
+        guard #available(iOS 26, *) else { throw CancellationError() }   // `start` has checked
+        return try await Transcription.start(status: status, heard: heard)
     }
 
     /// Built off the main actor: the block runs on the audio thread.
@@ -269,8 +325,8 @@ final class DictationService: ObservableObject {
             pings = DarwinPings([.start, .stop, .cancel]) { [weak self] in self?.ping($0) }
         }
         if beat == nil {
-            beat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                Task { @MainActor in DictationService.shared.tick() }
+            beat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tick() }
             }
             beat?.tolerance = 0.2   // #764: well inside `Dictation.stale`; iOS may batch the wakeups
         }
@@ -296,7 +352,7 @@ final class DictationService: ObservableObject {
             return update { _ in }
         }
         if let loud = audio.loudAt, loud > heardAt { heardAt = loud }   // #2413: no preview words without Apple's
-        if s.phase == .listening, Date().timeIntervalSince(heardAt) >= Dictation.quiet {
+        if voice == nil, s.phase == .listening, now().timeIntervalSince(heardAt) >= Dictation.quiet {   // #3329: a voice message has `checkPause`
             Task { await finish(cancel: false) }
         } else if s.phase == .listening, let live,
                   ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,   // #2414: a hot phone skips the preview; Done's pass still runs
@@ -308,15 +364,22 @@ final class DictationService: ObservableObject {
 
     /// Done (the last phrase finalized and kept) or ✕ (the tail dropped). #2440: then the mic
     /// ready (`rest`), not off; ✕'s at once, Done's once its last phrase is read. The next
-    /// dictation starts with no hop.
-    private func finish(cancel: Bool) async {
-        let t: AnyObject? = transcription
+    /// dictation starts with no hop. #3329: `voice`, the message it is for, nil for a keyboard's: a
+    /// keyboard's Done or ✕ never ends a voice message, and a late end never a newer dictation.
+    private func finish(cancel: Bool, voice asked: UUID? = nil) async {
+        guard voice?.id == asked, asked == nil || state?.id == asked else { return }
+        let t = transcription
         let recorded = engineChoice != .apple && (state?.phase == .listening || state?.phase == .finishing)
-        guard #available(iOS 26, *), t != nil || recorded else {
+        guard t != nil || recorded else {
+            if cancel, voice != nil, state?.phase == .finishing {   // #3329: ✕ while Apple's last phrase is awaited
+                rest()
+                return update { $0.phase = .ended }
+            }
             // #2413: ✕ while Parakeet transcribes drops its text.
             if var s = state, s.stopPreparing() || (cancel && s.dropTranscribing()) { rest(); write(s) }
             return
         }
+        stopClock()
         transcription = nil
         engineChoice = .apple
         recording.detach()
@@ -325,7 +388,11 @@ final class DictationService: ObservableObject {
         preview?.stop()
         let id = state?.id
         if cancel { audio.reset(); rest() } else { feed.detach(); update { $0.phase = .finishing } }
-        if let t = t as? Transcription { await t.halt(cancel: cancel) }
+        if !recorded { audio.reset() }   // #3329: only its levels were wanted
+        if let t {
+            if cancel || voice == nil { await t.halt(cancel: cancel) }
+            else if await !Self.bounded(Dictation.finishLimit, { await t.halt(cancel: false) }) { Task { await t.halt(cancel: true) } }
+        }
         if !cancel, state?.id == id { rest() }   // not a newer dictation's mic
         guard state?.id == id, state?.phase == .listening || state?.phase == .finishing else { return }
         guard !cancel, recorded else {
@@ -340,19 +407,65 @@ final class DictationService: ObservableObject {
         update { $0.phase = .transcribing }
         keepAlive()
         await preview?.settled()   // #2414: never two passes at once
+        // #3329: ended or replaced meanwhile: the recording and the model may be a newer one's.
+        guard state?.id == id, state?.phase == .transcribing else {
+            if state?.id == id { audio.reset() }
+            return
+        }
         var text: String?, short = false
-        do { text = try await model.transcribe(audio.take(), language: language) }   // #2441
+        let samples = voice == nil ? audio.take() : VoicePause.padded(audio.take())
+        do { text = try await transcribe(model, samples, language) }   // #2441
         catch { short = error as? SpeechModel.ModelError == .shortOfMemory }   // #3315
         guard state?.id == id, state?.phase == .transcribing else { return }
         rest()
         update { $0.settle(text, shortOfMemory: short) }
     }
 
+    /// #3329: `work` over within `limit`; false: it still runs.
+    static func bounded(_ limit: TimeInterval, _ work: @escaping () async -> Void) async -> Bool {
+        var over = false
+        Task { await work(); over = true }
+        return await SpeechModel.wait(within: limit, while: { true }) { over ? true : nil } != nil
+    }
+
+    /// #3329: ten times a second while a voice message listens.
+    private func checkPause() {
+        guard let v = voice, v.ending == nil, let since = v.listening, state?.phase == .listening else {
+            pauseBeat?.invalidate()
+            pauseBeat = nil
+            return
+        }
+        let t = now()
+        if let ending = VoicePause.ending(levels: audio.levels, words: v.words.map { $0.timeIntervalSince(since) },
+                                          at: t.timeIntervalSince(since), mode: v.mode) { finishVoice(v.id, ending) }
+    }
+
+    /// The first ending counts, but ✕ wins over any.
+    private func finishVoice(_ id: UUID, _ ending: VoicePause.Ending) {
+        guard voice?.id == id, runs(id), voice?.ending == nil || ending == .cancelled else { return }
+        voice?.ending = ending
+        Task { await finish(cancel: ending.dropsWords, voice: id) }
+    }
+
+    /// #3329: the end of listening, for the log.
+    private func stopClock() {
+        guard let since = voice?.listening, voice?.stopped == nil else { return }
+        voice?.stopped = now()
+        voice?.speech = VoicePause.lastSpeech(audio.levels).map { since.addingTimeInterval(Double($0 + 1) * VoicePause.slot) }
+    }
+
+    /// #3329: one line per voice message, times only, never words.
+    private func logVoice() {
+        guard let v = voice, !v.logged else { return }
+        voice?.logged = true
+        log(v.line(end: now(), how: v.ending?.rawValue ?? (warm ? "replaced" : "stopped")))
+    }
+
     /// #2414: Parakeet previews now: Apple's English preview off for this dictation.
     private func stopApple() {
         guard transcription != nil else { return }
         feed.detach()
-        if #available(iOS 26, *), let t = transcription as? Transcription { Task { await t.halt(cancel: true) } }
+        if let t = transcription { Task { await t.halt(cancel: true) } }
         transcription = nil
     }
 
@@ -363,7 +476,7 @@ final class DictationService: ObservableObject {
 
     private func heard(_ text: String, final: Bool) {
         guard let s = state, s.phase == .listening || s.phase == .finishing else { return }
-        heardAt = Date()
+        heardAt = now()
         update { $0.heard(text, final: final, preview: engineChoice != .apple, held: &held) }
     }
 
@@ -382,10 +495,8 @@ final class DictationService: ObservableObject {
     private func micOff() {
         halt()
         ready = MicReady()
-        if engine.isRunning { engine.stop() }
+        mic.stop()
         micOn = false
-        engine.inputNode.removeTap(onBus: 0)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         beat?.invalidate()
         beat = nil
         pings = nil
@@ -395,10 +506,11 @@ final class DictationService: ObservableObject {
     /// #2440: the dictation over, the mic kept ready for the next: its input cut (`halt`, so
     /// nothing is transcribed or kept), the engine, the heartbeat and the pings on. Off instead
     /// when the mic never started (Done or ✕ while it got ready), and (#2447) when Prosper is the
-    /// app in front: the ready mic saves the system keyboard's hop, and Prosper's own mic needs none.
+    /// app in front: the ready mic saves the system keyboard's hop, and Prosper's own mic needs none
+    /// (#3329: nor does a voice message, wherever Prosper is).
     private func rest() {
         halt()
-        guard micOn, engine.isRunning, UIApplication.shared.applicationState != .active else { return micOff() }
+        guard voice == nil, micOn, mic.isRunning(), !inFront() else { return micOff() }
         ready.rest(at: Date())
         status = nil
     }
@@ -406,9 +518,10 @@ final class DictationService: ObservableObject {
     /// The running dictation dropped: its input cut here, at once, so a late stop never cuts
     /// the next one's.
     private func halt() {
+        stopClock()
         feed.detach()
         recording.detach()
-        if #available(iOS 26, *), let t = transcription as? Transcription { Task { await t.halt(cancel: true) } }
+        if let t = transcription { Task { await t.halt(cancel: true) } }
         transcription = nil
         live?.stop()   // #2414
         live = nil
@@ -422,12 +535,121 @@ final class DictationService: ObservableObject {
 
     private func write(_ s: Dictation.State) {
         var s = s
+        if voice != nil {   // #3329
+            if voice?.ending?.dropsWords == true, !s.isRunning { s.phrases = []; s.tail = "" }
+            if s.phrases != state?.phrases || s.tail != state?.tail, !(s.phrases.isEmpty && s.tail.isEmpty) { voice?.words = now() }
+        }
         s.micBeat = micOn ? Date() : nil   // #2440
         s.loading = Self.loading(s.phase, model: model)   // #3315
-        if !s.isRunning { SpeechModel.all.forEach { $0.dictationEnded() } }   // #2413: its idle release
+        if !s.isRunning { models.forEach { $0.dictationEnded() } }   // #2413: its idle release
         state = s
-        store?.state = s
+        store?.state = voice == nil ? s : s.wordless
         DarwinPings.post(.changed)
+        if !s.isRunning { logVoice() }
+    }
+}
+
+/// The mic behind `DictationService`; tests put their own in, so none records.
+struct Mic {
+    var ask: () async -> Bool
+    var start: (@escaping AVAudioNodeTapBlock) throws -> Void
+    /// Off, its tap gone, the session given back.
+    var stop: () -> Void
+    var isRunning: () -> Bool
+
+    static func real(_ engine: AVAudioEngine) -> Mic {
+        Mic(ask: { await AVAudioApplication.requestRecordPermission() }, start: { tap in
+            let session = AVAudioSession.sharedInstance()
+            // Mixable, so music plays on; the speaker, not the earpiece, for what plays.
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+            try session.setActive(true)
+            let input = engine.inputNode
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0), block: tap)
+            engine.prepare()
+            try engine.start()
+        }, stop: {
+            if engine.isRunning { engine.stop() }
+            engine.inputNode.removeTap(onBus: 0)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }, isRunning: { engine.isRunning })
+    }
+}
+
+/// #3329: a voice message being dictated: how it ends, and its times for the log.
+private struct Voice {
+    let id: UUID
+    var mode: VoicePause.Mode
+    let start: Date
+    var listening: Date?
+    /// The live words last changed.
+    var words: Date?
+    var speech: Date?
+    var stopped: Date?
+    var ending: VoicePause.Ending?
+    var logged = false
+
+    /// Seconds after the start.
+    func line(end: Date, how: String) -> String {
+        let after = { (d: Date?) in d.map { String(format: "%.2f", $0.timeIntervalSince(start)) } ?? "-" }
+        return "voice \(mode.rawValue) \(how): mic \(after(listening)), last speech \(after(speech)), listening over \(after(stopped)), text \(after(end))"
+    }
+}
+
+/// #3329: when a voice message is over, from how loud each tenth of a second was. Speech is what
+/// stands out from the quietest moment around it, so a noisy place still has pauses; `fixed` as well,
+/// so a quiet room's rustle isn't speech. The floor is looked for on both sides, so talking from the
+/// very start counts once the first gap comes.
+enum VoicePause {
+    enum Mode: String { case tap, hold }
+
+    enum Ending: String {
+        case pause
+        /// `endVoice`: a release, or a tap that sends now.
+        case asked
+        case cancelled, noSpeech
+        /// Stopped at `longest`, the words kept; not to be sent unasked.
+        case tooLong
+
+        var dropsWords: Bool { self == .cancelled || self == .noSpeech }
+    }
+
+    /// Seconds each level covers.
+    static let slot = 0.1
+    static let pause = 15, noSpeech: TimeInterval = 8, longest: TimeInterval = 180
+    /// About -40 dBFS, as `Recording.loud`; the floor: the quietest 0.3 s within 5 s, times 3.
+    static let fixed: Float = 0.01, above: Float = 3
+    private static let quietest = 3, near = 50
+
+    /// Why it ends now, nil to go on. `at` and `words` (when the live words last changed) in seconds
+    /// of listening. The words count only where no speech was loud enough, and at twice the pause:
+    /// they come in steps of a second or more. Holding has no pause, only the longest.
+    static func ending(levels: [Float], words: TimeInterval?, at now: TimeInterval, mode: Mode) -> Ending? {
+        if now >= longest { return .tooLong }
+        guard mode == .tap else { return nil }
+        if let last = lastSpeech(levels) { return levels.count - 1 - last >= pause ? .pause : nil }
+        if let words { return now - words >= 2 * Double(pause) * slot ? .pause : nil }
+        return now >= noSpeech ? .noSpeech : nil
+    }
+
+    /// The last level that is speech; a lone loud one is a click or a knock.
+    static func lastSpeech(_ levels: [Float]) -> Int? {
+        func loud(_ i: Int) -> Bool {
+            guard levels.indices.contains(i), levels[i] >= fixed, let floor = floor(levels, around: i) else { return false }
+            return levels[i] >= above * floor
+        }
+        return levels.indices.last { loud($0) && (loud($0 - 1) || loud($0 + 1)) }
+    }
+
+    private static func floor(_ levels: [Float], around i: Int) -> Float? {
+        let from = max(0, i - near), to = min(levels.count, i + near + 1) - quietest
+        guard from <= to else { return nil }
+        return (from...to).map { levels[$0..<$0 + quietest].reduce(0, +) / Float(quietest) }.min()
+    }
+
+    /// A second of sound at least, silence after the words: the models hear nothing in less.
+    static func padded(_ samples: [Float]) -> [Float] {
+        samples.isEmpty ? samples : samples + [Float](repeating: 0, count: max(0, 16_000 - samples.count))
     }
 }
 
@@ -445,6 +667,9 @@ struct MicReady: Equatable {
 }
 
 extension Dictation.State {
+    /// #3329: a voice message as the keyboards see it: a keyboard types what it reads, so no words.
+    var wordless: Self { Self(id: id, phase: phase, heartbeat: heartbeat, micBeat: micBeat) }
+
     /// Done or ✕ before it listens (nothing transcribing yet): `id` over there, and `begin`,
     /// no longer running, never turns the mic on (#2412). False, nothing changed, in any
     /// other phase.
@@ -503,19 +728,31 @@ private final class Recording: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var lastLoud: Date?
+    private var slots: [Float] = []
 
     var loudAt: Date? { lock.withLock { lastLoud } }
+    /// #3329: how loud each `VoicePause.slot` was, from the start.
+    var levels: [Float] { lock.withLock { slots } }
 
-    func reset() { lock.withLock { samples = []; lastLoud = nil } }
+    func reset() { lock.withLock { samples = []; lastLoud = nil; slots = [] } }
 
     func append(_ buffer: AVAudioPCMBuffer) {
         guard let data = buffer.floatChannelData?[0] else { return }
         let chunk = UnsafeBufferPointer(start: data, count: Int(buffer.frameLength))
-        let rms = chunk.isEmpty ? 0 : (chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count)).squareRoot()
+        let rms = Self.rms(chunk)
         lock.withLock {
             samples.append(contentsOf: chunk)
+            while samples.count >= (slots.count + 1) * Self.slot {
+                slots.append(samples[slots.count * Self.slot..<(slots.count + 1) * Self.slot].withUnsafeBufferPointer(Self.rms))
+            }
             if rms >= Self.loud { lastLoud = Date() }
         }
+    }
+
+    private static let slot = Int(16_000 * VoicePause.slot)
+
+    private static func rms(_ chunk: UnsafeBufferPointer<Float>) -> Float {
+        chunk.isEmpty ? 0 : (chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count)).squareRoot()
     }
 
     /// #2414: the samples from `offset` on, kept for the final pass.
@@ -526,7 +763,7 @@ private final class Recording: @unchecked Sendable {
 
 /// The mic tap's side, on the audio thread: buffers go on only while a dictation listens,
 /// converted to the analyzer's format.
-private final class Feed: @unchecked Sendable {
+final class Feed: @unchecked Sendable {
     private let lock = NSLock()
     private var sink: ((AVAudioPCMBuffer) -> Void)?
     private var format: AVAudioFormat?
@@ -558,9 +795,15 @@ private final class Feed: @unchecked Sendable {
     }
 }
 
+/// Apple's live words of one dictation: `Transcription`, a fake in tests.
+protocol LiveSpeech: AnyObject {
+    func attach(to feed: Feed)
+    func halt(cancel: Bool) async
+}
+
 /// One dictation's analyzer, its input, and the reader of its results.
 @available(iOS 26, *)
-private final class Transcription {
+private final class Transcription: LiveSpeech {
     let analyzer: SpeechAnalyzer
     let input: AsyncStream<AnalyzerInput>.Continuation
     let reader: Task<Void, Never>
