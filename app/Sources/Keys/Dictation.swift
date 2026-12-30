@@ -44,6 +44,8 @@ enum Dictation {
         var short: String {
             switch self { case .auto: "Auto"; case .bg: "BG"; case .en: "EN" }
         }
+        /// #3315: the strip while the speech model loads for it.
+        var loading: String { self == .auto ? "Loading the speech model…" : "Loading \(name)…" }
         /// The chip's tap: Auto, BG, EN, round again.
         var next: Language { Self.allCases[(Self.allCases.firstIndex(of: self)! + 1) % Self.allCases.count] }
     }
@@ -85,6 +87,11 @@ enum Dictation {
         /// ready between dictations); nil with it off. Apart from `heartbeat`, so a ready mic
         /// never makes an old dictation's phrases fresh again (`leftover`).
         var micBeat: Date?
+        /// #3315: `Language.loading` while the speech model still loads, the mic already
+        /// recording; nil once it's ready or failed, and in a state saved before this.
+        var loading: String?
+        /// #3315: `loading` till there are words: they win.
+        var loadingShown: String? { tail.isEmpty ? loading : nil }
 
         /// Preparing, listening or finishing: the mic on, or on its way.
         var isRunning: Bool { phase != .ended && phase != .off }
@@ -190,7 +197,10 @@ final class DictationClient {
     enum Strip: Equatable {
         case idle, opening, starting
         case listening(String)
-        case finishing(String)
+        /// #3315: it records, the speech model not ready yet: what loads.
+        case loading(String)
+        /// `loading` (#3315): Done waits for the load.
+        case finishing(String, loading: String? = nil)
         /// Done's text with the model (#612): ✕ keeps it as spoken.
         case cleaning
     }
@@ -227,7 +237,7 @@ final class DictationClient {
     func tap() {
         switch strip {
         case .idle: start()
-        case .starting, .listening: done()
+        case .starting, .listening, .loading: done()
         case .opening, .finishing, .cleaning: break
         }
     }
@@ -276,7 +286,7 @@ final class DictationClient {
         let live = s?.warm(at: t) ?? false
         if let s, !live {   // over: Done's end, the mic off, or the app gone
             if s.phase != .ended {
-                if case .finishing(let shown) = strip, !shown.isEmpty { insert(shown) }   // Done's, never finalized
+                if case .finishing(let shown, _) = strip, !shown.isEmpty { insert(shown) }   // Done's, never finalized
                 end()   // #2417: the strip gone first, so a hint shown in it (the terminal's) stays
                 return hint(s.note ?? "The mic stopped — tap it to start again")
             }
@@ -285,18 +295,22 @@ final class DictationClient {
         switch strip {
         case .idle, .opening, .cleaning: break
         case .starting:
-            if let s { strip = s.phase == .preparing ? .starting : .listening(s.tail) }
+            if let s { strip = s.phase == .preparing ? .starting : listening(s) }
             else if t.timeIntervalSince(since) > Dictation.ackLimit { hop() }
-        case .listening:
-            if let s { strip = .listening(s.tail) } else { end() }   // another request took the mic
-        case .finishing(let shown):
+        case .listening, .loading:
+            if let s { strip = listening(s) } else { end() }   // another request took the mic
+        case .finishing(let shown, let loading):
             if t.timeIntervalSince(since) > Dictation.finishLimit, s?.phase != .transcribing {   // #2413
                 if !shown.isEmpty { insert(shown) }
                 end(cleaning: clean())
-            } else if let s, !s.tail.isEmpty {
-                strip = .finishing(s.tail)
+            } else if let s, !s.tail.isEmpty || s.loading != loading {
+                strip = .finishing(s.tail.isEmpty ? shown : s.tail, loading: s.loading)
             }
         }
+    }
+
+    private func listening(_ s: Dictation.State) -> Strip {
+        s.loadingShown.map(Strip.loading) ?? .listening(s.tail)
     }
 
     private func start() {
@@ -367,7 +381,7 @@ final class DictationClient {
 }
 
 /// The strip over the suggestion bar while dictating (#598): a red dot, the words not yet
-/// typed, Done and ✕; while cleaning up (#612) a spinner in the dot's place, ✕ to keep it as spoken.
+/// typed, Done and ✕; while the speech model loads (#3315) or cleaning up (#612) a spinner in the dot's place, ✕ to keep it as spoken.
 /// #2441: by Done, the language chip: a tap cycles Auto, BG, EN, in the App Group's
 /// `Dictation.languageKey`, which the app reads at the next Parakeet pass and dictation start.
 final class DictationStrip: UIView {
@@ -467,19 +481,22 @@ final class DictationStrip: UIView {
         languageButton.isHidden = doneButton.isHidden
         showLanguage()
         cancelButton.accessibilityLabel = strip == .cleaning ? "Keep as spoken" : "Cancel dictation"
+        var busy = strip == .cleaning
         switch strip {
         case .idle: text = ""
         case .opening: text = "Opening Prosper…"
         case .starting: text = "Starting the mic…"
         case .listening(let tail): text = tail.isEmpty ? "Listening…" : tail
-        case .finishing(let tail): text = tail + "…"
+        case .loading(let what): text = what; busy = true
+        case .finishing("", let what?): text = what; busy = true
+        case .finishing(let tail, _): text = tail + "…"
         case .cleaning: text = "Cleaning up…"
         }
         label.accessibilityLabel = text
         fit()
         setNeedsLayout()
-        dot.isHidden = strip == .idle || strip == .opening || strip == .cleaning
-        if strip == .cleaning { spinner.startAnimating() } else { spinner.stopAnimating() }
+        dot.isHidden = strip == .idle || strip == .opening || busy
+        if busy { spinner.startAnimating() } else { spinner.stopAnimating() }
         if case .listening = strip {
             if dot.layer.animation(forKey: "pulse") == nil {
                 let pulse = CABasicAnimation(keyPath: "opacity")

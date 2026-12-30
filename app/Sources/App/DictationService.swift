@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFAudio
+import Combine
 import Speech
 
 /// Prosper's side of the keyboards' speech-to-text (#598). A keyboard can't record, and an app
@@ -65,6 +66,8 @@ final class DictationService: ObservableObject {
     private var held = ""
     /// #2443: the dictation's speech model, picked at its start.
     private var model = SpeechModel.parakeet
+    /// #3315: its load, followed for the strip.
+    private var modelPhase: AnyCancellable?
     /// #2414: Parakeet's live words once the model is ready; nil with Apple alone.
     private var live: LivePreview?
 
@@ -90,6 +93,27 @@ final class DictationService: ObservableObject {
         case .bg: return .parakeet(preview: false)
         case .en: return .parakeet(preview: true)
         }
+    }
+
+    /// #3315: a model on the phone whose last load failed is still the dictation's: Done tries it
+    /// again, and says why if it can't. Only one not on the phone is Apple's, or the download note.
+    static func chooseEngine(for model: SpeechModel, preferred: [String], language: Dictation.Language) -> Engine? {
+        chooseEngine(for: model.isOnPhone ? .downloaded : model.phase, preferred: preferred, language: language)
+    }
+
+    /// #3315: what the strip says while the dictation's model loads and it records, or Done waits.
+    static func loading(_ phase: Dictation.State.Phase, model: SpeechModel) -> String? {
+        switch phase {
+        case .listening, .finishing, .transcribing: model.phase == .loading ? model.language.loading : nil
+        case .preparing, .ended, .off: nil
+        }
+    }
+
+    /// #3315: the load failed with no words of Apple's to go on with: as Done at once, which
+    /// tries the load again over what was said and else says why, not "Listening…" to nobody.
+    static func endsEarly(_ phase: Dictation.State.Phase, engine: Engine, model: SpeechModel.Phase) -> Bool {
+        guard case .failed = model else { return false }
+        return phase == .listening && engine == .parakeet(preview: false)
     }
 
     /// #2441: the App Group's, read afresh: the strip's chip may change it mid-dictation.
@@ -145,34 +169,52 @@ final class DictationService: ObservableObject {
         halt()
         model = SpeechModel.current()   // #2443
         model.dictationStarted(language: language)   // #2413: its load, alongside the mic's start
+        modelPhase = model.$phase.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.modelMoved() }
         write(Dictation.State(id: id, phase: .preparing, heartbeat: Date()))
         keepAlive()
         Task { await begin(id) }
     }
 
+    /// #3315: the model ready, or its load failed: the strip follows at once.
+    private func modelMoved() {
+        guard let s = state, warm else { return }
+        if s.loading != Self.loading(s.phase, model: model) { update { _ in } }
+        if Self.endsEarly(s.phase, engine: engineChoice, model: model.phase) { Task { await finish(cancel: false) } }
+    }
+
     @available(iOS 26, *)
     private func begin(_ id: UUID) async {
-        guard let choice = Self.chooseEngine(for: model.phase, preferred: Locale.preferredLanguages,
+        guard runs(id) else { return }   // #3315: ✕, or another start, before its turn
+        guard let choice = Self.chooseEngine(for: model, preferred: Locale.preferredLanguages,
                                              language: language) else {
             return end("Bulgarian needs the speech model — download it in Settings")   // #2441
         }
-        status = "Asking for the microphone…"
-        guard await AVAudioApplication.requestRecordPermission() else {
-            return end("Microphone access is off — allow it in Settings › Apps › Prosper")
-        }
-        engineChoice = choice
-        held = ""
+        // #3315: after each wait nothing shared is touched unless this dictation still runs (`step`);
+        // past the last one it all goes in one turn.
+        let mine = { [weak self] in self?.runs(id) ?? false }
         do {
+            status = "Asking for the microphone…"
+            guard let mic = try await Self.step(mine, { await AVAudioApplication.requestRecordPermission() }) else { return }
+            guard mic else {
+                return end("Microphone access is off — allow it in Settings › Apps › Prosper")
+            }
+            engineChoice = choice
+            held = ""
             if choice != .parakeet(preview: false) {
                 status = "Asking for Speech Recognition…"   // #656: the second prompt, its own words
-                guard await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }) == .authorized else {
+                guard let speech = try await Self.step(mine, {
+                    await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } })
+                }) else { return }
+                guard speech == .authorized else {
                     return end("Speech Recognition is off — allow it in Settings › Apps › Prosper")
                 }
-                let t = try await Transcription.start(feed: feed, status: { [weak self] in self?.status = $0 },
-                                                      heard: { [weak self] in self?.heard($0, final: $1) })
+                guard let t = try await Self.step(mine, late: { t in Task { await t.halt(cancel: true) } }, {
+                    try await Transcription.start(status: { [weak self] in if mine() { self?.status = $0 } },
+                                                  heard: { [weak self] in if mine() { self?.heard($0, final: $1) } })
+                }) else { return }
                 transcription = t
+                t.attach(to: feed)
             }
-            guard state?.id == id, warm else { return halt() }   // ended (Done or ✕ too) or replaced meanwhile
             if choice != .apple {   // #2413
                 audio.reset()
                 recording.attach(Recording.format) { [audio] in audio.append($0) }
@@ -182,9 +224,25 @@ final class DictationService: ObservableObject {
             status = nil
             heardAt = Date()
             update { $0.phase = .listening }
+            modelMoved()   // #3315: it may have failed before
         } catch {
             end("The mic couldn't start: \(error.localizedDescription)")
         }
+    }
+
+    private func runs(_ id: UUID) -> Bool { state?.id == id && warm }
+
+    /// #3315: one wait of a dictation's start. Nil once it isn't `mine` any more (Done, ✕ or a newer
+    /// start meanwhile), whatever came, an error too: `late` drops a result.
+    static func step<T>(_ mine: () -> Bool, late: (T) -> Void = { _ in }, _ work: () async throws -> T) async throws -> T? {
+        do {
+            let result = try await work()
+            if mine() { return result }
+            late(result)
+        } catch {
+            if mine() { throw error }
+        }
+        return nil
     }
 
     private func startMic() throws {
@@ -282,10 +340,12 @@ final class DictationService: ObservableObject {
         update { $0.phase = .transcribing }
         keepAlive()
         await preview?.settled()   // #2414: never two passes at once
-        let text = try? await model.transcribe(audio.take(), language: language)   // #2441
+        var text: String?, short = false
+        do { text = try await model.transcribe(audio.take(), language: language) }   // #2441
+        catch { short = error as? SpeechModel.ModelError == .shortOfMemory }   // #3315
         guard state?.id == id, state?.phase == .transcribing else { return }
         rest()
-        update { $0.settle(text) }
+        update { $0.settle(text, shortOfMemory: short) }
     }
 
     /// #2414: Parakeet previews now: Apple's English preview off for this dictation.
@@ -376,6 +436,7 @@ final class DictationService: ObservableObject {
     private func write(_ s: Dictation.State) {
         var s = s
         s.micBeat = micOn ? Date() : nil   // #2440
+        s.loading = Self.loading(s.phase, model: model)   // #3315
         if !s.isRunning { SpeechModel.all.forEach { $0.dictationEnded() } }   // #2413: its idle release
         state = s
         store?.state = s
@@ -416,15 +477,16 @@ extension Dictation.State {
 
     /// #2413: Parakeet's text of the whole recording in place of the preview (`tail`), as one
     /// phrase; nil when it failed, so the preview goes in as heard, as without Parakeet, and
-    /// with no preview, nothing and a note the keyboard shows.
-    mutating func settle(_ text: String?) {
+    /// with no preview, nothing and a note the keyboard shows (#3315: its own when memory was short).
+    mutating func settle(_ text: String?, shortOfMemory: Bool = false) {
         let final = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? tail
         if !final.isEmpty { phrases.append(final) }
         tail = ""
         phase = .ended
         if text == nil, final.isEmpty {
             phase = .off
-            note = "The speech model didn't load — tap the mic to try again"
+            note = shortOfMemory ? "Not enough free memory for the speech model — close an app and tap the mic again"
+                : "The speech model didn't load — tap the mic to try again"
         }
     }
 }
@@ -499,8 +561,11 @@ private final class Transcription {
     let analyzer: SpeechAnalyzer
     let input: AsyncStream<AnalyzerInput>.Continuation
     let reader: Task<Void, Never>
+    private let format: AVAudioFormat?
 
-    private init(analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation, reader: Task<Void, Never>) {
+    private init(analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation, reader: Task<Void, Never>,
+                 format: AVAudioFormat?) {
+        self.format = format
         self.analyzer = analyzer
         self.input = input
         self.reader = reader
@@ -508,7 +573,7 @@ private final class Transcription {
 
     /// The user's English if the engine has it, else US English; its model installed first.
     @MainActor
-    static func start(feed: Feed, status: @escaping (String?) -> Void,
+    static func start(status: @escaping (String?) -> Void,
                       heard: @escaping (String, Bool) -> Void) async throws -> Transcription {
         let want = Locale(identifier: Dictation.english(Locale.preferredLanguages))
         let module: any SpeechModule
@@ -546,12 +611,16 @@ private final class Transcription {
             try await analyzer.prepareToAnalyze(in: format)
             let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
             try await analyzer.start(inputSequence: stream)
-            feed.attach(format) { input.yield(AnalyzerInput(buffer: $0)) }
-            return Transcription(analyzer: analyzer, input: input, reader: reader)
+            return Transcription(analyzer: analyzer, input: input, reader: reader, format: format)
         } catch {
             reader.cancel()
             throw error
         }
+    }
+
+    /// The mic's input to it: the caller's step, once the dictation is sure to be its own (#3315).
+    func attach(to feed: Feed) {
+        feed.attach(format) { [input] in input.yield(AnalyzerInput(buffer: $0)) }
     }
 
     /// Done: what was heard finalized, its last results read. ✕: dropped at once. The feed is
@@ -584,9 +653,14 @@ struct DictationScreen: View {
                     Label("Getting the mic ready…", systemImage: "mic")
                         .font(.title2.weight(.semibold))
                 case .listening?, .finishing?, .transcribing?:
-                    Label("Listening — now go back", systemImage: "mic.fill")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.red)
+                    if let loading = service.state?.loadingShown {   // #3315
+                        Label { Text(loading) } icon: { ProgressView() }
+                            .font(.title2.weight(.semibold))
+                    } else {
+                        Label("Listening — now go back", systemImage: "mic.fill")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
                     Text("Keep talking: the Prosper keyboard types what you say.")
                         .foregroundStyle(.secondary)
                 case .ended? where service.micLive:   // #2440

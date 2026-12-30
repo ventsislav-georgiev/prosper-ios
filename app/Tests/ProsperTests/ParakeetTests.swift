@@ -1,3 +1,4 @@
+import FluidAudio
 import XCTest
 import UIKit
 @testable import Prosper
@@ -444,5 +445,443 @@ extension ParakeetTests {
         s.settle("Здравей, как си?")
         XCTAssertEqual(s.phrases, ["Здравей, как си?"])
         XCTAssertEqual(s.tail, "")
+    }
+}
+
+// MARK: #3315 a dictation right after a release
+
+/// A phone with room for one model: loads and slow releases counted, no real model.
+@MainActor
+private final class FakePhone {
+    var total: UInt64 = 3_000 << 20
+    var held = 0
+    var loads: [String] = []
+    var running = 0, mostRunning = 0, mostHeld = 0
+    var loadTime: UInt64 = 50_000_000
+    var releaseTime: UInt64 = 800_000_000
+    var fails = false
+
+    func model(_ kind: SpeechModel.Kind, onPhone: Bool = true, phase: SpeechModel.Phase = .downloaded) -> SpeechModel {
+        let real = SpeechModel.Spec.of(kind)
+        let missing = SpeechModel.File(path: "missing", size: 1, sha256: "")
+        let spec = SpeechModel.Spec(kind: kind, title: "", repository: "", revision: "test3315", folder: "",
+                                    files: onPhone ? [] : [missing], loadMemory: real.loadMemory)
+        let model = SpeechModel(kind, phase: phase, spec: spec)
+        model.settleWait = 0.6
+        model.freeMemory = { [self] in max(1, total - min(total, UInt64(held) * (2_000 << 20))) }
+        model.read = { [self] _, prompt in
+            loads.append(prompt.rawValue)
+            running += 1
+            held += 1
+            mostRunning = max(mostRunning, running)
+            mostHeld = max(mostHeld, held)
+            // As a real load: cancelling it doesn't cut it short.
+            await Task.detached { [loadTime] in try? await Task.sleep(nanoseconds: loadTime) }.value
+            running -= 1
+            if fails { held -= 1; throw SpeechModel.ModelError.corrupt("x") }
+            return .parakeet(AsrManager(config: .default))
+        }
+        model.cleanup = { [self] _ in
+            await Task.detached { [releaseTime] in try? await Task.sleep(nanoseconds: releaseTime) }.value
+            // iOS counts it as free a little after.
+            Task { try? await Task.sleep(nanoseconds: 200_000_000); held -= 1 }
+        }
+        return model
+    }
+}
+
+extension ParakeetTests {
+    private func until(_ what: String, line: UInt = #line, _ done: () -> Bool) async {
+        let ok = await SpeechModel.wait(within: 5, while: { true }) { done() ? true : nil }
+        XCTAssertNotNil(ok, what, line: line)
+    }
+
+    private func engine(_ model: SpeechModel, _ language: Dictation.Language) -> DictationService.Engine? {
+        DictationService.chooseEngine(for: model, preferred: ["bg-BG"], language: language)
+    }
+
+    /// Too short to transcribe: "" with a model, else a throw.
+    private var short: [Float] { [Float](repeating: 0, count: 100) }
+
+    /// The reported case: English, then Bulgarian at once, and back: Nemotron loads again for the
+    /// prompt once the old one is gone, and the dictation is the speech model's all along.
+    func testALanguageSwitchLoadsNemotronAgainOnceTheOldOneIsGone() async throws {
+        let phone = FakePhone()
+        let model = phone.model(.nemotron)
+        model.dictationStarted(language: .en)
+        await until("loaded") { model.phase == .ready }
+        for (n, language) in [Dictation.Language.bg, .en, .auto, .bg].enumerated() {
+            model.dictationEnded()
+            model.dictationStarted(language: language)
+            XCTAssertEqual(engine(model, language), .parakeet(preview: language == .en), "\(language)")
+            let text = try await model.transcribe(short, language: language)   // Done at once waits for it
+            XCTAssertEqual(text, "")
+            XCTAssertEqual(model.phase, .ready, "\(language)")
+            XCTAssertEqual(phone.loads.count, n + 2)
+            XCTAssertEqual(phone.loads.last, SpeechModel.prompt(language).rawValue)
+        }
+        XCTAssertEqual(phone.mostHeld, 1, "never two in memory")
+
+        // The strip's chip mid-dictation: this one keeps its prompt, the next loads the new one's.
+        _ = try await model.transcribe(short, language: .en)
+        XCTAssertEqual(phone.loads.count, 5)
+        model.dictationEnded()
+        model.dictationStarted(language: .en)
+        _ = try await model.transcribe(short, language: .en)
+        XCTAssertEqual(phone.loads.last, SpeechModel.prompt(.en).rawValue)
+        XCTAssertEqual(phone.held, 1)
+        model.release()
+        await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+    }
+
+    /// Languages switched while the first load still runs: one load at a time, the last language's,
+    /// none for the ones dropped before their turn.
+    func testLanguageSwitchesDuringTheFirstLoadRunOneLoadAtATime() async throws {
+        let phone = FakePhone()
+        phone.loadTime = 500_000_000
+        let model = phone.model(.nemotron)
+        model.dictationStarted(language: .en)
+        await until("loading") { phone.running == 1 }
+        for language in [Dictation.Language.bg, .en, .bg] {
+            model.dictationEnded()
+            model.dictationStarted(language: language)
+            XCTAssertEqual(engine(model, language), .parakeet(preview: language == .en))
+        }
+        _ = try await model.transcribe(short, language: .bg)
+        XCTAssertEqual(phone.loads, [.en, .bg].map { SpeechModel.prompt($0).rawValue })
+        XCTAssertEqual(phone.mostRunning, 1)
+        XCTAssertEqual(phone.mostHeld, 1)
+        model.release()
+        await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+    }
+
+    /// ✕ during a load lets the model go as the load ends; so does the other model's turn.
+    /// The mic tapped right then still gets the speech model, Bulgarian and Automatic.
+    func testAStartRightAfterAReleaseUsesTheSpeechModel() async throws {
+        for language in [Dictation.Language.bg, .auto] {
+            let phone = FakePhone()
+            phone.loadTime = 500_000_000
+            let parakeet = phone.model(.parakeet), nemotron = phone.model(.nemotron)
+            nemotron.dictationStarted(language: language)
+            await until("loading") { phone.running == 1 }
+            nemotron.dictationEnded()   // ✕
+            await until("let go") { nemotron.phase == .downloaded }
+            XCTAssertEqual(phone.held, 1, "still on its way out")
+            nemotron.dictationStarted(language: language)
+            XCTAssertEqual(engine(nemotron, language), .parakeet(preview: false))
+            _ = try await nemotron.transcribe(short, language: language)
+            XCTAssertEqual(nemotron.phase, .ready)
+
+            nemotron.dictationEnded()
+            SpeechModel.releaseOthers(than: parakeet, in: [parakeet, nemotron])
+            parakeet.dictationStarted(language: language)
+            XCTAssertEqual(engine(parakeet, language), .parakeet(preview: false))
+            _ = try await parakeet.transcribe(short, language: language)
+            XCTAssertEqual(phone.mostHeld, 1)
+            parakeet.release()
+            await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+        }
+    }
+
+    /// ✕ while the load waits its turn: it never runs, nothing stays; the next start loads.
+    func testACancelWhileTheLoadWaitsLoadsNothing() async throws {
+        let phone = FakePhone()
+        let model = phone.model(.nemotron)
+        model.dictationStarted(language: .en)
+        await until("loaded") { model.phase == .ready }
+        model.dictationEnded()
+        model.dictationStarted(language: .bg)
+        model.dictationEnded()
+        await until("given up") { model.phase == .downloaded }
+        XCTAssertEqual(phone.loads.count, 1)
+        XCTAssertEqual(phone.held, 0)
+        model.dictationStarted(language: .bg)
+        _ = try await model.transcribe(short, language: .bg)
+        XCTAssertEqual(phone.loads.last, SpeechModel.prompt(.bg).rawValue)
+        model.idleDelay = .milliseconds(50)
+        model.dictationEnded()
+        await until("idle release") { model.phase == .downloaded && phone.held == 0 && SpeechModel.leaving == 0 }
+    }
+
+    /// Released while it waits for memory that comes that moment: it doesn't load after all.
+    func testAReleaseWhileTheLoadWaitsForMemoryLoadsNothing() async {
+        let phone = FakePhone()
+        phone.total = 1_000 << 20
+        let model = phone.model(.nemotron)
+        model.dictationStarted(language: .bg)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(model.phase, .loading)
+        phone.total = 3_000 << 20
+        model.release()
+        await until("gone") { SpeechModel.leaving == 0 }
+        XCTAssertEqual(phone.loads, [])
+    }
+
+    /// The old one not gone within `leaveWait`: no second load beside it; the next start tries again.
+    func testTheWaitForTheOldModelIsBounded() async throws {
+        let phone = FakePhone()
+        phone.total = 9_000 << 20
+        phone.releaseTime = 1_500_000_000
+        let model = phone.model(.nemotron)
+        model.leaveWait = 0.2
+        model.dictationStarted(language: .en)
+        await until("loaded") { model.phase == .ready }
+        model.dictationStarted(language: .bg)
+        await until("gave up") { if case .failed = model.phase { true } else { false } }
+        XCTAssertEqual(phone.loads.count, 1)
+        XCTAssertEqual(phone.held, 1)
+        await until("gone") { SpeechModel.leaving == 0 }
+        model.dictationStarted(language: .bg)
+        _ = try await model.transcribe(short, language: .bg)
+        XCTAssertEqual(phone.loads.count, 2)
+        model.release()
+        await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+    }
+
+    /// Only a model not on the phone is Apple's, or Bulgarian's download note.
+    func testOnlyAModelNotOnThePhoneAsksForTheDownload() {
+        let phone = FakePhone()
+        for phase: SpeechModel.Phase in [.absent, .downloading(0.5), .failed("no")] {
+            let model = phone.model(.nemotron, onPhone: false, phase: phase)
+            XCTAssertNil(engine(model, .bg), "\(phase)")
+            XCTAssertEqual(engine(model, .auto), .apple, "\(phase)")
+        }
+        let model = phone.model(.nemotron, phase: .failed("the last load"))
+        XCTAssertEqual(engine(model, .bg), .parakeet(preview: false))
+        XCTAssertEqual(engine(model, .auto), .parakeet(preview: false))
+    }
+
+    /// Really short of memory: Done tries once more, then says so; with room by then the
+    /// recording isn't lost.
+    func testShortOfMemorySaysSoAndDoneTriesAgain() async throws {
+        let phone = FakePhone()
+        phone.total = 1_000 << 20
+        let model = phone.model(.nemotron)
+        model.dictationStarted(language: .bg)
+        XCTAssertEqual(engine(model, .bg), .parakeet(preview: false))
+        await until("failed") { model.phase == .failed(SpeechModel.ModelError.shortOfMemory.localizedDescription) }
+        do {
+            _ = try await model.transcribe(short, language: .bg)
+            XCTFail("transcribed without a model")
+        } catch { XCTAssertEqual(error as? SpeechModel.ModelError, .shortOfMemory) }
+        XCTAssertEqual(phone.loads, [])
+
+        var s = Dictation.State(id: UUID(), phase: .transcribing, heartbeat: Date())
+        s.settle(nil, shortOfMemory: true)
+        XCTAssertEqual(s.phase, .off)
+        XCTAssertEqual(s.note, "Not enough free memory for the speech model — close an app and tap the mic again")
+        s = Dictation.State(id: UUID(), phase: .transcribing, heartbeat: Date(), tail: "as previewed")
+        s.settle(nil, shortOfMemory: true)
+        XCTAssertEqual(s.phrases, ["as previewed"])
+        XCTAssertNil(s.note)
+
+        phone.total = 3_000 << 20
+        phone.fails = true   // any other failure keeps its own text
+        do {
+            _ = try await model.transcribe(short, language: .bg)
+            XCTFail("transcribed without a model")
+        } catch { XCTAssertEqual(error as? SpeechModel.ModelError, .notReady) }
+        phone.fails = false
+        let text = try await model.transcribe(short, language: .bg)
+        XCTAssertEqual(text, "")
+        XCTAssertEqual(model.phase, .ready)
+        model.dictationEnded()
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        await until("memory warning") { model.phase == .downloaded && phone.held == 0 && SpeechModel.leaving == 0 }
+    }
+}
+
+// MARK: #3315 the strip while the model loads
+
+extension ParakeetTests {
+    /// Only while the dictation's model loads and it records or Done waits; named by its language.
+    /// Nothing with the model in memory, so nothing flashes; nothing once it failed.
+    func testTheLoadingTextFollowsTheLoad() async throws {
+        let phone = FakePhone()
+        phone.loadTime = 500_000_000
+        let model = phone.model(.nemotron)
+        for (language, text) in [(Dictation.Language.bg, "Loading Bulgarian…"), (.en, "Loading English…"), (.auto, "Loading the speech model…")] {
+            model.dictationStarted(language: language)
+            for phase in [Dictation.State.Phase.listening, .finishing, .transcribing] {
+                XCTAssertEqual(DictationService.loading(phase, model: model), text)
+            }
+            for phase in [Dictation.State.Phase.preparing, .ended, .off] {
+                XCTAssertNil(DictationService.loading(phase, model: model), "\(phase)")
+            }
+            _ = try await model.transcribe(short, language: language)
+            XCTAssertNil(DictationService.loading(.listening, model: model))
+            model.dictationEnded()
+            model.dictationStarted(language: language)   // in memory
+            XCTAssertNil(DictationService.loading(.listening, model: model), "no flash")
+            model.dictationEnded()
+        }
+        model.release()
+        await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+
+        // Parakeet's load goes on for the next language: that one is named.
+        let parakeet = phone.model(.parakeet)
+        parakeet.dictationStarted(language: .en)
+        parakeet.dictationEnded()
+        parakeet.dictationStarted(language: .bg)
+        XCTAssertEqual(DictationService.loading(.listening, model: parakeet), "Loading Bulgarian…")
+        parakeet.release()
+        await until("gone") { phone.held == 0 && SpeechModel.leaving == 0 }
+
+        // Done's second try after a chip change loads, and names, the chip's language.
+        phone.total = 1_000 << 20
+        model.dictationStarted(language: .en)
+        await until("failed") { if case .failed = model.phase { true } else { false } }
+        XCTAssertNil(DictationService.loading(.listening, model: model))
+        model.load(language: .bg)
+        XCTAssertEqual(DictationService.loading(.transcribing, model: model), "Loading Bulgarian…")
+        await until("failed again") { if case .failed = model.phase { true } else { false } }
+    }
+
+    /// A failed load ends a dictation with nothing else to go on; Apple's words go on.
+    func testAFailedLoadEndsTheDictationWithoutApplesWords() {
+        XCTAssertTrue(DictationService.endsEarly(.listening, engine: .parakeet(preview: false), model: .failed("no")))
+        XCTAssertFalse(DictationService.endsEarly(.listening, engine: .parakeet(preview: true), model: .failed("no")))
+        XCTAssertFalse(DictationService.endsEarly(.listening, engine: .apple, model: .failed("no")))
+        XCTAssertFalse(DictationService.endsEarly(.preparing, engine: .parakeet(preview: false), model: .failed("no")))
+        for phase: SpeechModel.Phase in [.loading, .ready] {
+            XCTAssertFalse(DictationService.endsEarly(.listening, engine: .parakeet(preview: false), model: phase))
+        }
+    }
+
+    /// The keyboard: loading, then listening by itself; words win; Done waits; a failed load's note.
+    func testTheKeyboardShowsTheLoad() throws {
+        let store = Dictation.Store(dir: dir)
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        var typed: [String] = [], hints: [String] = [], pings: [Dictation.Ping] = []
+        let c = DictationClient(store: store)
+        c.polls = false
+        c.now = { clock }
+        c.ping = { pings.append($0) }
+        c.insert = { typed.append($0) }
+        c.hint = { hints.append($0) }
+        func app(_ id: UUID?, _ phase: Dictation.State.Phase, tail: String = "", loading: String? = nil, _ phrases: [String] = []) {
+            store.state = Dictation.State(id: id, phase: phase, heartbeat: clock, phrases: phrases, tail: tail, loading: loading)
+            c.sync()
+        }
+        func begin() throws -> UUID {
+            app(nil, .listening)
+            c.tap()
+            return try XCTUnwrap(store.request?.id)
+        }
+        let bg = "Loading Bulgarian…"
+        c.appear()
+        var id = try begin()
+        app(id, .listening, loading: bg)
+        XCTAssertEqual(c.strip, .loading(bg))
+        app(id, .listening, tail: "words", loading: bg)
+        XCTAssertEqual(c.strip, .listening("words"), "Apple's words win")
+        app(id, .listening, loading: bg)
+        app(id, .listening)
+        XCTAssertEqual(c.strip, .listening(""), "ready")
+
+        app(id, .listening, loading: bg)
+        c.tap()   // Done
+        XCTAssertEqual(pings.last, .stop)
+        XCTAssertEqual(c.strip, .finishing("", loading: bg))
+        clock += Dictation.finishLimit + 5
+        app(id, .transcribing, loading: bg)
+        XCTAssertEqual(c.strip, .finishing("", loading: bg))
+        app(id, .transcribing)
+        XCTAssertEqual(c.strip, .finishing(""), "loaded: its text next")
+        app(id, .ended, ["Готово."])
+        XCTAssertEqual(typed, ["Готово."])
+        XCTAssertEqual(c.strip, .idle)
+
+        id = try begin()
+        app(id, .listening, loading: bg)
+        c.cancel()
+        XCTAssertEqual(pings.last, .cancel)
+        XCTAssertEqual(c.strip, .idle)
+
+        id = try begin()
+        app(id, .listening, loading: bg)
+        store.state?.settle(nil, shortOfMemory: true)
+        c.sync()
+        XCTAssertEqual(c.strip, .idle)
+        XCTAssertEqual(hints, ["Not enough free memory for the speech model — close an app and tap the mic again"])
+        XCTAssertEqual(typed, ["Готово."])
+    }
+
+    /// The strip itself: a spinner for the dot, the text, VoiceOver's label, Done and ✕ there.
+    func testTheStripSpinsWhileTheModelLoads() {
+        let strip = DictationStrip(done: {}, cancel: {})
+        for s in [DictationClient.Strip.loading("Loading Bulgarian…"), .finishing("", loading: "Loading Bulgarian…")] {
+            strip.show(s)
+            XCTAssertEqual(strip.label.text, "Loading Bulgarian…")
+            XCTAssertEqual(strip.label.accessibilityLabel, "Loading Bulgarian…")
+            XCTAssertTrue(strip.spinner.isAnimating)
+            XCTAssertFalse(strip.doneButton.isHidden)
+            XCTAssertFalse(strip.isHidden)
+            strip.show(.listening(""))
+            XCTAssertEqual(strip.label.accessibilityLabel, "Listening…")
+            XCTAssertFalse(strip.spinner.isAnimating)
+        }
+        strip.show(.finishing("words", loading: "Loading Bulgarian…"))
+        XCTAssertEqual(strip.label.text, "words…")
+        XCTAssertFalse(strip.spinner.isAnimating)
+    }
+
+    /// A state saved before `loading` still reads.
+    func testAStateWithoutLoadingStillReads() throws {
+        let old = #"{"phase":"listening","heartbeat":0,"phrases":[],"tail":""}"#
+        let s = try JSONDecoder().decode(Dictation.State.self, from: Data(old.utf8))
+        XCTAssertNil(s.loading)
+        XCTAssertEqual(s.phase, .listening)
+        var new = s
+        new.loading = "Loading Bulgarian…"
+        XCTAssertEqual(try JSONDecoder().decode(Dictation.State.self, from: JSONEncoder().encode(new)), new)
+    }
+}
+
+// MARK: #3315 a start that comes back late
+
+extension ParakeetTests {
+    /// A start waiting (a permission, Apple's setup) while ✕ or a newer start came: its result is
+    /// dropped, its error isn't the newer one's, and the newer one doesn't wait for it.
+    func testALateStartNeverTouchesTheNewerDictation() async throws {
+        struct Broken: Error {}
+        var running: Int? = 1
+        var dropped: [String] = []
+        var open: [CheckedContinuation<Void, Never>] = []
+        func start(_ n: Int, fails: Bool = false) -> Task<String?, Error> {
+            Task { @MainActor in
+                try await DictationService.step({ running == n }, late: { dropped.append($0) }) {
+                    await withCheckedContinuation { open.append($0) }
+                    if fails { throw Broken() }
+                    return "start \(n)"
+                }
+            }
+        }
+        let first = start(1)
+        await until("waits") { open.count == 1 }
+        running = nil   // ✕
+        running = 2
+        let second = start(2, fails: true)
+        await until("waits") { open.count == 2 }
+        running = 3   // replaced before its turn
+        let third = start(3)
+        await until("waits") { open.count == 3 }
+        open[2].resume()
+        let newest = try await third.value
+        XCTAssertEqual(newest, "start 3", "not held up by the older ones")
+        open[0].resume()
+        open[1].resume()
+        let late = try await first.value, failed = try await second.value
+        XCTAssertNil(late)
+        XCTAssertNil(failed, "its error is nobody's")
+        XCTAssertEqual(dropped, ["start 1"])
+
+        let fourth = start(3, fails: true)
+        await until("waits") { open.count == 4 }
+        open[3].resume()
+        do {
+            _ = try await fourth.value
+            XCTFail("its own error shows")
+        } catch { XCTAssertTrue(error is Broken) }
     }
 }

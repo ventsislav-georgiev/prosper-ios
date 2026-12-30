@@ -102,6 +102,17 @@ final class SpeechModel: ObservableObject {
     /// after the last dictation.
     static let loadWait: TimeInterval = 30
     var idleDelay: Duration = .seconds(180)
+    /// #3315: how long a load waits for the model let go, or the load cancelled, before it, and
+    /// then for iOS to count that memory as free.
+    var leaveWait: TimeInterval = 30
+    var settleWait: TimeInterval = 5
+    /// #3315: the models and cancelled loads not gone yet, of any model.
+    private(set) static var leaving = 0
+    /// #3315: tests put their own in: the free memory (0: iOS sets no limit, the simulator), the
+    /// load and the letting go.
+    var freeMemory: () -> UInt64 = { UInt64(max(0, os_proc_available_memory())) }
+    var read: (Spec, NemotronUnifiedLanguage) async throws -> Loaded = SpeechModel.read
+    var cleanup: (Loaded) async -> Void = SpeechModel.cleanup
 
     /// #2443: the user's pick in Settings › Dictation, in this app's defaults.
     nonisolated static let choiceKey = "dictation.speechModel"
@@ -111,20 +122,23 @@ final class SpeechModel: ObservableObject {
     private var manager: Loaded?
     private var downloadTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
+    /// #3315: the last dictation's, or load's: what the strip says is loading.
+    private(set) var language = Dictation.Language.auto
     /// #2443: the language prompt Nemotron is loaded (or loading) with; nil for Parakeet.
     private var prompt: NemotronUnifiedLanguage?
     /// #2413: a dictation records or transcribes: the model stays.
     private(set) var inUse = false
     private(set) var idleRelease: Task<Void, Never>?
 
-    private enum Loaded {
+    enum Loaded {
         case parakeet(AsrManager)
         case nemotron(UnifiedAsrManager)
     }
 
-    /// `phase` set by tests only.
-    init(_ kind: Kind, phase: Phase? = nil) {
-        spec = Spec.of(kind)
+    /// `phase` and `spec` set by tests only.
+    init(_ kind: Kind, phase: Phase? = nil, spec: Spec? = nil) {
+        let spec = spec ?? Spec.of(kind)
+        self.spec = spec
         self.phase = phase ?? (Self.isDownloaded(in: spec.directory, files: spec.files) ? .downloaded : .absent)
         // #2413: Prosper must outlive the background (the terminal); the model goes first.
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
@@ -224,36 +238,32 @@ final class SpeechModel: ObservableObject {
     /// #2413: at a dictation's start (before choosing its engine, so a failed load tries again
     /// once per dictation) and once after a download, for the first load's compile. Loaded in the
     /// background; a load that ends with no dictation running is let go at once. #2443: the other
-    /// model goes first; Nemotron loads with `language`'s prompt.
+    /// model goes first; Nemotron loads with `language`'s prompt. #3315: what was let go before
+    /// it is out of memory first, one load at a time; `.loading` meanwhile, so the mic starts at once.
     func load(language: Dictation.Language = .auto) {
         guard manager == nil, loadTask == nil, downloadTask == nil else { return }
         guard isDownloaded else { phase = .absent; return }
         Self.releaseOthers(than: self)
-        let free = UInt64(max(0, os_proc_available_memory()))   // 0: iOS sets no limit (the simulator)
-        guard free == 0 || free >= spec.loadMemory else { phase = .failed(ModelError.shortOfMemory.localizedDescription); return }
+        self.language = language
         phase = .loading
-        let directory = spec.directory
-        let kind = spec.kind
         let prompt = Self.prompt(language)
-        self.prompt = kind == .nemotron ? prompt : nil
+        self.prompt = spec.kind == .nemotron ? prompt : nil
+        let dictating = inUse
         loadTask = Task {
             do {
-                let loaded: Loaded
-                switch kind {
-                case .parakeet:
-                    let models = try await Task.detached(priority: .userInitiated) {
-                        try AsrModels.loadLocal(from: directory, version: .ultra)
-                    }.value
-                    let manager = AsrManager(config: .default)
-                    try await manager.loadModels(models)
-                    loaded = .parakeet(manager)
-                case .nemotron:
-                    let manager = UnifiedAsrManager(config: UnifiedConfig(family: .nemotronMultilingual(prompt)),
-                                                    encoderPrecision: .fp16)
-                    try await manager.loadModels(from: directory)
-                    loaded = .nemotron(manager)
+                guard await Self.wait(within: leaveWait, while: { !Task.isCancelled }, { Self.leaving == 0 ? true : nil }) != nil else {
+                    throw ModelError.notReady
                 }
-                guard !Task.isCancelled else { return await Self.cleanup(loaded) }   // released meanwhile
+                guard await Self.wait(within: settleWait, while: { !Task.isCancelled }, { self.hasRoom ? true : nil }) != nil else {
+                    throw ModelError.shortOfMemory
+                }
+                guard !Task.isCancelled else { return }
+                if dictating, !inUse {   // ✕ while it waited: nobody wants it
+                    loadTask = nil
+                    return release()
+                }
+                let loaded = try await read(spec, prompt)
+                guard !Task.isCancelled else { return await cleanup(loaded) }   // released meanwhile
                 self.manager = loaded
                 phase = .ready
                 loadTask = nil
@@ -266,10 +276,34 @@ final class SpeechModel: ObservableObject {
         }
     }
 
+    private var hasRoom: Bool {
+        let free = freeMemory()
+        return free == 0 || free >= spec.loadMemory
+    }
+
+    private static func read(_ spec: Spec, prompt: NemotronUnifiedLanguage) async throws -> Loaded {
+        let directory = spec.directory
+        switch spec.kind {
+        case .parakeet:
+            let models = try await Task.detached(priority: .userInitiated) {
+                try AsrModels.loadLocal(from: directory, version: .ultra)
+            }.value
+            let manager = AsrManager(config: .default)
+            try await manager.loadModels(models)
+            return .parakeet(manager)
+        case .nemotron:
+            let manager = UnifiedAsrManager(config: UnifiedConfig(family: .nemotronMultilingual(prompt)),
+                                            encoderPrecision: .fp16)
+            try await manager.loadModels(from: directory)
+            return .nemotron(manager)
+        }
+    }
+
     /// #2413: a dictation starts: the idle release off, the model loading if it isn't. #2443:
     /// Nemotron loaded with another language's prompt loads again with this one's.
     func dictationStarted(language: Dictation.Language = .auto) {
         inUse = true
+        self.language = language
         idleRelease?.cancel()
         idleRelease = nil
         if let prompt, prompt != Self.prompt(language) { release() }
@@ -296,10 +330,18 @@ final class SpeechModel: ObservableObject {
     func release() {
         idleRelease?.cancel()
         idleRelease = nil
-        loadTask?.cancel()
+        // #3315: the next load waits for both.
+        if let loadTask {
+            loadTask.cancel()
+            Self.leaving += 1
+            Task { await loadTask.value; Self.leaving -= 1 }
+        }
         loadTask = nil
         prompt = nil
-        if let manager { Task { await Self.cleanup(manager) } }
+        if let manager {
+            Self.leaving += 1
+            Task { await cleanup(manager); Self.leaving -= 1 }
+        }
         manager = nil
         if phase == .loading || phase == .ready { phase = .downloaded }
     }
@@ -364,12 +406,17 @@ final class SpeechModel: ObservableObject {
     }
 
     /// A whole recording, 16 kHz mono, to text; "" when nothing was said. #2413: waits up to
-    /// `loadWait` for a load still running; past it, or once it failed, `notReady`. #2441:
+    /// `loadWait` for a load still running; past it, or once it failed, `notReady` (#3315: or
+    /// `shortOfMemory`, when that was why). #2441:
     /// Parakeet is held to `language`'s script (FluidAudio's token filter), any of its 25 with
     /// `.auto`; Nemotron keeps the prompt it loaded with (#2443, the language at the dictation's start).
     func transcribe(_ samples: [Float], language: Dictation.Language = .auto) async throws -> String {
+        // #3315: a load that failed while it recorded tries once more: the recording is here.
+        if manager == nil, loadTask == nil, inUse { load(language: language) }
         let manager = await Self.wait(within: Self.loadWait, while: { self.loadTask != nil }) { self.manager }
-        guard let manager else { throw ModelError.notReady }
+        guard let manager else {
+            throw phase == .failed(ModelError.shortOfMemory.localizedDescription) ? ModelError.shortOfMemory : .notReady
+        }
         // Under a second: Parakeet wants one, and it's no dictation.
         guard samples.count >= 16_000 else { return "" }
         let text: String
