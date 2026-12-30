@@ -41,8 +41,9 @@ enum Rewrite {
             }
         }
 
-        /// The model's instructions: the text's own language, and the text alone back.
-        var instructions: String {
+        /// The model's instructions for `text`: its own language, and the text alone back. #3317:
+        /// the user's words in a dictated one kept.
+        func instructions(for text: String) -> String {
             let only = " Keep the text's language. Reply with the text only: no quotes, notes or headings."
             switch self {
             case .fix:
@@ -52,7 +53,9 @@ enum Rewrite {
             case .summarize:
                 return "Summarize the user's text in a few short sentences." + only
             case .dictation:
-                return "The user's text was dictated. Fix its punctuation and capitalization, correct words that were clearly misheard, and remove filler words such as \"um\" and \"uh\". Keep every other word and the meaning: don't rephrase, add or drop anything else." + only
+                let mine = MyWords.words(MyWords.load(), in: text)
+                let keep = mine.isEmpty ? "" : " These are the user's own words, spelled right: keep them exactly as written: \(mine.joined(separator: ", "))."
+                return "The user's text was dictated. Fix its punctuation and capitalization, correct words that were clearly misheard, and remove filler words such as \"um\" and \"uh\". Keep every other word and the meaning: don't rephrase, add or drop anything else." + keep + only
             }
         }
     }

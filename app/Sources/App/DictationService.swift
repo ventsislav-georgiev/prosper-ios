@@ -364,20 +364,7 @@ final class DictationService: ObservableObject {
     private func heard(_ text: String, final: Bool) {
         guard let s = state, s.phase == .listening || s.phase == .finishing else { return }
         heardAt = Date()
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if engineChoice != .apple {   // #2413: a preview only, never typed
-            if final { held = (held + " " + words).trimmingCharacters(in: .whitespaces) }
-            let shown = final ? held : (held + " " + words).trimmingCharacters(in: .whitespaces)
-            return update { $0.tail = shown }
-        }
-        update { s in
-            if final {
-                if !words.isEmpty { s.phrases.append(words) }
-                s.tail = ""
-            } else {
-                s.tail = words
-            }
-        }
+        update { $0.heard(text, final: final, preview: engineChoice != .apple, held: &held) }
     }
 
     /// The mic off, the session given back, the keyboards told (`note`, the reason shown).
@@ -475,11 +462,27 @@ extension Dictation.State {
         return true
     }
 
+    /// Apple's words, My Words in them (#3317): typed, or with a speech model (#2413) a `preview`
+    /// only, never typed, its finished phrases in `held` as heard, so a word goes in once.
+    mutating func heard(_ text: String, final: Bool, preview: Bool, held: inout String) {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if preview {
+            let shown = (held + " " + words).trimmingCharacters(in: .whitespaces)
+            if final { held = shown }
+            tail = MyWords.applied(to: shown)
+        } else if final {
+            if !words.isEmpty { phrases.append(MyWords.applied(to: words)) }
+            tail = ""
+        } else {
+            tail = MyWords.applied(to: words)
+        }
+    }
+
     /// #2413: Parakeet's text of the whole recording in place of the preview (`tail`), as one
     /// phrase; nil when it failed, so the preview goes in as heard, as without Parakeet, and
     /// with no preview, nothing and a note the keyboard shows (#3315: its own when memory was short).
     mutating func settle(_ text: String?, shortOfMemory: Bool = false) {
-        let final = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? tail
+        let final = text.map { MyWords.applied(to: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? tail   // #3317: the tail has them
         if !final.isEmpty { phrases.append(final) }
         tail = ""
         phase = .ended
@@ -608,6 +611,7 @@ private final class Transcription {
             status("Starting the mic…")
             let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module])
             let analyzer = SpeechAnalyzer(modules: [module], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
+            if let context = MyWords.context(MyWords.load()) { try? await analyzer.setContext(context) }   // #3317: refused, it hears as without
             try await analyzer.prepareToAnalyze(in: format)
             let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
             try await analyzer.start(inputSequence: stream)
@@ -791,6 +795,18 @@ extension Dictation.State {
     /// #2414: Parakeet's live words: the strip's `tail` while listening, never `phrases`.
     mutating func preview(_ text: String) {
         guard phase == .listening else { return }
-        tail = text
+        tail = MyWords.applied(to: text)   // #3317
+    }
+}
+
+@available(iOS 26, *)
+extension MyWords {
+    /// #3317: the words for Apple's engine; nil with none. Only `DictationTranscriber` goes by
+    /// them; `SpeechTranscriber` takes them and hears the same, so there the replacement does it all.
+    static func context(_ entries: [Entry]) -> AnalysisContext? {
+        guard !entries.isEmpty else { return nil }
+        let context = AnalysisContext()
+        context.contextualStrings[.general] = entries.map(\.word)
+        return context
     }
 }

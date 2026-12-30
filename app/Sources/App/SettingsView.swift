@@ -421,6 +421,7 @@ struct SettingsView: View {
                 Picker("Dictation Language", selection: $dictationLanguage) {   // #2441
                     ForEach(Dictation.Language.allCases, id: \.self) { Text($0.name).tag($0) }
                 }
+                NavigationLink("My Words") { MyWordsList() }   // #3317
                 if #available(iOS 26, *) { Toggle("Clean Up Dictation", isOn: $cleansDictation) }   // #612
                 SpeechModelRow(model: parakeet)   // #2413
                 SpeechModelRow(model: nemotron)   // #2443
@@ -843,6 +844,107 @@ struct QuicklinkForm: View {
                     if store.put(e, replacing: original?.name) { dismiss() }
                 }
                 .disabled(trimmed.isEmpty || url.trimmingCharacters(in: .whitespaces).isEmpty || taken)
+            }
+        }
+    }
+}
+
+/// Settings › Dictation › My Words (#3317, `MyWords`), A–Z; a tap edits one, a swipe deletes it.
+/// Below them the sessions last listed (`SessionsSnapshot`) whose names aren't in it: a tap adds one.
+struct MyWordsList: View {
+    @State private var words: [MyWords.Entry] = []
+    @State private var sessions: [String] = []
+
+    var body: some View {
+        let offers = MyWords.offers(sessions, in: words)
+        List {
+            Section {
+                if words.isEmpty {
+                    Text("Add the names and words dictation gets wrong.").foregroundStyle(.secondary)
+                }
+                ForEach(words, id: \.word) { entry in
+                    NavigationLink { MyWordForm(original: entry) } label: {
+                        VStack(alignment: .leading) {
+                            Text(entry.word)
+                            if !entry.heard.isEmpty {
+                                Text("Heard as \(entry.heard.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .onDelete { rows in
+                    rows.map { words[$0].word }.forEach { MyWords.delete($0) }
+                    words = MyWords.load()
+                }
+            } footer: {
+                Text("When dictation hears one of the heard-as texts, it always writes your word instead, also when you meant what it heard. A word with a capital letter always gets your spelling. The list stays on this device.")
+            }
+            if !offers.isEmpty {
+                Section("Open Sessions") {
+                    ForEach(offers, id: \.self) { name in
+                        Button { add(name) } label: { Label(name, systemImage: "plus") }
+                            .accessibilityLabel("Add \(name)")
+                    }
+                }
+            }
+        }
+        .toolbar {
+            NavigationLink { MyWordForm(original: nil) } label: { Image(systemName: "plus") }
+                .accessibilityLabel("Add Word")
+        }
+        .onAppear {   // and back from the form
+            words = MyWords.load()
+            sessions = SessionsSnapshot.read()?.ordered.map(\.title) ?? []
+        }
+        .navigationTitle("My Words")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func add(_ name: String) {
+        MyWords.put(MyWords.entry(name))
+        words = MyWords.load()
+    }
+}
+
+/// A word and what it's often heard as (#3317). Save is off while `MyWords.problem` has one, said below.
+struct MyWordForm: View {
+    let original: MyWords.Entry?
+    @Environment(\.dismiss) private var dismiss
+    @State private var word: String
+    @State private var heard: String
+
+    init(original: MyWords.Entry?) {
+        self.original = original
+        _word = State(initialValue: original?.word ?? "")
+        _heard = State(initialValue: original?.heard.joined(separator: ", ") ?? "")
+    }
+
+    var body: some View {
+        let entry = MyWords.entry(word, heard: heard)
+        let problem = MyWords.problem(entry, replacing: original?.word, in: MyWords.load())
+        Form {
+            Section {
+                LabeledContent("Word") {
+                    TextField("Required", text: $word)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                LabeledContent("Heard As") {
+                    TextField("Optional", text: $heard, axis: .vertical)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            } footer: {
+                if let problem, !problem.isEmpty { Text(problem).foregroundStyle(.red) }
+                else { Text("Write the word as you want to see it. Under Heard As, put what dictation writes in its place, with a comma between several: Adobe, Доби.") }
+            }
+        }
+        .navigationTitle(original == nil ? "New Word" : "Edit Word")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { if MyWords.put(entry, replacing: original?.word) { dismiss() } }
+                    .disabled(problem != nil)
             }
         }
     }

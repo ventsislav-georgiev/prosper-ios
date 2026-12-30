@@ -129,7 +129,7 @@ final class KeyboardViewController: UIInputViewController {
         bar.rewrite = { command, text in
             let model = SystemLanguageModel(guardrails: .permissiveContentTransformations)
             do {
-                return try await LanguageModelSession(model: model, instructions: command.instructions).respond(to: text).content
+                return try await LanguageModelSession(model: model, instructions: command.instructions(for: text)).respond(to: text).content
             } catch {
                 guard let line = line(error, availability()) else { throw error }
                 throw Rewrite.Failure(line: line)
