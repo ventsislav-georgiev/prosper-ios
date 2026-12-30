@@ -275,6 +275,9 @@ extension DchSession {
     /// #2157: likewise the bar's pending schedules.
     func barSchedules(polled: Int?) -> Int? { schedules ?? polled }
 
+    /// #3297: line 2's words for the session a block belongs to.
+    var besideText: String? { block?.beside.map { "in \($0)" } }
+
     /// What VoiceOver reads for the row: the title, then only the details shown, in the
     /// order of the Row details toggles. #1532: the model, "high effort", "active 5 minutes ago".
     func rowAccessibility(_ d: RowDetails, now: Date = Date()) -> String {
@@ -286,7 +289,7 @@ extension DchSession {
         let merged: String? = d.merged ? meta?.merged.flatMap { $0 > 0 ? SessionMeta.words($0, "merged pull request") : nil } : nil
         let open = d.openPRs ? meta?.openCount ?? 0 : 0
         let prs: String? = open > 0 ? SessionMeta.words(open, "open pull request") : nil
-        return [title, model, effort, SessionStateStyle(state)?.label, agents, shells, questions, merged, prs, age(d, now: now)?.spoken]
+        return [title, model, effort, SessionStateStyle(state)?.label, besideText, agents, shells, questions, merged, prs, age(d, now: now)?.spoken]
             .compactMap { $0 }.joined(separator: ", ")
     }
 
@@ -433,7 +436,7 @@ struct SessionRow: View {
                     ViewThatFits(in: .horizontal) {
                         ForEach(session.badgeFolds(d), id: \.self) { b in
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Self.title(session.title)
+                                Self.title(session.title, cut: session.block == nil ? .middle : .tail)
                                 if d.agents, session.agents > 0 { Self.agentsCapsule(session.agents).layoutPriority(1) }
                                 if d.agents, let n = session.questions, n > 0 { Self.questionsCapsule(n).layoutPriority(1) }
                                 if d.agents, let n = session.shells, n > 0 { Self.shellsCapsule(n).layoutPriority(1) }
@@ -446,10 +449,16 @@ struct SessionRow: View {
                 let layout = big ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
                     : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
                 // No line 2 when every detail on it is off or empty.
-                if (d.state && style != nil) || lines != [SessionMeta.DetailLine()] || shownAge != nil { layout {
+                let beside = session.besideText
+                if (d.state && style != nil) || lines != [SessionMeta.DetailLine()] || shownAge != nil || beside != nil { layout {
                     if d.state, let style {
                         Text(style.label).foregroundStyle(style == .blocked ? style.tint : .secondary)
-                            .lineLimit(big ? 2 : 1).layoutPriority(1)
+                            .lineLimit(big ? 2 : 1).fixedSize(horizontal: false, vertical: true).layoutPriority(1)   // #3297: keeps both lines
+                    }
+                    // #3297: over the counts and chips, which fold for it.
+                    if let beside {
+                        Text(verbatim: beside).foregroundStyle(.secondary).lineLimit(big ? 2 : 1)
+                            .fixedSize(horizontal: false, vertical: true).layoutPriority(0.5)   // both lines at the largest sizes
                     }
                     ViewThatFits(in: .horizontal) {
                         ForEach(lines, id: \.self) { Self.detailLine($0) }
@@ -509,10 +518,11 @@ struct SessionRow: View {
 
     /// #1532: the title, whose ideal width is its first 8 characters (all of a shorter one), so a
     /// badge fold fits only while that much of the name still shows; drawn, it takes all the room left.
-    private static func title(_ t: String) -> some View {
+    /// #3297: a name is cut in its middle, a block's title at its end.
+    private static func title(_ t: String, cut: Text.TruncationMode) -> some View {
         ZStack(alignment: .leading) {
             Text(verbatim: t.count > 8 ? t.prefix(8) + "\u{2026}" : t).fontWeight(.medium).lineLimit(1).hidden()
-            Text(verbatim: t).fontWeight(.medium).lineLimit(1).truncationMode(.middle).frame(idealWidth: 0, alignment: .leading)
+            Text(verbatim: t).fontWeight(.medium).lineLimit(1).truncationMode(cut).frame(idealWidth: 0, alignment: .leading)
         }
     }
 

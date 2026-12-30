@@ -153,7 +153,7 @@ final class PropertyTests: XCTestCase {
                 return batt + wakeSlackSeconds > 0
             },
             Reader(name: "decodeMachineInfo", sample: #"{"device_id":"d","hostname":"h","wakeId":"w","ops":["list","ctl"],"server":"dch","os":"Linux","name":"n","proto":"1.1"}"#) { ok(T.decodeMachineInfo($0)) },
-            Reader(name: "decodeList", sample: #"[{"name":"a","alias":"b","state":"idle","agents":2,"harness":"h","model":"m","effort":"high","activity":1700000000,"agent":"claude","claude_session_id":"s","shells":1,"questions":2,"schedules":3,"group":"g","group_manual":"g","meta":{"prs":{"merged":2,"open_total":3,"checked":1700000000,"open":[{"url":"https://github.com/o/r/pull/1","repo":"o/r","num":1,"title":"t","ci":"pass","review":"approved","threads":1,"approvals":2,"comments":3,"approvers":["al-ice"],"draft":true,"mergeable":"conflict","autoMerge":true}]}}}]"#) { d in
+            Reader(name: "decodeList", sample: #"[{"name":"a","alias":"b","state":"idle","agents":2,"harness":"h","model":"m","effort":"high","activity":1700000000,"agent":"claude","claude_session_id":"s","shells":1,"questions":2,"schedules":3,"group":"g","group_manual":"g","block":{"type":"p","title":"t","beside":"a"},"meta":{"prs":{"merged":2,"open_total":3,"checked":1700000000,"open":[{"url":"https://github.com/o/r/pull/1","repo":"o/r","num":1,"title":"t","ci":"pass","review":"approved","threads":1,"approvals":2,"comments":3,"approvers":["al-ice"],"draft":true,"mergeable":"conflict","autoMerge":true}]}}}]"#) { d in
                 guard let rows = try? T.decodeList(d) else { return false }
                 for r in rows {
                     _ = r.age(RowDetails(), now: now)

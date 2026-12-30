@@ -111,7 +111,7 @@ final class ProsperTransport: SessionTransport {
         guard let arr = (try? JSONSerialization.jsonObject(with: payload)) as? [[String: Any]] else {
             throw TransportError.protocolError("unreadable session list")
         }
-        return arr.compactMap { o in
+        let rows: [DchSession] = arr.compactMap { o in
             guard let name = o["name"] as? String else { return nil }
             var r = DchSession(name: name, alias: o["alias"] as? String, state: o["state"] as? String,
                                agents: o["agents"] as? Int ?? 0, meta: SessionMeta(json: o["meta"]),
@@ -129,7 +129,17 @@ final class ProsperTransport: SessionTransport {
             func group(_ key: String) -> String? { (o[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
             if o.keys.contains("group") { r.group = .some(group("group")) }
             r.groupManual = group("group_manual")
+            // #3297: no type, no block; `beside` as sent until every row is read.
+            if let b = o["block"] as? [String: Any], let type = DchSession.Block.text(b["type"]) {
+                r.block = .init(title: DchSession.Block.text(b["title"]) ?? type, beside: b["beside"] as? String)
+            }
             return r
+        }
+        return rows.map { row in
+            guard let name = row.block?.beside else { return row }
+            var row = row
+            row.block?.beside = DchSession.Block.text(rows.first { $0.name == name }?.title) ?? DchSession.Block.text(name)
+            return row
         }
     }
 

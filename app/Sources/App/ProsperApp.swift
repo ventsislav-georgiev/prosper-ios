@@ -570,7 +570,7 @@ struct SessionListView: View {
             Button("Save") { commitRename(renameText) }
             Button("Clear", role: .destructive) { commitRename("") }
             Button("Cancel", role: .cancel) { renaming = nil }
-        } message: { Text("Empty alias reverts to the real name.") }
+        } message: { Text("Empty alias reverts to the original name.") }
         .alert("Stop \(killing?.title ?? "")?", isPresented: Binding(get: { killing != nil },
                                                                      set: { if !$0 { killing = nil } })) {
             Button("Stop", role: .destructive) {
@@ -991,12 +991,12 @@ struct SessionListView: View {
 }
 
 extension DchSession {
-    /// Display order for the Sessions screen: by the shown title, case-insensitive and
+    /// Display order for the Sessions screen: by the alias or name (`orderTitle`), case-insensitive and
     /// numeric-aware (s2 before s10), ties on `name`. Applied at render time so
     /// `sessions` (and the poll's equality check) stays in server order.
     static func ordered(_ list: [DchSession]) -> [DchSession] {
         list.sorted {
-            let c = $0.title.localizedStandardCompare($1.title)
+            let c = $0.orderTitle.localizedStandardCompare($1.orderTitle)
             return c == .orderedSame ? $0.name < $1.name : c == .orderedAscending
         }
     }

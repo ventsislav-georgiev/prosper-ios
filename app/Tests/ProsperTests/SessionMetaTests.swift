@@ -562,6 +562,118 @@ final class SessionMetaTests: XCTestCase {
         XCTAssertEqual(try row(#","activity":60"#).activity, 60)
     }
 
+    // MARK: - Blocks (#3297)
+
+    /// The contract's 0x11 table (Mac #3188): a block row before the session it belongs to, that session, and one whose session isn't listed.
+    private let blocks = #"[{"name":"api-page-1","state":"idle","block":{"type":"page","title":"Release notes","beside":"api"}},{"name":"api","alias":"API refactor","state":"working"},{"name":"zed","block":{"type":"tool","title":"","beside":"gone"}}]"#
+
+    func testListBlockDecode() throws {
+        let rows = try ProsperTransport.decodeList(Data(blocks.utf8))
+        XCTAssertEqual(rows.map(\.block), [.init(title: "Release notes", beside: "API refactor"), nil, .init(title: "tool", beside: "gone")],
+                       "the session's shown title when it is listed, else the name sent; an empty title is the type")
+        XCTAssertEqual(rows.map(\.title), ["Release notes", "API refactor", "tool"])
+        XCTAssertEqual(rows.map(\.name), ["api-page-1", "api", "zed"], "the verbs keep the real name")
+        XCTAssertEqual(rows.map { $0.rowAccessibility(RowDetails()) }, ["Release notes, Idle, in API refactor", "API refactor, Working", "tool, in gone"])
+        XCTAssertEqual(DchSession.ordered([DchSession(name: "b"), DchSession(name: "a", block: .init(title: "Zoo"))]).map(\.name), ["a", "b"],
+                       "by alias or name, as before, not by a block's title")
+        XCTAssertEqual(try row(#","alias":"Mine","block":{"type":"page","title":"T","beside":""}"#).title, "Mine", "a given name wins")
+        XCTAssertEqual(SessionsSnapshot(machine: Machine(name: "m", addresses: []), sessions: rows).rows.map(\.title), ["Release notes", "API refactor", "tool"])
+    }
+
+    /// Wrong, missing or unseen: field by field, the row as an older Mac's.
+    func testListBlockBadFields() throws {
+        let plain = try row("")
+        for bad in ["null", "7", #""page""#, "[]", "{}", #"{"title":"T","beside":"b"}"#, #"{"type":"","title":"T"}"#, #"{"type":7,"title":"T"}"#,
+                    #"{"type":" \u0007\u202e\u200b","title":"T"}"#] {
+            XCTAssertEqual(try row(",\"block\":\(bad)"), plain, bad)
+        }
+        for bad in ["null", "7", #""""#, #""  ""#, #""\u0000\n""#, #""\u200b\u2060""#] {
+            XCTAssertEqual(try row(#","block":{"type":"page","title":\#(bad),"beside":"b"}"#).block, .init(title: "page", beside: "b"), bad)
+            XCTAssertEqual(try row(#","block":{"type":"page","title":"T","beside":\#(bad)}"#).block, .init(title: "T"), bad)
+        }
+        XCTAssertEqual(try row(#","block":{"type":"page"}"#).block, .init(title: "page"))
+        XCTAssertEqual(try row(#","block":{"type":"page","title":" a\u202eb\u0007\nc ","beside":"\u2066x\u001b"}"#).block, .init(title: "ab c", beside: "x"))
+        let long = String(repeating: "m", count: 120)
+        XCTAssertEqual(try row(#","block":{"type":"\#(long)x","beside":"\#(long)x"}"#).block, .init(title: long, beside: long), "cut at the cap")
+        XCTAssertEqual(try row(#","block":{"type":"p","title":"\#(long)x"}"#).block?.title, long)
+        let marks = "e" + String(repeating: "\u{301}", count: 5000)
+        XCTAssertEqual(try row(#","block":{"type":"p","title":"\#(marks)"}"#).block?.title.unicodeScalars.count, 120, "stacked marks count")
+        // Matched by the name as sent; the listed session's own title is outside text too.
+        let odd = try ProsperTransport.decodeList(Data(#"[{"name":"b","block":{"type":"p","beside":"a\u202e"}},{"name":"a\u202e","alias":"A\u202eB"},{"name":"c","block":{"type":"p","beside":"d"}},{"name":"d","alias":"\u202e"}]"#.utf8))
+        XCTAssertEqual(odd.map { $0.block?.beside }, ["AB", nil, "d", nil])
+    }
+
+    /// Line 2 names the session, in the height a row with a state has; a long title is cut at its end and
+    /// the PR chips fold; at 320 pt and at the largest text nothing overlaps or leaves the row.
+    /// Pictures go to the folder TEST_RUNNER_SESSION_SHOTS names.
+    @MainActor func testBlockRowLayout() throws {
+        let store = UserDefaults(suiteName: "SessionMetaTests.block")!
+        store.removePersistentDomain(forName: "SessionMetaTests.block")
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        func draw<V: View>(_ v: V, _ w: CGFloat, _ t: DynamicTypeSize, _ dark: Bool = false, height: CGFloat? = nil) -> (png: Data, frames: [CGRect], size: CGSize) {
+            let host = UIHostingController(rootView: v.environment(\.dynamicTypeSize, t).defaultAppStorage(store))
+            host.safeAreaRegions = []
+            let size = height.map { CGSize(width: w, height: $0) } ?? host.sizeThatFits(in: CGSize(width: w, height: .greatestFiniteMagnitude))
+            let window = UIWindow(windowScene: scene)
+            window.overrideUserInterfaceStyle = dark ? .dark : .light
+            window.frame = CGRect(x: 0, y: 0, width: w, height: size.height)
+            window.rootViewController = host
+            window.isHidden = false
+            defer { window.isHidden = true }
+            host.view.frame = window.bounds
+            host.view.layoutIfNeeded()
+            let png = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true) }
+            func drawn(_ l: CALayer) -> [CGRect] {
+                (l.sublayers ?? []).flatMap { c in c.sublayers?.isEmpty == false ? drawn(c) : [c.convert(c.bounds, to: host.view.layer)] }
+            }
+            return (png, drawn(host.view.layer).filter { $0.width > 0 && $0.height > 0 }, size)
+        }
+        func png(_ s: DchSession) -> Data { draw(SessionRow(session: s), 320, .large).png }
+        let words = "Release notes for the next version, with every change since the last one"
+        let old = Int(Date().timeIntervalSince1970) - 7200
+        let long = DchSession(name: "p", state: "idle", activity: old, block: .init(title: words, beside: "A session with quite a long name of its own"))
+        let plain = DchSession(name: "p", alias: "Docs", state: "idle", activity: old)
+        for w in [402.0, 320] as [CGFloat] {
+            XCTAssertEqual(draw(SessionRow(session: long), w, .large).size.height, draw(SessionRow(session: plain), w, .large).size.height, "\(w): no new height")
+            for t in [DynamicTypeSize.large, .accessibility5] {
+                let d = draw(SessionRow(session: long), w, t)
+                XCTAssertGreaterThanOrEqual(d.frames.count, 5, "\(w) \(t): mark, title, state, session, age")
+                for (i, f) in d.frames.enumerated() {
+                    XCTAssertTrue(f.minX >= -0.5 && f.maxX <= w + 0.5, "\(w) \(t): \(f) leaves the row")
+                    for g in d.frames[(i + 1)...] { XCTAssertFalse(f.insetBy(dx: 0.5, dy: 0.5).intersects(g), "\(w) \(t): \(f) \(g)") }
+                }
+            }
+        }
+        // In a List, as the app has it: the list offers a row less height than it measured, and the words lost their second line.
+        var idle = long; idle.block = .init(title: "Test report", beside: "API refactor")
+        var waits = idle; waits.name = "w"; waits.alias = "My page"; waits.state = "blocked"
+        let texts = draw(List { ForEach([idle, waits]) { SessionRow(session: $0) } }, 320, .accessibility5, height: 1200).frames
+            .filter { $0.height > 40 && $0.width < 260 && $0.minX > 60 }
+        XCTAssertEqual(texts.filter { $0.height > 90 }.count, 5, "both titles, both sessions and Needs input take two lines: \(texts)")
+        var end = long; end.block?.title = words + " QQQ"
+        XCTAssertEqual(png(long), png(end), "a block's title is cut at its end")
+        var name = plain; name.alias = words
+        var nameEnd = plain; nameEnd.alias = words + " QQQ"
+        XCTAssertNotEqual(png(name), png(nameEnd), "a name is cut in its middle, as before")
+        var prs = long; prs.meta = SessionMeta(open: [pr("o/r", 1), pr("o/r", 2)], merged: 3)
+        XCTAssertEqual(png(prs), png(long), "the counts and chips fold for the session's name")
+        var alone = long; alone.name = "alone"; alone.state = nil; alone.activity = nil
+        var bare = alone; bare.block?.beside = nil
+        XCTAssertGreaterThan(draw(SessionRow(session: alone), 320, .large).size.height, draw(SessionRow(session: bare), 320, .large).size.height, "line 2 for the session alone")
+
+        guard let dir = ProcessInfo.processInfo.environment["SESSION_SHOTS"] else { return }
+        var short = long; short.name = "s"; short.block = .init(title: "Test report", beside: "API refactor")
+        var named = short; named.name = "n"; named.alias = "My page"; named.state = "blocked"
+        var api = plain; api.name = "api"; api.alias = "API refactor"; api.state = "working"; api.agent = "claude"; api.meta = prs.meta
+        let list = List { ForEach([api, short, long, named, alone]) { SessionRow(session: $0) } }
+        for (n, w, t, h) in [("402-normal", 402.0, DynamicTypeSize.large, 420.0), ("402-largest", 402, .accessibility5, 1900),
+                             ("320-normal", 320, .large, 420), ("320-largest", 320, .accessibility5, 1900)] {
+            for dark in [true, false] {
+                try draw(list, w, t, dark, height: h).png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(n)-\(dark ? "dark" : "light").png"))
+            }
+        }
+    }
+
     /// A row whose keys vanish (an older Mac, the fork-list fallback) drops its badges and age:
     /// it is the bare row again, never the stale one.
     @MainActor func testVanishedKeysDropBadges() throws {

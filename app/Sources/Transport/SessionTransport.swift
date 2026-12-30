@@ -47,8 +47,26 @@ struct DchSession: Identifiable, Hashable {
         let t = s.trimmingCharacters(in: .whitespaces)
         return t.isEmpty ? nil : t
     }
+    /// #3297: a session a program started as a block (a page, a tool); nil for an ordinary one or an older Mac.
+    var block: Block? = nil
+    struct Block: Hashable {
+        /// Its own title, else its type.
+        var title: String
+        /// The session it belongs to: its title in the list, else the name sent; nil when none was.
+        var beside: String?
+        /// The Mac's own cap (DchListRow.Block.maxText); in scalars, so stacked marks count too.
+        static let maxText = 120
+        /// Outside text: one plain line, cut at the cap; nil for another type or when nothing of it would be seen.
+        static func text(_ v: Any?) -> String? {
+            guard let s = v as? String else { return nil }
+            let t = SessionMeta.plain(String(s.unicodeScalars.prefix(maxText))).trimmingCharacters(in: .whitespaces)
+            return t.unicodeScalars.contains { !$0.properties.isDefaultIgnorableCodePoint && !$0.properties.isWhitespace } ? t : nil
+        }
+    }
     var id: String { name }
-    var title: String { alias ?? name }
+    var title: String { alias ?? block?.title ?? name }
+    /// #3297: the list's order: a block's title is its program's and may change, and its row must not jump.
+    var orderTitle: String { alias ?? name }
 }
 
 /// Terminal byte streams for one attached session. Output is delivered in
