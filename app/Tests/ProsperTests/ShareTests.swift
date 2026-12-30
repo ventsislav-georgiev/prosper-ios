@@ -389,6 +389,71 @@ final class ShareTests: XCTestCase {
         XCTAssertNotNil(attributes["NSExtensionActivationRule"])
     }
 
+    // MARK: - Picture (#3321)
+
+    func testInitialsAreTheFirstTwoWords() {
+        for (title, letters) in [("api-server", "AS"), ("demo", "D"), ("two words here", "TW"), ("a_b", "AB"), ("a.b", "AB"),
+                                 ("a/b", "AB"), ("a:b", "AB"), ("сесия №1", "С1"), ("7 zip", "7Z"), ("--x", "X"), ("(demo)", "D"),
+                                 ("🚀 launch", "🚀"), ("🚀launch", "🚀"), ("❤️ demo", "❤️"), ("👩‍💻-api", "👩‍💻"),
+                                 ("", ""), (" -_./: ", ""), ("…", "")] {
+            XCTAssertEqual(ShareSuggestions.initials(title), letters, title)
+        }
+    }
+
+    /// Fixed values: a changed hash or order would recolour every session, and a per-launch one fails.
+    func testAConversationKeepsItsColorAndOthersSpread() {
+        let mac = "00000000-0000-0000-0000-000000000001/"
+        XCTAssertEqual(ShareSuggestions.color(mac + "demo"), 0x7E2FA8)
+        XCTAssertEqual(ShareSuggestions.color(mac + "api-server"), 0x00796B)
+        XCTAssertEqual(ShareSuggestions.color(mac + "docs"), 0xB01E62)
+        let used = Set((0..<100).map { ShareSuggestions.color(mac + "demo-\($0)") })
+        XCTAssertEqual(used, Set(ShareSuggestions.colors), "each colour is used")
+    }
+
+    func testWhiteReadsOnEveryColor() {
+        for rgb in ShareSuggestions.colors {
+            let l = zip([16, 8, 0], [0.2126, 0.7152, 0.0722]).reduce(0.0) { sum, part in
+                let c = Double(rgb >> UInt32(part.0) & 255) / 255
+                return sum + part.1 * (c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4))
+            }
+            XCTAssertGreaterThanOrEqual(1.05 / (l + 0.05), 4.5, String(rgb, radix: 16))
+        }
+    }
+
+    /// Something is drawn on the conversation's colour, in the middle, and none of it near the circle's edge.
+    func testThePictureIsItsColorWithTheLettersInsideTheCircle() throws {
+        for title in ["demo", "api-server", "www-web", "щит жив", "🚀 launch", ""] {
+            let image = try XCTUnwrap(UIImage(data: ShareSuggestions.picture("x", title: title))?.cgImage, title)
+            XCTAssertEqual([image.width, image.height], [180, 180])
+            var px = [UInt8](repeating: 0, count: 180 * 180 * 4)
+            let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            try XCTUnwrap(CGContext(data: &px, width: 180, height: 180, bitsPerComponent: 8, bytesPerRow: 720, space: space,
+                                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+                .draw(image, in: CGRect(x: 0, y: 0, width: 180, height: 180))
+            let rgb = ShareSuggestions.color("x")
+            let fill = [16, 8, 0].map { Int(rgb >> UInt32($0) & 255) }
+            var xs: [Int] = [], ys: [Int] = [], far = 0.0
+            for y in 0..<180 { for x in 0..<180 where (0..<3).contains(where: { abs(Int(px[(y * 180 + x) * 4 + $0]) - fill[$0]) > 6 }) {
+                xs.append(x); ys.append(y)
+                far = max(far, hypot(Double(x) - 89.5, Double(y) - 89.5))
+            } }
+            XCTAssertGreaterThan(xs.count, 500, "\(title): nothing drawn")
+            XCTAssertLessThan(xs.count, 180 * 90, "\(title): not on its colour")
+            XCTAssertLessThan(far, 72, "\(title): too near the circle's edge, 90")
+            XCTAssertEqual(Double((xs.min() ?? 0) + (xs.max() ?? 0)) / 2, 89.5, accuracy: 6, title)
+            XCTAssertEqual(Double((ys.min() ?? 0) + (ys.max() ?? 0)) / 2, 89.5, accuracy: 9, title)
+        }
+    }
+
+    func testADonatedSessionCarriesItsPicture() throws {
+        let t = ShareTarget(machine: mac, session: "demo")
+        ShareSuggestions.used(t, title: "api-server")
+        let intent = try XCTUnwrap(donated.first?.intent as? INSendMessageIntent)
+        let image = try XCTUnwrap(intent.image(forParameterNamed: \.speakableGroupName), "an empty circle in the share sheet")
+        XCTAssertEqual(image, INImage(imageData: ShareSuggestions.picture(ShareSuggestions.id(t), title: "api-server")))
+        XCTAssertNotEqual(image, INImage(imageData: ShareSuggestions.picture(ShareSuggestions.id(t), title: "demo")))
+    }
+
     // MARK: - Handoff
 
     func testHandoffRoundTripsOnceAndOnlyForItsLink() throws {
