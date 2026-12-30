@@ -107,6 +107,32 @@ final class VoiceCardTests: XCTestCase {
         }
     }
 
+    /// The status over the answer goes when the turn ends: a long answer still opens at its first line, and one the
+    /// person scrolled stays where they left it.
+    func testALongAnswerKeepsItsPlaceWhenTheTurnEnds() async throws {
+        let r = VoiceModeRig()
+        let vc = try terminal(r, CGSize(width: 402, height: 700))
+        let long = String(repeating: "The test shares a port with the one before it. ", count: 14)
+        for (n, scrolled) in [CGFloat(0), 40].enumerated() {
+            await r.say("why does it fail"); await r.told()
+            r.voice.showsHint = false
+            let at = 2 * n + 1, text = "\(n) " + long
+            await r.on(.arrived(id: r.id), .reply(VoiceAnswer(text: text, offset: at)), .answered(id: r.id, offset: at))
+            let card = try XCTUnwrap(vc.voiceCard)
+            vc.view.layoutIfNeeded()
+            XCTAssertEqual(card.statusLabel.text, "Still working…")
+            XCTAssertEqual(card.scroll.contentOffset.y, card.answerLabel.frame.minY, accuracy: 0.5)
+            XCTAssertGreaterThan(card.scroll.contentSize.height - card.scroll.bounds.height, card.answerLabel.frame.minY + 40, "long enough to scroll")
+            card.scroll.contentOffset.y += scrolled
+            let was = card.answerLabel.frame.minY
+            await r.on(.ended(id: r.id, offset: at))
+            vc.view.layoutIfNeeded()
+            XCTAssertEqual(card.statusLabel.superview?.isHidden, true)
+            XCTAssertLessThan(card.answerLabel.frame.minY, was - 10, "the row over it went")
+            XCTAssertEqual(card.scroll.contentOffset.y, card.answerLabel.frame.minY + scrolled, accuracy: 0.5)
+        }
+    }
+
     func testTheCardLiesOnTheNumpad() async throws {
         let r = VoiceModeRig(DchSession(name: "s", alias: "login tests", state: "idle", agent: "claude"))
         let vc = try terminal(r, CGSize(width: 402, height: 700))

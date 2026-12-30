@@ -262,13 +262,16 @@ final class VoiceCard: UIView {
         guard now != aimed else { return }
         let asked = voice.showsHint && aimed.last == "false", new = answer != nil && (aimed.count < 5 || aimed[3] != answer)
         aimed = now
+        let below = scroll.contentOffset.y - answerLabel.frame.minY   // where the answer stood
         setNeedsLayout()
         (superview ?? self).layoutIfNeeded()
         let end = max(0, scroll.contentSize.height - scroll.bounds.height)
         guard let state = statusLabel.superview else { return }
         let last = state.isHidden || compact == true && voice.phase == .listening && !wordsLabel.isHidden ? wordsLabel : state
-        let y = asked ? hintLabel.frame.minY : answer != nil ? answerLabel.frame.minY : last.frame.maxY - scroll.bounds.height
-        if asked || new || answer == nil { scroll.contentOffset.y = max(0, min(end, y)) }
+        let y = asked ? hintLabel.frame.minY : new ? answerLabel.frame.minY
+            : answer != nil ? answerLabel.frame.minY + below   // the status over it comes and goes: the answer stays put
+            : last.frame.maxY - scroll.bounds.height
+        scroll.contentOffset.y = max(0, min(end, y))
     }
 }
 
