@@ -2,7 +2,8 @@ import AVFoundation
 import UIKit
 
 /// #2428: a quick photo for an agent to see: the system camera (capture, then Retake / Use
-/// Photo), its photo downscaled and compressed. The terminal's camera key pastes it
+/// Photo), its photo downscaled and compressed, for the keyboard's hop (`open`). The terminal's
+/// camera key has a view of its own since #3316 (`CameraView`) and pastes its photo
 /// (`TerminalHostVC.capturePhoto`).
 enum CameraCapture {
     /// Claude's recommended longest side: larger is downscaled on its end anyway.
@@ -11,14 +12,24 @@ enum CameraCapture {
     /// (`DchConnection.setPasteboardImage`), so the wire carries the small form.
     static let quality: CGFloat = 0.7
 
-    enum Access { case ready, noCamera, denied }
+    enum Access { case ready, notAsked, noCamera, denied }
 
     static var access: Access {
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return .noCamera }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .denied, .restricted: return .denied
-        default: return .ready   // not asked yet: the picker asks
+        case .notDetermined: return .notAsked   // the picker asks; the terminal's camera asks first
+        default: return .ready
         }
+    }
+
+    /// #3316: `image`'s part inside `framed`, a unit rect on the sensor's own unrotated picture, which
+    /// the photo's pixels are too: its orientation is only a tag.
+    static func crop(_ image: UIImage, to framed: CGRect) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let part = CGRect(x: framed.minX * w, y: framed.minY * h, width: framed.width * w, height: framed.height * h).integral
+        return cg.cropping(to: part).map { UIImage(cgImage: $0, scale: image.scale, orientation: image.imageOrientation) } ?? image
     }
 
     /// `image` as JPEG, its longest side at most `maxSide` pixels, its orientation drawn in.
@@ -79,7 +90,7 @@ extension CameraCapture {
             switch access {
             case .noCamera: return note("No camera on this device", over: host)
             case .denied: return note("Camera is off for Prosper\nTurn it on in Settings, Prosper", over: host)
-            case .ready: break
+            case .ready, .notAsked: break
             }
             present(from: host) { data in
                 guard let data else { return }

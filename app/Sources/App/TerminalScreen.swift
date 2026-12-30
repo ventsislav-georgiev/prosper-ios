@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import GameController
 import os
@@ -322,6 +323,14 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     static let clipsMinRoom: CGFloat = 150
     /// The panel lowered the keyboard, so its close raises it again.
     private var panelLoweredKeyboard = false
+
+    /// #3316: the camera while open, in either size, and its screen in the full one.
+    private(set) var camera: CameraView?
+    private(set) var cameraScreen: CameraVC?
+    /// The keyboard before it: whether it was up, and as the system's keys (#691).
+    private var cameraKeys = (up: false, system: false)
+    /// What the camera shows. Tests swap in one with a drawn picture.
+    var cameraSource: () -> CameraSource = { LiveCamera() }
     /// The bar's mic key (#604), the keyboard's client on the app's own service: nil on the
     /// Mac and below iOS 26. Tests swap in one on a throwaway store, with fake pings.
     var dictation: DictationClient? {
@@ -401,6 +410,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         tv.inputAccessoryView = nil
         // iPhone: our compact keyboard instead of the system one (see TerminalKeyboard).
         tv.refreshInputView()
+        // #3316: the keyboard put away takes the small camera on it along.
+        tv.resigned = { [weak self] in if self?.camera?.size == .small { self?.closeCamera(raise: false) } }
         tv.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tv)
 
@@ -539,6 +550,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         let on = Self.acceptsInput(state)
         tv.inputLocked = !on
         if !on, tv.isFirstResponder { _ = tv.resignFirstResponder() }
+        if !on || state == .ended { closeCamera(raise: false) }   // #3316: nothing takes its photo
         tv.alpha = on ? 1 : 0.4
         shortcutBar?.alpha = on ? 1 : 0.4
         shortcutBar?.isUserInteractionEnabled = on
@@ -571,6 +583,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        closeCamera(raise: false)
         _ = tv.resignFirstResponder()
         dictation?.disappear()   // ✕, as the keyboard's: what's finished goes in, the strip clears
     }
@@ -583,7 +596,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         if g.state == .began { handle.openDrawer() }
     }
 
-    @objc private func hardwareKeyboardChanged() { tv.refreshInputView() }
+    @objc private func hardwareKeyboardChanged() {
+        if camera?.size == .small, !TerminalKeyboard.appliesHere { closeCamera() }   // #3316: the keys under it go
+        tv.refreshInputView()
+    }
 
     /// Full dismiss (drops keyboard AND SwiftTerm's floating accessory) or raise.
     /// `resignFirstResponder` is the only thing that removes the accessory bar.
@@ -697,12 +713,14 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private func handleKey(_ key: ShortcutKey) {
         // The compact keyboard's word ends here: an arrow or tab moved on from it.
         (keyboardInputView as? TerminalKeyboard)?.resetWord()
+        // #3316: the small camera leaves the bar as it is: its key closes it, and so does one that opens something else.
+        if key.id == Shortcuts.camera.id { return camera == nil ? capturePhoto() : closeCamera() }
+        if key.kind == .insertText || [Shortcuts.clipboard, Shortcuts.snippets, Shortcuts.quicklinks, Shortcuts.menu].contains(where: { $0.id == key.id }) { closeCamera() }
         if key.id == Shortcuts.clipboard.id { return showClips(clipsPanel == nil) }
         if key.id == Shortcuts.snippets.id { return showSnippets(snippetsPanel == nil) }
         if key.id == Shortcuts.quicklinks.id { return showQuicklinks(quicklinksPanel == nil) }
         if key.id == Shortcuts.dictate.id { return dictate() }
         if key.id == Shortcuts.menu.id { return showMenu(menuPanel == nil) }
-        if key.id == Shortcuts.camera.id { return capturePhoto() }
         if ["copyLine", "cutLine"].contains(key.id) { copyCaretLine(cut: key.id == "cutLine") }   // cut's bytes then delete it
         if key.kind == .bytes, key.bytes.isEmpty { return }
         switch key.kind {
@@ -1008,23 +1026,118 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         conn.send(ArraySlice(keystroke))
     }
 
-    /// The camera key (#2428): the system camera, Use Photo pasting its photo as the paste
-    /// key pastes an image, Cancel the terminal back as it was. A host without image paste
-    /// says so before the camera opens (#779).
-    func capturePhoto(access: CameraCapture.Access = CameraCapture.access) {
+    /// The camera key (#2428): the camera in the size last used (#3316), Use Photo pasting its
+    /// photo as the paste key pastes an image, X the terminal back as it was. A host without
+    /// image paste says so before the camera opens (#779).
+    func capturePhoto(access: CameraCapture.Access = CameraCapture.access,
+                      ask: (@escaping (Bool) -> Void) -> Void = { AVCaptureDevice.requestAccess(for: .video, completionHandler: $0) }) {
         guard conn.pastesImages else { return conn.refuseImagePaste() }
         switch access {
         case .noCamera: return showToast("No camera on this device")
         case .denied: return showToast("Camera is off for Prosper\nTurn it on in Settings, Prosper")
+        case .notAsked: return ask { on in DispatchQueue.main.async { [weak self] in self?.capturePhoto(access: on ? .ready : .denied) } }
         case .ready: break
         }
-        let typing = tv.isFirstResponder
-        CameraCapture.present(from: self) { [weak self] data in
-            guard let self else { return }
-            if typing { _ = self.tv.becomeFirstResponder() }
-            guard let data else { return }
-            self.pasteImage({ data }, then: [0x16])
+        // Not twice, nor over a sheet or for a screen or session gone while the system asked.
+        guard camera == nil, view.window != nil, presentedViewController == nil, Self.acceptsInput(conn.state) else { return }
+        cover(nil)   // brings back a keyboard the panel lowered
+        let cam = CameraView(source: cameraSource(), shrinks: TerminalKeyboard.appliesHere)
+        cam.onClose = { [weak self] in self?.closeCamera() }
+        cam.onSize = { [weak self] size in
+            CameraView.Size.last = size
+            self?.showCamera(size)
         }
+        cam.onUse = { [weak self] photo in
+            self?.closeCamera()
+            guard let data = CameraCapture.encode(photo) else { return }
+            self?.pasteImage({ data }, then: [0x16])
+        }
+        camera = cam
+        cameraKeys = (tv.isFirstResponder, tv.systemKeys)
+        showCamera(cam.shrinks ? .last : .full)
+        cam.start()
+    }
+
+    /// #3316: the camera in `size`, moved there running when it is open in the other one. Small, it
+    /// lies on the compact keyboard, so the keyboard's height and turns are its own and the
+    /// terminal's grid stays.
+    private func showCamera(_ size: CameraView.Size) {
+        guard let cam = camera else { return }
+        let slides = !UIAccessibility.isReduceMotionEnabled
+        if size == .full {
+            let screen = CameraVC()
+            cameraScreen = screen
+            screen.view.frame = view.window?.bounds ?? view.bounds
+            let from = cam.window.map { screen.view.convert(cam.convert(cam.bounds, to: $0), from: nil) }
+            cam.size = .full   // first: the keyboard going no longer closes it
+            cam.frame = slides ? from ?? screen.view.bounds : screen.view.bounds
+            screen.view.addSubview(cam)
+            present(screen, animated: slides && from == nil)
+            // At once under a camera that grows from its place: the keys are over the app's window.
+            if from == nil { _ = tv.resignFirstResponder() } else { UIView.performWithoutAnimation { _ = tv.resignFirstResponder() } }
+            guard slides, from != nil else { return }
+            cam.layoutIfNeeded()
+            UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
+                cam.frame = screen.view.bounds
+                cam.layoutIfNeeded()
+            }
+        } else if let screen = cameraScreen {
+            let land = { [weak self] in
+                screen.dismiss(animated: false) {
+                    guard let self, self.camera === cam else { return }
+                    self.cameraScreen = nil
+                    UIView.performWithoutAnimation { self.dockCamera(cam) }
+                }
+            }
+            guard slides else { return land() }
+            UIView.animate(withDuration: 0.3, delay: 0, options: .curveEaseInOut) {
+                let all = screen.view.bounds
+                let height = TerminalKeyboard.keysHeight(compact: self.traitCollection.verticalSizeClass == .compact,
+                                                         size: KeyboardSettings.current().keySize) + TerminalKeyboard.bottomPadding
+                cam.frame = CGRect(x: 0, y: all.maxY - height, width: all.width, height: height)
+                cam.layoutIfNeeded()
+            } completion: { [weak self] _ in
+                if self?.camera === cam { land() }
+            }
+        } else {
+            dockCamera(cam)
+        }
+    }
+
+    /// The camera on the compact keyboard, raised with it if need be.
+    private func dockCamera(_ cam: CameraView) {
+        tv.systemKeys = false
+        tv.refreshInputView()
+        guard tv.becomeFirstResponder(), let keys = keyboardInputView as? TerminalKeyboard else { return showCamera(.full) }
+        keys.showNumpad(false, animated: false)   // the bar back (#692)
+        cam.size = .small
+        cam.frame = keys.bounds
+        keys.addSubview(cam)
+    }
+
+    /// #3316: the camera off and gone, whichever way it ends; the keyboard as it was before it,
+    /// or down where `raise` is false.
+    private func closeCamera(raise: Bool = true) {
+        guard let cam = camera else { return }
+        camera = nil
+        cam.stop()
+        let (up, system) = cameraKeys
+        let back = { [weak self] in
+            guard let self, raise, up else {
+                if self?.tv.isFirstResponder == true { _ = self?.tv.resignFirstResponder() }
+                // Not at once: the keys would show as they slide away.
+                return DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { cam.removeFromSuperview() }
+            }
+            _ = self.tv.becomeFirstResponder()
+            if system {
+                self.tv.systemKeys = true
+                self.tv.refreshInputView()
+            }
+            cam.removeFromSuperview()
+        }
+        guard let screen = cameraScreen else { return back() }
+        cameraScreen = nil
+        screen.dismiss(animated: !UIAccessibility.isReduceMotionEnabled, completion: back)
     }
 
     /// The copied image as PNG, whatever the pasteboard is holding it as. Photos hands
@@ -1484,6 +1597,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     }
 
     @objc private func kbHide(_ n: Notification) {
+        if camera?.size == .small, presentedViewController != nil { closeCamera() }   // #3316: a sheet over the terminal
         kbOverlap = 0   // first: the bar back at once, not after a frame (#1830)
         (keyboardInputView as? TerminalKeyboard)?.showNumpad(false, animated: false)   // the letters next time, the bar back (#692)
         shortcutBar?.isHidden = false   // and if the numpad left just before
@@ -2272,6 +2386,13 @@ private final class DchTerminalView: TerminalView {
 
     /// Set while the session is `.failed`: taps and the toolbar toggle can't raise the keyboard.
     var inputLocked = false
+    /// The keyboard went, whoever put it away (#3316).
+    var resigned: () -> Void = {}
+    override func resignFirstResponder() -> Bool {
+        let gone = super.resignFirstResponder()
+        if gone { resigned() }
+        return gone
+    }
     override var canBecomeFirstResponder: Bool { !inputLocked && super.canBecomeFirstResponder }
 
     override func becomeFirstResponder() -> Bool {
