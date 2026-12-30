@@ -93,6 +93,204 @@ final class MyWordsTests: XCTestCase {
         XCTAssertEqual(MyWords.entry("👨‍👩‍👧").word, "👨‍👩‍👧")
     }
 
+    /// #3326: with it on, a tap selects a word iOS can't spell and the next letter replaces it.
+    @MainActor func testTheFormsFieldsHaveSpellCheckingOff() throws {
+        let window = try show(MyWordForm(original: dobby))
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: UITextView = try field(window)
+        for f in [word, heard] as [any UITextInputTraits] {
+            XCTAssertEqual(f.spellCheckingType, .no)
+            XCTAssertEqual(f.autocorrectionType, .no)
+            XCTAssertEqual(f.autocapitalizationType, UITextAutocapitalizationType.none)
+            XCTAssertEqual(f.smartQuotesType, .no)
+            XCTAssertEqual(f.smartDashesType, .no)
+        }
+        XCTAssertEqual(word.accessibilityLabel, "Word")
+        XCTAssertEqual(heard.accessibilityLabel, "Heard As")
+        let mirrored = try show(MyWordForm(original: dobby).environment(\.layoutDirection, .rightToLeft))
+        defer { mirrored.isHidden = true }
+        let right: (UITextField, UITextView) = (try field(mirrored), try field(mirrored))
+        XCTAssertEqual([word.textAlignment, heard.textAlignment, right.0.textAlignment, right.1.textAlignment], [.left, .left, .right, .right])
+    }
+
+    /// Typed into both fields, then Save: the entry has it. A return in Word ends the editing.
+    @MainActor func testTypingReachesTheEntry() throws {
+        MyWords.put(dobby)
+        let window = try show(MyWordForm(original: dobby))
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: UITextView = try field(window)
+        XCTAssertTrue(word.becomeFirstResponder())
+        word.insertText("s")
+        settle()
+        XCTAssertEqual(word.text, "Dobbys")
+        XCTAssertEqual(word.delegate?.textFieldShouldReturn?(word), false)
+        XCTAssertFalse(word.isFirstResponder)
+        XCTAssertTrue(heard.becomeFirstResponder())
+        heard.insertText(", dobi\nrobby")
+        settle()
+        try save(window)
+        XCTAssertEqual(MyWords.load(), [.init(word: "Dobbys", heard: ["Adobe", "Доби", "dobi", "robby"])])
+        XCTAssertNil(window.rootViewController?.presentedViewController)
+    }
+
+    /// Letters an input method is still composing stay marked, in both fields.
+    @MainActor func testMarkedTextIsLeftAlone() throws {
+        let window = try show(MyWordForm(original: nil))
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: UITextView = try field(window)
+        for f in [word, heard] as [UIView & UITextInput] {
+            XCTAssertTrue(f.becomeFirstResponder())
+            f.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+            settle()
+            XCTAssertNotNil(f.markedTextRange)
+            f.setMarkedText("かん", selectedRange: NSRange(location: 2, length: 0))
+            settle()
+            XCTAssertNotNil(f.markedTextRange)
+            f.unmarkText()
+            settle()
+            XCTAssertEqual(f.textRange(from: f.beginningOfDocument, to: f.endOfDocument).flatMap(f.text), "かん")
+        }
+    }
+
+    /// A taken word: Save says why, saves nothing and leaves the form open. An empty one: it's off.
+    @MainActor func testSaveSaysWhyItDoesNot() throws {
+        MyWords.put(dobby)
+        let window = try show(MyWordForm(original: .init(word: "dobby")))
+        defer { window.isHidden = true }
+        try save(window)
+        let alert = try XCTUnwrap(window.rootViewController?.presentedViewController as? UIAlertController)
+        XCTAssertEqual(alert.title, "This word is already in the list.")
+        XCTAssertEqual(MyWords.load(), [dobby])
+        let word: UITextField = try field(window)
+        XCTAssertEqual(word.text, "dobby")
+        let empty = try show(MyWordForm(original: nil))
+        defer { empty.isHidden = true }
+        XCTAssertFalse(try saveItem(empty).isEnabled)
+    }
+
+    /// Heard As wraps and its row grows, as it's typed too, at the largest text size.
+    @MainActor func testHeardAsGrowsWithItsText() throws {
+        let window = try show(MyWordForm(original: dobby), size: .accessibility5)
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: UITextView = try field(window)
+        XCTAssertGreaterThan(try XCTUnwrap(word.font).pointSize, 50)
+        XCTAssertEqual(heard.font, word.font)
+        let line = heard.bounds.height
+        XCTAssertTrue(heard.becomeFirstResponder())
+        heard.insertText(", a dobby, the dobby, my dobby")
+        settle()
+        XCTAssertGreaterThan(heard.bounds.height, line * 2.5)
+        XCTAssertEqual(heard.bounds.height, heard.contentSize.height, accuracy: 1)
+        XCTAssertLessThanOrEqual(heard.convert(heard.bounds, to: nil).maxX, window.bounds.maxX)
+        XCTAssertEqual(word.bounds.width, heard.bounds.width, accuracy: 1)
+    }
+
+    /// A long Heard As opens whole, in a row no taller than it needs.
+    @MainActor func testALongHeardAsFillsItsRow() throws {
+        let long = MyWords.Entry(word: "Dobby", heard: ["Adobe", "Доби", "a dobby", "the dobby", "my dobby", "our dobby"])
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let window = try show(MyWordForm(original: long), size: size)
+            defer { window.isHidden = true }
+            let heard: UITextView = try field(window)
+            XCTAssertEqual(heard.bounds.height, heard.contentSize.height, accuracy: 1)
+            XCTAssertGreaterThan(heard.bounds.height, try XCTUnwrap(heard.font).lineHeight * 1.9)
+            let row = try XCTUnwrap(sequence(first: heard as UIView, next: \.superview).first { $0 is UICollectionViewCell })
+            XCTAssertLessThan(row.bounds.height, heard.bounds.height + (size == .large ? 40 : 120))
+        }
+    }
+
+    /// At the normal size both stay beside their labels, and the same fields, however long the text gets.
+    @MainActor func testTheFieldsStayWhileTheTextGrows() throws {
+        let window = try show(MyWordForm(original: dobby))
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: UITextView = try field(window)
+        for f in [word, heard] as [UIView & UITextInput] {
+            let left = f.convert(f.bounds, to: nil).minX, line = f.bounds.height
+            XCTAssertTrue(f.becomeFirstResponder())
+            f.insertText(", a dobby, the dobby, my dobby, our dobby, one dobby")
+            settle()
+            XCTAssertTrue(f.isFirstResponder)
+            XCTAssertNotNil(f.window)
+            XCTAssertEqual(f.convert(f.bounds, to: nil).minX, left, accuracy: 1)
+            XCTAssertEqual(f.bounds.height > line * 1.5, f === heard)
+            XCTAssertEqual(f.convert(f.bounds, to: nil).maxX, window.bounds.maxX - 36, accuracy: 5, "to the row's end, 32 or 40 by the phone")
+        }
+    }
+
+    /// A text set from outside is shown in both fields, over what was typed.
+    @MainActor func testATextFromOutsideIsShown() throws {
+        final class Texts: ObservableObject { @Published var word = "Dobby"; @Published var heard = "" }
+        struct Fields: View {
+            @ObservedObject var texts: Texts
+            var body: some View {
+                Form {
+                    WordField(name: "Word", prompt: "Required", text: $texts.word)
+                    HeardField(name: "Heard As", prompt: "Optional", text: $texts.heard)
+                }
+            }
+        }
+        let texts = Texts()
+        let window = try show(Fields(texts: texts))
+        defer { window.isHidden = true }
+        let word: UITextField = try field(window), heard: HeardField.Field = try field(window)
+        XCTAssertFalse(heard.prompt.isHidden)
+        heard.becomeFirstResponder()
+        heard.insertText("typed")
+        XCTAssertEqual(texts.heard, "typed")
+        XCTAssertTrue(heard.prompt.isHidden)
+        texts.word = "Robby"
+        texts.heard = "rob, bee"
+        settle()
+        XCTAssertEqual(word.text, "Robby")
+        XCTAssertEqual(heard.text, "rob, bee")
+        texts.heard = ""
+        settle()
+        XCTAssertFalse(heard.prompt.isHidden)
+        // Not over letters still being composed, and the caret stays where the typing is.
+        for f in [word, heard] as [UIView & UITextInput] {
+            f.becomeFirstResponder()
+            f.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0))
+            texts.word = "Dobby"
+            texts.heard = "bee"
+            settle()
+            XCTAssertNotNil(f.markedTextRange)
+            f.unmarkText()
+            texts.word = "Robby"
+            texts.heard = "robby"
+            settle()
+            f.selectedTextRange = f.position(from: f.beginningOfDocument, offset: 2).flatMap { f.textRange(from: $0, to: $0) }
+            f.insertText("x")
+            settle()
+            XCTAssertEqual(f.offset(from: f.beginningOfDocument, to: try XCTUnwrap(f.selectedTextRange).start), 3)
+            XCTAssertEqual(f === word ? texts.word : texts.heard, f === word ? "Roxbby" : "roxbby")
+        }
+    }
+
+
+    /// The field of its type under `window`: Word is the one text field, Heard As the one text view.
+    @MainActor private func field<F: UIView>(_ window: UIWindow) throws -> F {
+        func all(_ v: UIView) -> [F] { [v as? F].compactMap { $0 } + v.subviews.flatMap(all) }
+        let found = all(window)
+        XCTAssertEqual(found.count, 1)
+        return try XCTUnwrap(found.first)
+    }
+
+    @MainActor private func saveItem(_ window: UIWindow) throws -> UIBarButtonItem {
+        func all(_ c: UIViewController) -> [UIViewController] { [c] + c.children.flatMap(all) }
+        let items = all(try XCTUnwrap(window.rootViewController)).map(\.navigationItem)
+            .flatMap { ($0.rightBarButtonItems ?? []) + $0.trailingItemGroups.flatMap(\.barButtonItems) }
+        return try XCTUnwrap(items.first)
+    }
+
+    @MainActor private func save(_ window: UIWindow) throws {
+        let item = try saveItem(window)
+        XCTAssertTrue(item.isEnabled)
+        XCTAssertTrue(UIApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item, for: nil))
+        settle()
+    }
+
+    @MainActor private func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
+
     func testBounds() {
         let long = String(repeating: "a", count: MyWords.maxLength)
         func problem(_ e: MyWords.Entry, old: String? = nil) -> String? { MyWords.problem(e, replacing: old, in: [dobby]) }
@@ -223,19 +421,30 @@ final class MyWordsTests: XCTestCase {
         try shot("list", MyWordsList())
         try shot("list-dark", MyWordsList(), dark: true)
         try shot("list-largest", MyWordsList(), size: .accessibility5)
+        let long = MyWords.Entry(word: "Dobby", heard: ["Adobe", "Доби", "a dobby", "the dobby"])
         try shot("form", MyWordForm(original: dobby))
-        try shot("form-largest", MyWordForm(original: dobby), size: .accessibility5)
+        try shot("form-new", MyWordForm(original: nil))
+        try shot("form-dark", MyWordForm(original: long), dark: true)
+        try shot("form-largest", MyWordForm(original: long), size: .accessibility5)
+        try shot("form-largest-dark", MyWordForm(original: long), dark: true, size: .accessibility5)
+        try shot("form-new-largest", MyWordForm(original: nil), size: .accessibility5)
+        try shot("form-rtl", MyWordForm(original: dobby).environment(\.layoutDirection, .rightToLeft))
         try shot("form-taken", MyWordForm(original: .init(word: "Photoshop", heard: ["Adobe"])), dark: true)
     }
 
-    @MainActor private func shot<V: View>(_ name: String, _ view: V, dark: Bool = false, size: DynamicTypeSize = .large) throws {
+    @MainActor private func show<V: View>(_ view: V, dark: Bool = false, size: DynamicTypeSize = .large) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.overrideUserInterfaceStyle = dark ? .dark : .light
         window.rootViewController = UIHostingController(rootView: NavigationStack { view }.dynamicTypeSize(size))
         window.makeKeyAndVisible()
+        settle()
+        return window
+    }
+
+    @MainActor private func shot<V: View>(_ name: String, _ view: V, dark: Bool = false, size: DynamicTypeSize = .large) throws {
+        let window = try show(view, dark: dark, size: size)
         defer { window.isHidden = true }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         var drawn = false
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             drawn = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)

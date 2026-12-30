@@ -906,12 +906,16 @@ struct MyWordsList: View {
     }
 }
 
-/// A word and what it's often heard as (#3317). Save is off while `MyWords.problem` has one, said below.
+/// A word and what it's often heard as (#3317). Save is off while the word is empty; with another
+/// `MyWords.problem`, said below, it says it too (#3326): the keyboard can cover the red line.
 struct MyWordForm: View {
     let original: MyWords.Entry?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var word: String
     @State private var heard: String
+    @State private var refusal = ""
+    @State private var refused = false
 
     init(original: MyWords.Entry?) {
         self.original = original
@@ -924,16 +928,8 @@ struct MyWordForm: View {
         let problem = MyWords.problem(entry, replacing: original?.word, in: MyWords.load())
         Form {
             Section {
-                LabeledContent("Word") {
-                    TextField("Required", text: $word)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                LabeledContent("Heard As") {
-                    TextField("Optional", text: $heard, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
+                row("Word") { WordField(name: "Word", prompt: "Required", text: $word) }
+                row("Heard As") { HeardField(name: "Heard As", prompt: "Optional", text: $heard) }
             } footer: {
                 if let problem, !problem.isEmpty { Text(problem).foregroundStyle(.red) }
                 else { Text("Write the word as you want to see it. Under Heard As, put what dictation writes in its place, with a comma between several: Adobe, Доби.") }
@@ -943,10 +939,151 @@ struct MyWordForm: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { if MyWords.put(entry, replacing: original?.word) { dismiss() } }
-                    .disabled(problem != nil)
+                Button("Save") {
+                    if MyWords.put(entry, replacing: original?.word) { return dismiss() }
+                    refusal = problem ?? ""
+                    refused = true
+                }
+                .disabled(entry.word.isEmpty)
             }
         }
+        .alert(refusal, isPresented: $refused) { Button("OK", role: .cancel) {} }
+    }
+
+    /// Laid out as by `LabeledContent`, which sizes the row by the width the field asks for, not the
+    /// one it gets, so a text that wraps doesn't fit. VoiceOver reads the name with the field.
+    private func row(_ name: String, @ViewBuilder field: () -> some View) -> some View {
+        let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())
+        return layout {
+            Text(name).accessibilityHidden(true)
+            field()
+        }
+    }
+}
+
+/// #3326: the form's one-line field, with spell checking off, which SwiftUI's
+/// `autocorrectionDisabled()` leaves on: a tap then selects a word iOS can't spell, and the next
+/// letter replaces it. A return ends the editing.
+struct WordField: UIViewRepresentable {
+    let name: String
+    let prompt: String
+    @Binding var text: String
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+        @objc func edited(_ field: UITextField) { text.wrappedValue = field.text ?? "" }
+        func textFieldShouldReturn(_ field: UITextField) -> Bool { field.resignFirstResponder(); return false }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.spellCheckingType = .no
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
+        field.placeholder = prompt
+        field.accessibilityLabel = name
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.edited), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.text = $text
+        field.font = .body(context.environment)
+        field.textAlignment = context.environment.layoutDirection == .rightToLeft ? .right : .left
+        if field.markedTextRange == nil, field.text != text { field.text = text }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView field: UITextField, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? prompt.width(field.font), height: field.intrinsicContentSize.height)
+    }
+}
+
+/// #3326: as `WordField`, for a text that wraps and grows the row; a return starts a new line.
+struct HeardField: UIViewRepresentable {
+    let name: String
+    let prompt: String
+    @Binding var text: String
+
+    final class Field: UITextView {
+        let prompt = UILabel()
+
+        init() {
+            super.init(frame: .zero, textContainer: nil)
+            isScrollEnabled = false
+            backgroundColor = .clear
+            textContainerInset = .zero
+            textContainer.lineFragmentPadding = 0
+            prompt.textColor = .placeholderText
+            prompt.isAccessibilityElement = false
+            addSubview(prompt)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            prompt.frame = CGRect(x: 0, y: 0, width: bounds.width, height: prompt.intrinsicContentSize.height)
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+        func textViewDidChange(_ view: UITextView) {
+            (view as? Field)?.prompt.isHidden = !view.text.isEmpty
+            text.wrappedValue = view.text
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeUIView(context: Context) -> Field {
+        let field = Field()
+        field.spellCheckingType = .no
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
+        field.prompt.text = prompt
+        field.accessibilityLabel = name
+        field.accessibilityHint = prompt
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateUIView(_ field: Field, context: Context) {
+        context.coordinator.text = $text
+        let align: NSTextAlignment = context.environment.layoutDirection == .rightToLeft ? .right : .left
+        field.font = .body(context.environment)
+        field.textColor = .label
+        field.textAlignment = align
+        field.prompt.font = field.font
+        field.prompt.textAlignment = align
+        if field.markedTextRange == nil, field.text != text { field.text = text }
+        field.prompt.isHidden = !field.text.isEmpty
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView field: Field, context: Context) -> CGSize? {
+        let width = proposal.width ?? prompt.width(field.font)
+        return CGSize(width: width, height: field.sizeThatFits(CGSize(width: min(width, .greatestFiniteMagnitude), height: .greatestFiniteMagnitude)).height)
+    }
+}
+
+private extension String {
+    /// The width a field asks for when offered none: its prompt's.
+    func width(_ font: UIFont?) -> CGFloat { ceil((self as NSString).size(withAttributes: font.map { [.font: $0] }).width) }
+}
+
+private extension UIFont {
+    /// The body font at SwiftUI's own text size, which a view's traits need not have yet.
+    static func body(_ environment: EnvironmentValues) -> UIFont {
+        .preferredFont(forTextStyle: .body, compatibleWith: UITraitCollection {
+            $0.preferredContentSizeCategory = UIContentSizeCategory(environment.dynamicTypeSize)
+            $0.legibilityWeight = UILegibilityWeight(environment.legibilityWeight)
+        })
     }
 }
 
