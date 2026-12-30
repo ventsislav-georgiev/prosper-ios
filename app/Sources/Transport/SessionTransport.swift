@@ -174,6 +174,9 @@ protocol SessionTransport: AnyObject {
     /// (`--xray <n> --follow`). Finishes on exit 0, throws on any other; ending the consumer
     /// sends 0x34 and closes the connection.
     func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error>
+    /// #3331: a voice message to session `name`, once per `id` (`VoiceMessage.newId()`). The same id and text
+    /// may be sent again: a session that has it is not told twice.
+    func tell(name: String, id: String, text: String) async -> TellResult
 }
 
 /// #590: the demo and the test stubs have no dch behind them. Their machine lists no
@@ -208,6 +211,7 @@ extension SessionTransport {
     func ctlStream(argv: [String]) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
+    func tell(name: String, id: String, text: String) async -> TellResult { .refused(.oldMac, stored: false) }
     func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
@@ -238,6 +242,7 @@ enum SessionVerb: String {
     case pasteImage = "paste_image"   // 0x0a, the image onto the host's clipboard
     case ctl, xray     // #2083: dch serve's 0x30 ctl op, and its --xray forms; never assumed of Prosper
     case createGroup = "create_group"   // #2084: create's "group"; dch lists it only with create
+    case ctlTell = "ctl-tell"   // #3331: ctl's --tell, a voice message; only while the Mac's dch knows it
 
     /// The verbs in a machineInfo `ops` value; unknown names and a missing key give none.
     /// clipboard_max_side without clipboard is none either.
@@ -251,6 +256,88 @@ enum SessionVerb: String {
     /// `server` (an older Prosper), else only when its `ops` list it.
     func allowed(server: String?, ops: Set<SessionVerb>) -> Bool {
         server == nil || server == "prosper" || ops.contains(self)
+    }
+}
+
+/// #3331: whether a session can be talked to: `block` is nil, or why not. The words for it are the screen's.
+enum VoiceBlock: Equatable {
+    case otherHost   // "host:name": another host's session, whose Claude this Mac can't reach
+    case codex
+    case notAgent    // a shell, or an agent this Mac doesn't name
+    case oldMac      // its Prosper or dch lacks `ctl-tell`, `ctl` or `xray`
+
+    static func block(_ s: DchSession, ops: Set<SessionVerb>) -> VoiceBlock? {
+        if s.name.contains(":") { return .otherHost }
+        if s.agent == "codex" { return .codex }
+        guard s.isAgent else { return .notAgent }
+        return ops.isSuperset(of: [.ctlTell, .ctl, .xray]) ? nil : .oldMac
+    }
+}
+
+/// #3331: what became of a `tell`. It never carries the message's text.
+enum TellResult: Equatable {
+    /// The session has the message; `again`: it had it before this request. `stored` false: `why` is the
+    /// Mac's code: "no_command", "failed", "refused" or "id_taken". Told is told: under a new id it would be told twice.
+    case told(again: Bool, stored: Bool, why: String?)
+    /// The session was not told. `stored`: the Mac kept the text all the same (a Codex session's, say).
+    case refused(TellRefusal, stored: Bool)
+    /// The link went after the message did, or no answer came in time: it may have arrived. Never "failed".
+    case unknown
+}
+
+enum TellRefusal: Equatable {
+    case text(VoiceMessage.Problem), badId   // checked here, nothing was sent
+    case unreachable                         // no connection: nothing was sent
+    case server(String)                      // error 0x13, the server's words
+    case usage                               // dch's exit 2
+    case oldMac                              // dch's exit 6
+    case notClaude, noInbox, idTaken         // dch's exit 3; idTaken: by another text
+    case notTold(String)                     // the same with another code: "no_agent", "no_session", "failed"
+    case otherSession                        // the answer is about another session
+}
+
+/// #3331: a voice message's text and id, as dch's --tell takes them.
+enum VoiceMessage {
+    enum Problem: Equatable { case empty, tooLong, control }
+
+    static let maxBytes = 12_000
+
+    static func problem(_ text: String) -> Problem? {
+        if text.allSatisfy(\.isWhitespace) { return .empty }
+        if text.utf8.count > maxBytes { return .tooLong }
+        let bad = text.unicodeScalars.contains { $0.properties.generalCategory == .control && $0 != "\n" && $0 != "\t" }
+        return bad ? .control : nil
+    }
+
+    /// 32 lower-case hex characters: with its dashes a UUID is over dch's 32.
+    static func newId() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+
+    static func isId(_ id: String) -> Bool {
+        id.utf8.count == 32 && id.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+    }
+
+    /// dch's one-line answer and exit status, read for the message `id` to `name`. `why`: the server's, when it
+    /// ended the request itself (its clock, a cut transfer); dch may have told the session before that.
+    static func result(stdout: Data, exit: Int, why: String?, name: String, id: String) -> TellResult {
+        if why != nil { return .unknown }
+        if exit == 2 { return .refused(.usage, stored: false) }
+        if exit == 6 { return .refused(.oldMac, stored: false) }
+        guard exit == 0 || exit == 3 else { return .unknown }
+        guard let o = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any], o["id"] as? String == id,
+              let told = o["told"] as? [String: Any], let session = told["session"] as? String else { return .unknown }
+        let stored = o["stored"] as? Bool ?? false
+        if session != name { return .refused(.otherSession, stored: stored) }
+        switch (exit, told["ok"] as? Bool) {
+        case (0, true): return .told(again: told["again"] as? Bool ?? false, stored: stored, why: o["why"] as? String)
+        case (3, false):
+            switch told["why"] as? String ?? "" {
+            case "not_claude": return .refused(.notClaude, stored: stored)
+            case "no_inbox": return .refused(.noInbox, stored: stored)
+            case "id_taken": return .refused(.idTaken, stored: stored)
+            case let code: return .refused(.notTold(code), stored: stored)
+            }
+        default: return .unknown   // the exit and the line disagree
+        }
     }
 }
 

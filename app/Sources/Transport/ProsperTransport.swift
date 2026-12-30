@@ -50,6 +50,7 @@ final class ProsperTransport: SessionTransport {
         static let groupsSync: UInt8 = 0x2f   // #1769
         // #2083: dch serve's ctl op (remote frames 1.1): request, stdout, stderr, exit, cancel.
         static let ctl: UInt8 = 0x30, ctlOut: UInt8 = 0x31, ctlErr: UInt8 = 0x32, ctlExit: UInt8 = 0x33, ctlCancel: UInt8 = 0x34
+        static let ctlIn: UInt8 = 0x38   // #3331: a ctl's stdin
         // #621: clipboard history sync.
         static let clipboardList: UInt8 = 0x15, clipboardItem: UInt8 = 0x16
         static let addClipboardHistory: UInt8 = 0x22, clipboardUpload: UInt8 = 0x23
@@ -232,6 +233,12 @@ final class ProsperTransport: SessionTransport {
         let conn = try await connect()
         defer { conn.cancel() }
         conn.send(content: FrameCodec.encode(F.ctl, json(["argv": argv])), completion: .contentProcessed { _ in })
+        let r = try await ctlReply(conn)
+        return (r.stdout, r.exit)
+    }
+
+    /// A ctl's answer, read to its 0x33. `why` is there when the server ended the verb itself.
+    private func ctlReply(_ conn: NWConnection) async throws -> (stdout: Data, exit: Int, why: String?) {
         var buf = Data(), out = Data()
         while true {
             let (t, p) = try await withTaskCancellationHandler { try await FrameCodec.read(from: conn, &buf) } onCancel: { conn.cancel() }
@@ -244,16 +251,75 @@ final class ProsperTransport: SessionTransport {
                 }
             case F.ctlErr: continue
             case F.ctlExit:
-                guard let code = ((try? JSONSerialization.jsonObject(with: p)) as? [String: Any])?["exit"] as? Int else {
+                let o = (try? JSONSerialization.jsonObject(with: p)) as? [String: Any]
+                guard let code = o?["exit"] as? Int else {
                     throw TransportError.protocolError("unreadable ctl exit")
                 }
-                return (out, code)
+                return (out, code, o?["why"] as? String)
             default: _ = try Self.expect((t, p), F.ctlExit)   // a 0x13 or a stray frame: throws
             }
         }
     }
 
     static let ctlTooLong = "ctl output too long"
+
+    /// #3331: how long each step of a `tell` may take. Settable for tests.
+    struct TellTimes {
+        var connect: TimeInterval = 6     // one connection
+        var window: TimeInterval = 10     // connections again and again, for one sending
+        var pause: TimeInterval = 0.5     // between two of them
+        var answer: TimeInterval = 12     // from the sending to dch's answer; its store command may take 5 s
+    }
+    var tellTimes = TellTimes()
+
+    /// #3331: dch's --tell over ctl: 0x30 with "stdin": N, then the N bytes in one 0x38 (its limit is 64 KiB, a
+    /// message's 12000 bytes), so the text is in no argv; it is in no log or error either. A message that may
+    /// have gone is sent once more under the same id, and dch says `again` for one it had. Whatever that second
+    /// sending ends with, only `told` is certain: the first may have told the session.
+    func tell(name: String, id: String, text: String) async -> TellResult {
+        if let problem = VoiceMessage.problem(text) { return .refused(.text(problem), stored: false) }
+        guard VoiceMessage.isId(id) else { return .refused(.badId, stored: false) }
+        let body = Data(text.utf8)
+        let head = json(["argv": ["--tell", name, "--id", id, "--kind", "voice", "-", "--json"], "stdin": body.count])
+        guard let first = await tellLink(head) else { return .refused(.unreachable, stored: false) }
+        let result = await tellOnce(first, body, name: name, id: id)
+        guard result == .unknown, let second = await tellLink(head) else { return result }
+        let again = await tellOnce(second, body, name: name, id: id)
+        if case .told = again { return again }
+        return .unknown
+    }
+
+    /// A connection that took `head`, tried for `tellTimes.window`; nil: none did, so no byte of the text went.
+    private func tellLink(_ head: Data) async -> NWConnection? {
+        let end = Date().addingTimeInterval(tellTimes.window)
+        while !Task.isCancelled {
+            if let conn = try? await connect(timeout: max(0.05, min(tellTimes.connect, end.timeIntervalSinceNow))) {
+                if (try? await Self.send(conn, FrameCodec.encode(F.ctl, head))) != nil { return conn }
+                conn.cancel()
+            }
+            if Date().addingTimeInterval(tellTimes.pause) >= end { return nil }
+            try? await Task.sleep(nanoseconds: UInt64(tellTimes.pause * 1_000_000_000))
+        }
+        return nil
+    }
+
+    private func tellOnce(_ conn: NWConnection, _ body: Data, name: String, id: String) async -> TellResult {
+        defer { conn.cancel() }
+        do {
+            let r = try await withDeadline(seconds: tellTimes.answer) {
+                // A refused 0x30 is answered at once and closed: this can fail with its 0x13 there to read.
+                try? await Self.send(conn, FrameCodec.encode(F.ctlIn, body))
+                return try await self.ctlReply(conn)
+            }
+            return VoiceMessage.result(stdout: r.stdout, exit: r.exit, why: r.why, name: name, id: id)
+        } catch TransportError.server(let message) {
+            return .refused(.server(message), stored: false)
+        } catch TransportError.refused(_, let message) {
+            return .refused(.server(message), stored: false)
+        } catch {
+            return .unknown
+        }
+    }
 
     /// #2097: `ctl` without the buffer: each 0x31's bytes yielded as they land, stderr dropped,
     /// 0x33 ends it (exit 0 finishes, any other throws), a 0x13 throws. Its own connection, no
