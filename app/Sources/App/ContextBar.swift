@@ -130,7 +130,7 @@ struct ContextBar: View {
         }
         .coordinateSpace(name: "contextBar")
         .font(.footnote.monospacedDigit())
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)   // #3347: the largest at which a glyph and two digits fit their slot
+        .dynamicTypeSize(...DynamicTypeSize.large)   // #3347: a glyph and its count fit their slot at no larger one
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
@@ -214,7 +214,7 @@ struct ContextBar: View {
                 if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
                 if let t = c.text { Text(verbatim: t).font((c.compact ? Font.caption : .footnote).monospacedDigit()).fontWeight(.semibold) }
             }
-            .scaleEffect(min(1, slot / 44))   // #3332: at 320 pt two digits stay inside their key
+            .scaleEffect(min(1, slot / 44) * (c.compact ? 0.85 : 1))   // #3332: at 320 pt two digits stay inside their key; #3347: "99+" too
             // #2154: the key's surface follows the Toolbar theme, so the glyph does too (the system scheme can disagree).
             .foregroundStyle(c.enabled ? (c.tab == .shells ? Color(TerminalKeyboard.Style.bar.icon) : ink) : Color(TerminalKeyboard.Style.bar.icon).opacity(0.35))
         }

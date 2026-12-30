@@ -1001,7 +1001,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         pasteboard.string = text
         history?.record(text, from: pasteboard)
         ClipboardSync.kick()   // #621
-        showToast((cut ? "Cut line\n" : "Copied line\n") + (text.count > 60 ? String(text.prefix(60)) + "…" : text))
+        showToast((cut ? "Cut line\n" : "Copied line\n") + (text.count > 60 ? String(text.prefix(60)) + "…" : text), lines: 2)
     }
 
     /// The shell line through scroll-invariant row `row`: its soft wraps joined, its prompts out.
@@ -1427,7 +1427,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         guard !text.isEmpty else { return }
         pasteboard.string = text
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        showToast("Copied as one line\n" + (text.count > 60 ? String(text.prefix(60)) + "…" : text))
+        showToast("Copied as one line\n" + (text.count > 60 ? String(text.prefix(60)) + "…" : text), lines: 2)
     }
 
     /// A row's text for a copy. trimRight drops only never-written cells at the end, never a
@@ -1459,16 +1459,16 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         return out
     }
 
-    /// A pill under the nav bar that fades out by itself.
-    private func showToast(_ text: String) {
+    /// A pill under the nav bar that fades out by itself; 0 `lines`: as many as the text takes.
+    private func showToast(_ text: String, lines: Int = 0) {
         toast?.removeFromSuperview()   // a quick second hold replaces the pill, not stacks on it
         let label = UILabel()
         label.text = text
-        label.numberOfLines = 2
+        label.numberOfLines = lines
         label.lineBreakMode = .byTruncatingTail
         label.textAlignment = .center
         label.textColor = .white
-        label.font = .preferredFont(forTextStyle: .footnote)
+        label.font = .preferredFont(forTextStyle: .footnote, compatibleWith: traitCollection)
         let pill = UIView()
         pill.backgroundColor = UIColor(white: 0.18, alpha: 0.95)
         pill.layer.cornerRadius = 12

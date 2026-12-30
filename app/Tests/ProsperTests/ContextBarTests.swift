@@ -116,35 +116,35 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(ContextCount(n: 99, spoken: "", group: .agents, tab: .agents).text, "99")
     }
 
-    /// #3347: at the largest text size every count stays inside its key: nothing is drawn in the gaps between them.
+    /// #3347: at the largest text size every count, "99+" too, stays 2 pt inside its key, with the voice button and without.
     @MainActor func testCountsStayInTheirKeysAtTheLargestText() throws {
-        var s = DchSession(name: "a"); s.agents = 88; s.shells = 188; s.meta = prs(88); s.model = "opus"
-        for width in [402.0, 320.0] {
-            for size in [DynamicTypeSize.large, .accessibility5] {
-                var slots: [CGRect] = []
-                let host = UIHostingController(rootView: ContextBar(session: s, questions: 88, schedules: 188, open: { _, _ in })
-                    .onPreferenceChange(SlotFramesKey.self) { slots = $0 }.dynamicTypeSize(size))
-                let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
-                win.rootViewController = host; win.makeKeyAndVisible()
-                host.view.frame = win.bounds; host.view.layoutIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-                XCTAssertEqual(slots.count, 5)
-                let bar = try XCTUnwrap(find(host.view, slots))
-                let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.preferredRange = .standard
-                let image = UIGraphicsImageRenderer(bounds: bar, format: format).image { _ in
-                    host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
-                }
-                let w = Int(bar.width), h = Int(bar.height)
-                var px = [UInt8](repeating: 0, count: w * h)
-                let c = try XCTUnwrap(CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
-                c.draw(try XCTUnwrap(image.cgImage), in: CGRect(x: 0, y: 0, width: w, height: h))
-                func spread(_ x: Int) -> Int { let col = (8..<h - 8).map { Int(px[$0 * w + x]) }; return col.max()! - col.min()! }
-                XCTAssertGreaterThan((Int(slots[0].minX) + 4..<Int(slots[0].maxX) - 4).map(spread).max()!, 40, "the counts were drawn")
-                for (a, b) in zip(slots, slots.dropFirst()) {
-                    let gap = Int((a.maxX + b.minX) / 2)
-                    XCTAssertLessThan(max(spread(gap - 1), spread(gap)), 12, "\(width) \(size): drawn over the gap at \(gap)")
-                }
-                win.isHidden = true
+        for (n, width, size, talks) in [88, 188].flatMap({ n in [402.0, 320].flatMap { w in [DynamicTypeSize.large, .accessibility5].flatMap { s in [false, true].map { (n, w, s, $0) } } } }) {
+            var s = DchSession(name: "a", state: "idle", agent: "claude"); s.agents = n; s.shells = n; s.meta = prs(n); s.model = "opus"
+            let label = "\(n) \(width) \(size) \(talks)", rig = talks ? VoiceModeRig(s) : nil
+            var slots: [CGRect] = []
+            let host = UIHostingController(rootView: ContextBar(session: s, questions: n, schedules: n, voice: rig?.voice, open: { _, _ in })
+                .onPreferenceChange(SlotFramesKey.self) { slots = $0 }.dynamicTypeSize(size))
+            let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
+            win.rootViewController = host; win.makeKeyAndVisible()
+            defer { win.isHidden = true }
+            host.view.frame = win.bounds; host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            XCTAssertEqual(slots.count, 5)
+            let bar = try XCTUnwrap(find(host.view, slots))
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.preferredRange = .standard
+            let image = UIGraphicsImageRenderer(bounds: bar, format: format).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let w = Int(bar.width), h = Int(bar.height)
+            var px = [UInt8](repeating: 0, count: w * h)
+            let c = try XCTUnwrap(CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+            c.draw(try XCTUnwrap(image.cgImage), in: CGRect(x: 0, y: 0, width: w, height: h))
+            /// How much a column differs along the glyphs' middle, clear of the key's border and its round corners.
+            func spread(_ x: Int) -> Int { let col = (14..<h - 14).map { Int(px[$0 * w + x]) }; return col.max()! - col.min()! }
+            for (i, k) in slots.enumerated() {
+                let left = Int(k.minX.rounded(.up)) + 1, right = Int(k.maxX.rounded(.down)) - 2   // the first columns inside the 1 pt border
+                XCTAssertGreaterThan((left + 4..<right - 4).map(spread).max()!, 40, "\(label): \(i) was drawn")
+                for x in [Int(k.minX) - 2, left, right, Int(k.maxX) + 2] { XCTAssertLessThan(spread(x), 40, "\(label): \(i) reaches \(x) of \(k)") }
             }
         }
     }

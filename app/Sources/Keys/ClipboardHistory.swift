@@ -613,6 +613,7 @@ final class ClipboardPanel: KeysPanel, UITableViewDataSource, UITableViewDelegat
         let actions = UIStackView(arrangedSubviews: [pin, delete])
         actions.frame = CGRect(x: 0, y: 0, width: 88, height: 44)
         actions.distribution = .fillEqually
+        actions.maximumContentSizeCategory = .large   // #3365: 44 pt each; larger glyphs were cut
         cell.accessoryView = actions
         cell.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: pin.accessibilityLabel ?? "Pin") { [weak self] _ in

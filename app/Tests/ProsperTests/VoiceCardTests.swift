@@ -151,6 +151,18 @@ final class VoiceCardTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width - 0.5, "whole")
         }
         shot("reason", vc.view)
+        // At the largest text size it takes the lines it needs: its last word says what it is about.
+        windows.last?.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(vc.traitCollection.preferredContentSizeCategory, .accessibilityExtraExtraExtraLarge)
+        r.voice.release(); r.voice.press()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        vc.view.layoutIfNeeded()
+        let label = try XCTUnwrap(vc.view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel }.last { $0.text == text })
+        let whole = label.textRect(forBounds: CGRect(x: 0, y: 0, width: label.bounds.width, height: .greatestFiniteMagnitude), limitedToNumberOfLines: 0).height
+        XCTAssertGreaterThan(whole, label.font.lineHeight * 1.5, "more than one line")
+        XCTAssertGreaterThanOrEqual(label.bounds.height, whole - 1, "none of it is cut")
+        shot("reason-largest", vc.view)
     }
 
     func testTheCardLiesOnTheNumpad() async throws {

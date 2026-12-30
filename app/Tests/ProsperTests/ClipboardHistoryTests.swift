@@ -331,6 +331,31 @@ final class ClipboardHistoryTests: XCTestCase {
         withExtendedLifetime(kb) {}
     }
 
+    /// #3365: at the largest text size a row's pin and delete are as at the normal one, whole and apart.
+    func testARowsButtonsFitAtTheLargestText() throws {
+        let h = ClipboardHistory(dir: dir)
+        paste("ls", into: h)
+        func glyphs(_ category: UIContentSizeCategory) throws -> [CGRect] {
+            let panel = ClipboardPanel(history: h, pasteboard: pb)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 308))
+            window.traitOverrides.preferredContentSizeCategory = category
+            window.isHidden = false
+            defer { window.isHidden = true }
+            panel.frame = window.bounds
+            window.addSubview(panel)
+            window.layoutIfNeeded()
+            let cell = try XCTUnwrap(panel.table.cellForRow(at: IndexPath(row: 0, section: 0)))
+            let row = try XCTUnwrap(cell.accessoryView as? UIStackView)
+            return try row.arrangedSubviews.map { b in
+                b.layoutIfNeeded()
+                let v = try XCTUnwrap((b as? UIButton)?.imageView)
+                XCTAssertTrue(b.bounds.contains(b.convert(v.bounds, from: v)), "\(category): \(v.frame) in \(b.bounds)")
+                return v.convert(v.bounds, to: row)
+            }
+        }
+        XCTAssertEqual(try glyphs(.accessibilityExtraExtraExtraLarge), try glyphs(.large))
+    }
+
     /// A blank clip the panel's Paste takes isn't kept, and the Paste goes (#597 QA: it stayed).
     func testBlankPasteIsNotOfferedAgain() {
         let h = ClipboardHistory(dir: dir)
