@@ -116,6 +116,46 @@ final class ContextBarTests: XCTestCase {
         XCTAssertEqual(ContextCount(n: 99, spoken: "", group: .agents, tab: .agents).text, "99")
     }
 
+    /// #3347: at the largest text size every count stays inside its key: nothing is drawn in the gaps between them.
+    @MainActor func testCountsStayInTheirKeysAtTheLargestText() throws {
+        var s = DchSession(name: "a"); s.agents = 88; s.shells = 188; s.meta = prs(88); s.model = "opus"
+        for width in [402.0, 320.0] {
+            for size in [DynamicTypeSize.large, .accessibility5] {
+                var slots: [CGRect] = []
+                let host = UIHostingController(rootView: ContextBar(session: s, questions: 88, schedules: 188, open: { _, _ in })
+                    .onPreferenceChange(SlotFramesKey.self) { slots = $0 }.dynamicTypeSize(size))
+                let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
+                win.rootViewController = host; win.makeKeyAndVisible()
+                host.view.frame = win.bounds; host.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                XCTAssertEqual(slots.count, 5)
+                let bar = try XCTUnwrap(find(host.view, slots))
+                let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.preferredRange = .standard
+                let image = UIGraphicsImageRenderer(bounds: bar, format: format).image { _ in
+                    host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+                }
+                let w = Int(bar.width), h = Int(bar.height)
+                var px = [UInt8](repeating: 0, count: w * h)
+                let c = try XCTUnwrap(CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+                c.draw(try XCTUnwrap(image.cgImage), in: CGRect(x: 0, y: 0, width: w, height: h))
+                func spread(_ x: Int) -> Int { let col = (8..<h - 8).map { Int(px[$0 * w + x]) }; return col.max()! - col.min()! }
+                XCTAssertGreaterThan((Int(slots[0].minX) + 4..<Int(slots[0].maxX) - 4).map(spread).max()!, 40, "the counts were drawn")
+                for (a, b) in zip(slots, slots.dropFirst()) {
+                    let gap = Int((a.maxX + b.minX) / 2)
+                    XCTAssertLessThan(max(spread(gap - 1), spread(gap)), 12, "\(width) \(size): drawn over the gap at \(gap)")
+                }
+                win.isHidden = true
+            }
+        }
+    }
+
+    /// The 40 pt strip of `view` the slots lie in, in its coordinates (the bar is centred in the host).
+    @MainActor private func find(_ view: UIView, _ slots: [CGRect]) -> CGRect? {
+        guard let s = slots.first else { return nil }
+        let safe = view.bounds.inset(by: view.safeAreaInsets)
+        return CGRect(x: 0, y: (safe.midY - s.midY).rounded(), width: view.bounds.width, height: ContextBar.height)
+    }
+
     /// #2098: on a 402 pt phone "opus · high" is drawn whole, at its ideal width.
     @MainActor func testModelTextWholeOnAWidePhone() {
         var s = DchSession(name: "a")

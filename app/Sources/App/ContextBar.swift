@@ -130,6 +130,7 @@ struct ContextBar: View {
         }
         .coordinateSpace(name: "contextBar")
         .font(.footnote.monospacedDigit())
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)   // #3347: the largest at which a glyph and two digits fit their slot
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
