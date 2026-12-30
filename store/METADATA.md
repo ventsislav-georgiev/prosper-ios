@@ -128,11 +128,11 @@ Do NOT declare anything else:
   app, and hold no terminal content; this app only receives them in pushes.
 - Host addresses you type stay **only on your device** (UserDefaults) and are never
   transmitted — not collected.
-- Terminal traffic, clipboard history sync, Sync from Mac, shared items, Chat and Commands
-  flow directly device→the user's own Mac over Tailscale; they never touch our servers —
+- Terminal traffic, what you say to a session (as text), clipboard history sync, Sync from
+  Mac, shared items, Chat and Commands flow directly device→the user's own Mac over Tailscale; they never touch our servers —
   not collected.
 - The keyboard makes no network requests. Dictation and Fix/Rewrite/Summarize run on
-  device (Apple's speech engine, Apple's on-device model) — not collected.
+  device (Apple's speech engine or a downloaded speech model, Apple's on-device model) — not collected.
 
 No analytics, no third-party SDKs, no tracking.
 

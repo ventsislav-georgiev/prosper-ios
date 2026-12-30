@@ -1,6 +1,6 @@
 # Privacy Policy — Prosper Remote
 
-_Last updated: 2026-11-03_
+_Last updated: 2026-12-30_
 
 Prosper Remote ("the app") lets you attach to terminal sessions running on your own
 Mac, optionally wake that Mac from sleep and get live status and alerts from it, and
@@ -75,10 +75,13 @@ its settings, toolbar, emoji recents, learned words, snippets, quicklinks and cl
 history with the Prosper app through an App Group on this device; its clipboard history
 leaves the device only to your own Mac, as above.
 
-## Dictation and Rewrite
+## Dictation, voice and Rewrite
 
-Dictation turns your speech into text **on the device**, with Apple's speech engine; the
-audio and text are not sent to us. Fix, Rewrite and Summarize, and Clean Up Dictation, use
+Dictation turns your speech into text **on the device**, with Apple's speech engine or a
+speech model you download in Settings; the audio and text are not sent to us. What you say
+to a session with the voice button becomes text on the device in the same way, and only
+that text is sent, directly to your own Mac. Answers are read aloud by the device's own
+voice. Fix, Rewrite and Summarize, and Clean Up Dictation, use
 Apple's **on-device** model (Apple Intelligence); the text is not sent to us.
 
 ## How long we keep data
