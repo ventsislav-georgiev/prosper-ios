@@ -1477,10 +1477,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         view.addSubview(pill)
         toast = pill
         for v in [label, pill] { v.translatesAutoresizingMaskIntoConstraints = false }
-        let m = pill.layoutMarginsGuide
-        NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: m.topAnchor), label.bottomAnchor.constraint(equalTo: m.bottomAnchor),
-            label.leadingAnchor.constraint(equalTo: m.leadingAnchor), label.trailingAnchor.constraint(equalTo: m.trailingAnchor),
+        NSLayoutConstraint.activate([   // set here, not layoutMargins: on a phone the pill had none
+            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 8), label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -8),
+            label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 12), label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -12),
             pill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             pill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             pill.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32),

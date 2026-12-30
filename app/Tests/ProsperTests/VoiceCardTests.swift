@@ -133,6 +133,27 @@ final class VoiceCardTests: XCTestCase {
         }
     }
 
+    /// The words that say why the button does nothing lie inside their pill, with room around them.
+    func testTheReasonLiesInsideItsPill() async throws {
+        let r = VoiceModeRig(ops: [.xray])
+        let vc = try terminal(r, CGSize(width: 402, height: 700))
+        r.voice.press()
+        let text = try XCTUnwrap(r.voice.reason)
+        for wait in [UInt64(0), 300_000_000] {
+            try await Task.sleep(nanoseconds: wait)
+            vc.view.layoutIfNeeded()
+            let label = try XCTUnwrap(vc.view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel }.first { $0.text == text })
+            let pill = try XCTUnwrap(label.superview)
+            print("PILL", pill.frame, label.frame, pill.layoutMargins)
+            XCTAssertEqual(label.frame.minX, 12, accuracy: 0.5)
+            XCTAssertEqual(pill.bounds.width - label.frame.maxX, 12, accuracy: 0.5)
+            XCTAssertEqual(label.frame.minY, 8, accuracy: 0.5)
+            XCTAssertEqual(pill.bounds.height - label.frame.maxY, 8, accuracy: 0.5)
+            XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width - 0.5, "whole")
+        }
+        shot("reason", vc.view)
+    }
+
     func testTheCardLiesOnTheNumpad() async throws {
         let r = VoiceModeRig(DchSession(name: "s", alias: "login tests", state: "idle", agent: "claude"))
         let vc = try terminal(r, CGSize(width: 402, height: 700))
