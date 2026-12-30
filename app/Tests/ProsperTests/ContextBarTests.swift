@@ -124,13 +124,14 @@ final class ContextBarTests: XCTestCase {
             var slots: [CGRect] = []
             let host = UIHostingController(rootView: ContextBar(session: s, questions: n, schedules: n, voice: rig?.voice, open: { _, _ in })
                 .onPreferenceChange(SlotFramesKey.self) { slots = $0 }.dynamicTypeSize(size))
+            host.safeAreaRegions = []   // each phone has its own
             let win = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 200))
             win.rootViewController = host; win.makeKeyAndVisible()
             defer { win.isHidden = true }
             host.view.frame = win.bounds; host.view.layoutIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
             XCTAssertEqual(slots.count, 5)
-            let bar = try XCTUnwrap(find(host.view, slots))
+            let bar = CGRect(x: 0, y: ((host.view.bounds.height - ContextBar.height) / 2).rounded(), width: width, height: ContextBar.height)
             let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.preferredRange = .standard
             let image = UIGraphicsImageRenderer(bounds: bar, format: format).image { _ in
                 host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
@@ -147,13 +148,6 @@ final class ContextBarTests: XCTestCase {
                 for x in [Int(k.minX) - 2, left, right, Int(k.maxX) + 2] { XCTAssertLessThan(spread(x), 40, "\(label): \(i) reaches \(x) of \(k)") }
             }
         }
-    }
-
-    /// The 40 pt strip of `view` the slots lie in, in its coordinates (the bar is centred in the host).
-    @MainActor private func find(_ view: UIView, _ slots: [CGRect]) -> CGRect? {
-        guard let s = slots.first else { return nil }
-        let safe = view.bounds.inset(by: view.safeAreaInsets)
-        return CGRect(x: 0, y: (safe.midY - s.midY).rounded(), width: view.bounds.width, height: ContextBar.height)
     }
 
     /// #2098: on a 402 pt phone "opus · high" is drawn whole, at its ideal width.

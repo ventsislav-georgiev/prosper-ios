@@ -176,6 +176,8 @@ final class VoiceMode: ObservableObject {
         var unsent = true
         var retry: Retry?
         var arrived = false, answered = false, ended = false, sawWork = false, saidNoAnswer = false
+        /// The Mac's answer to the tell is still out.
+        var telling = false
         /// For the log: seconds are counted from `pressed`.
         let pressed: Date
         var over, text, sentAt, told, arrivedAt, reply, voice: Date?
@@ -475,7 +477,7 @@ final class VoiceMode: ObservableObject {
     private func send(_ i: Int) {
         let (id, text) = (messages[i].id, messages[i].words)
         (messages[i].stage, messages[i].line, messages[i].retry, messages[i].unsent) = (.sending, "", nil, false)
-        messages[i].sentAt = parts.now()
+        (messages[i].sentAt, messages[i].telling) = (parts.now(), true)
         tail?.expect(id)   // before it is told: a chapter read earlier is not looked at again
         refresh()
         Task { [weak self, tell = parts.tell] in
@@ -487,15 +489,17 @@ final class VoiceMode: ObservableObject {
     private func told(_ id: String, _ result: TellResult) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }   // closed meanwhile
         let l = messages[i].language
-        if case .told = result {
-            messages[i].told = parts.now()
+        messages[i].telling = false
+        var ok = false
+        if case .told = result { (messages[i].told, ok) = (parts.now(), true) }
+        let m = messages[i]
+        if m.arrived, !ok || m.answered || m.ended || i != messages.count - 1 {   // #3367: the transcript is further: no news
+            logReplied()
+        } else if ok {
             let line = VoiceLine.delivered(l, state: session.state, title: title, questions: toldQuestions ? 0 : questions)
             messages[i].line = line.shown
-            if questions > 0, session.state != "blocked", !isWorking { toldQuestions = true }
-            if !messages[i].answered, !messages[i].ended { say(line.said, l) }
-            settle(i)
-            if messages[i].ended, !messages[i].answered { silentEnd(i) }   // over before the Mac said "told"
-        } else if messages[i].arrived {   // the transcript has it, whatever the answer said
+            if questions > 0, session.state != "blocked", !isWorking, recording == nil { toldQuestions = true }
+            say(line.said, l)
             settle(i)
         } else if case .refused(let why, let stored) = result {
             let r = VoiceLine.refused(why, stored: stored, l)
@@ -511,7 +515,7 @@ final class VoiceMode: ObservableObject {
         say(said, messages[i].language)
     }
 
-    /// How far a message is: its answer can be here before the Mac's "told".
+    /// How far a message is.
     private func settle(_ i: Int) {
         let m = messages[i]
         messages[i].retry = nil
@@ -552,26 +556,31 @@ final class VoiceMode: ObservableObject {
             }
             if let i = messages.firstIndex(where: { $0.id == id }), !messages[i].answered { silentEnd(i) }
         }
-        if recording == nil {
-            for i in messages.indices where messages[i].reply != nil {
-                if answers > 0, !messages[i].logged { messages[i].voice = at }
-                log(i)
-            }
-        }
+        logReplied()
         refresh()
     }
 
+    /// The line of each message replied to, once the Mac has answered its tell too.
+    private func logReplied() {
+        guard recording == nil else { return }
+        for i in messages.indices where messages[i].reply != nil {
+            if answers > 0 { messages[i].voice = messages[i].voice ?? parts.now() }
+            if !messages[i].telling { log(i) }
+        }
+    }
+
+    /// In the transcript before the Mac's "told": the transcript leads, and the mic is free (#3367).
     private func update(_ id: String, _ change: (inout Message) -> Void) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
         change(&messages[i])
-        if messages[i].stage != .sending { settle(i) }
+        if messages[i].arrived || messages[i].stage != .sending { settle(i) }
     }
 
+    /// Said once: `tick` can find the turn over before its end is read.
     private func silentEnd(_ i: Int) {
-        guard messages[i].stage != .sending else { return }
-        messages[i].line = VoiceLine.finished(messages[i].language)
-        messages[i].stage = .done
-        say(messages[i].line, messages[i].language)
+        let line = VoiceLine.finished(messages[i].language), again = messages[i].line == line
+        (messages[i].stage, messages[i].line) = (.done, line)
+        if !again { say(line, messages[i].language) }
     }
 
     private func flush() {

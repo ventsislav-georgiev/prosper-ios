@@ -310,9 +310,126 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertNil(r.voice.sendTitle)
         // In the transcript before the Mac's answer was lost.
         await r.say("more"); await r.on(.arrived(id: r.id))
-        XCTAssertEqual(r.voice.phase, .sending, "never read before told")
+        XCTAssertEqual(r.voice.phase, .reading)
         await r.told(.unknown)
         XCTAssertEqual(r.voice.phase, .reading)
+    }
+
+    /// #3367: the message is in the transcript while the Mac's answer to the tell is out: the mic is free, and that
+    /// answer changes nothing on the card, whichever it is and however far the message got.
+    func testALateAnswerToTheTellIsNoNews() async {
+        let late: [TellResult] = [.told(again: false, stored: true, why: nil), .refused(.unreachable, stored: false), .refused(.notTold("no_agent"), stored: true), .unknown]
+        for result in late {
+            for upTo in 0...3 {
+                let r = VoiceModeRig(), name = "\(result) \(upTo)"
+                r.voice.questions = 2
+                await r.say("go")
+                XCTAssertEqual(r.voice.phase, .sending)
+                await r.on(.arrived(id: r.id))
+                XCTAssertEqual(r.voice.phase, .reading, name)
+                if upTo == 1 || upTo == 2 { await r.on(.reply(answer("Yes.")), .answered(id: r.id, offset: 1)) }
+                if upTo == 2 { await r.on(.ended(id: r.id, offset: 1)) }
+                if upTo == 3 { await r.on(.ended(id: r.id, offset: 1)) }   // no text
+                r.sound.end(); await r.settle()
+                let v = r.voice!, was = (v.phase, v.status, v.answer), said = r.sound.said
+                XCTAssertEqual(was.0, [.reading, .working, .done, .done][upTo], name)
+                XCTAssertEqual(said, [[], ["Yes."], ["Yes."], ["It finished without a spoken answer."]][upTo], name)
+                r.clock += 3
+                await r.told(result)
+                XCTAssertEqual(v.phase, was.0, name)
+                XCTAssertEqual(v.status, was.1, name)
+                XCTAssertEqual(v.answer, was.2, name)
+                XCTAssertNil(v.sendTitle, name)
+                r.sound.end()
+                // Only read so far: "Delivered" is still worth hearing for one who doesn't look.
+                var told = false
+                if case .told = result { told = upTo == 0 }
+                XCTAssertEqual(r.sound.said, told ? ["Delivered.", "It also has 2 open questions; name one to answer it."] : said, name)
+            }
+        }
+    }
+
+    func testASecondMessageWhileTheFirstsTellIsOut() async {
+        for result in [TellResult.told(again: false, stored: true, why: nil), .refused(.unreachable, stored: false), .unknown] {
+            let r = VoiceModeRig(), name = "\(result)"
+            await r.say("one")
+            let first = r.id
+            await r.on(.arrived(id: first), .reply(answer("Yes.")), .answered(id: first, offset: 1), .ended(id: first, offset: 1))
+            r.sound.end(); await r.settle()
+            r.voice.press()
+            XCTAssertEqual(r.voice.phase, .listening, name)
+            r.voice.release(); await r.end("two")
+            XCTAssertEqual(r.sent.map(\.text), ["one", "two"], name)
+            XCTAssertEqual(r.answers.count, 2)
+            await r.told(result)   // the first's
+            XCTAssertEqual(r.voice.phase, .sending, name)
+            XCTAssertEqual(r.voice.status, "Sending…", name)
+            XCTAssertEqual(r.voice.words, "two")
+            XCTAssertNil(r.voice.sendTitle, name)
+            XCTAssertEqual(r.sound.said, ["Yes."], name)
+            await r.told()
+            XCTAssertEqual(r.voice.phase, .delivered, name)
+            XCTAssertEqual(r.sound.said, ["Yes.", "Delivered."], name)
+        }
+    }
+
+    /// The first is only read when the second goes: its late "told" is not said over the second.
+    func testALateToldOfAnEarlierMessageIsNotSaid() async {
+        let r = VoiceModeRig()
+        await r.say("one"); await r.on(.arrived(id: r.id))
+        await r.say("two")
+        await r.told()
+        XCTAssertEqual(r.voice.phase, .sending)
+        XCTAssertEqual(r.sound.said, [])
+        await r.told()
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+    }
+
+    /// The line waits for the Mac's answer, and there is one, also when that comes while the mic is on or never.
+    func testTheLogLineKeepsALateTold() async {
+        let r = VoiceModeRig()
+        await r.say("go"); r.clock += 1
+        await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(r.times, [])
+        r.clock += 2
+        await r.on(.ended(id: r.id, offset: 1)); r.clock += 1
+        await r.told()
+        let line = "voice message: listening over 0.00, text 0.00, told 4.00, arrived 1.00, reply 1.00, voice 1.00"
+        XCTAssertEqual(r.times, [line])
+        r.voice.close()
+        XCTAssertEqual(r.times, [line])
+
+        await r.say("go"); r.clock += 1
+        await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1))
+        r.sound.end(); r.clock += 3
+        r.voice.toggle(); await r.told()
+        XCTAssertEqual(r.times.count, 1)
+        await r.end("", .noSpeech)
+        r.voice.close()
+        XCTAssertEqual(r.times, [line, line])
+
+        await r.say("go"); r.clock += 1
+        await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1))
+        r.voice.close(); await r.told()
+        XCTAssertEqual(r.times.count, 3)
+        XCTAssertTrue(r.times[2].contains("told -, arrived 1.00"), r.times[2])
+    }
+
+    /// The list said the turn is over, then the transcript, then the Mac answers the tell.
+    func testAnEndWithoutTextIsSaidOnce() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.on(.arrived(id: r.id))
+        r.voice.session.state = "working"; r.voice.session.state = "idle"
+        r.later(5)
+        XCTAssertEqual(r.voice.phase, .done)
+        XCTAssertEqual(r.sound.said, ["It finished without a spoken answer."])
+        r.sound.end()
+        await r.on(.ended(id: r.id, offset: 1)); r.sound.end()
+        await r.told(); r.sound.end()
+        r.later(100)
+        XCTAssertEqual(r.voice.phase, .done)
+        XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")
+        XCTAssertEqual(r.sound.said.count, 1)
     }
 
     func testAReplyBeforeToldIsSaidAndDeliveredIsNot() async {
@@ -320,7 +437,7 @@ final class VoiceModeTests: XCTestCase {
         await r.say("go")
         await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1))
         XCTAssertEqual(r.sound.said, ["Yes."])
-        XCTAssertEqual(r.voice.phase, .sending)
+        XCTAssertEqual(r.voice.phase, .working)
         await r.told()
         XCTAssertEqual(r.voice.phase, .working)
         r.sound.end()
@@ -480,8 +597,8 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")
         // Over before the Mac said "told".
         await r.say("quick"); await r.on(.arrived(id: r.id), .ended(id: r.id, offset: 50))
-        XCTAssertEqual(r.voice.phase, .sending)
-        let before = r.sound.said.count
+        XCTAssertEqual(r.voice.phase, .done)
+        let before = r.sound.said.count - 1
         await r.told(); r.sound.end()
         XCTAssertEqual(Array(r.sound.said.dropFirst(before)), ["It finished without a spoken answer."])
         XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")

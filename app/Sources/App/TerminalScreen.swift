@@ -375,6 +375,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private(set) var voiceCard: VoiceCard?
     private var voiceSub: AnyCancellable?
     private var voiceLoweredKeyboard = false
+    /// #3367: how much that keyboard covered, the last size of the view, and a turn under way.
+    private var voiceKeysCover: CGFloat = 0, voiceFitSize = CGSize.zero, turning = false
     /// Shows the Copy menu at a point in `tv`. Tests swap it to see when it would show.
     lazy var presentMenu: (CGPoint) -> Void = { [weak self] p in
         self?.editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: p))
@@ -426,7 +428,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         // iPhone: our compact keyboard instead of the system one (see TerminalKeyboard).
         tv.refreshInputView()
         // #3316: the keyboard put away takes the small camera on it along.
-        tv.resigned = { [weak self] in if self?.camera?.size == .small { self?.closeCamera(raise: false) } }
+        tv.resigned = { [weak self] in
+            self?.voiceLoweredKeyboard = false   // #3367: raised over the card and put away again: not the card's to bring back
+            if self?.camera?.size == .small { self?.closeCamera(raise: false) }
+        }
         tv.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tv)
 
@@ -638,8 +643,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             }
             return
         }
-        // Too little room over the keys (landscape): they go for its time, as for a panel.
-        if tv.isFirstResponder, clipsRoom() < Self.voiceMinRoom { voiceLoweredKeyboard = tv.resignFirstResponder() }
+        lowerKeysForVoice()
         let card = VoiceCard(voice: voice) { [weak voice] in voice?.close() }
         card.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(card)
@@ -652,6 +656,21 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             card.bottomAnchor.constraint(equalTo: bar.topAnchor),
         ])
         voiceCard = card
+    }
+
+    /// Too little room over the keys (landscape): they go for the card's time, as for a panel.
+    private func lowerKeysForVoice() {
+        guard tv.isFirstResponder, clipsRoom() < Self.voiceMinRoom else { return }
+        voiceKeysCover = kbOverlap   // first: they take it along
+        voiceLoweredKeyboard = tv.resignFirstResponder()
+    }
+
+    /// #3367: the phone was turned with the card open: the keys it lowered are back where both have room, and go again
+    /// where they don't. Not under anything that lies over the terminal.
+    private func fitVoice() {
+        guard voiceCard != nil, !turning, panel == nil, !handle.drawerShown, presentedViewController == nil else { return }
+        lowerKeysForVoice()
+        if voiceLoweredKeyboard, clipsRoom() - voiceKeysCover >= Self.voiceMinRoom { voiceLoweredKeyboard = !tv.becomeFirstResponder() }
     }
 
     /// The terminal's current input view: the compact keyboard on iPhone, nil where the
@@ -762,8 +781,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     override func viewWillTransition(to size: CGSize,
                                      with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
-        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+        turning = true
+        let queued = coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             guard let self else { return }
+            self.turning = false
             // Repair first: its layout pass also settles a bar that gained or lost a
             // row at the new width, and the lift must be measured on that final grid.
             self.repairAfterSizeChange()
@@ -771,8 +792,12 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             // A system keyboard's frame for the turn can come out short by the new bottom
             // inset, and only the keyboard's next placement posts the right one (#607 QA).
             // Place it afresh once the turn is over (UIKit drops a reload mid-turn).
-            DispatchQueue.main.async { [weak self] in self?.replaceKeyboard() }
+            DispatchQueue.main.async { [weak self] in
+                self?.replaceKeyboard()
+                self?.fitVoice()
+            }
         }
+        if !queued { turning = false }   // its completion never comes
     }
 
     /// A shortcut-bar key was tapped.
@@ -1468,7 +1493,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         label.lineBreakMode = .byTruncatingTail
         label.textAlignment = .center
         label.textColor = .white
-        label.font = .preferredFont(forTextStyle: .footnote, compatibleWith: traitCollection)
+        // #3368: on its side there is no height over the keys for the largest sizes.
+        let low = traitCollection.verticalSizeClass == .compact && traitCollection.preferredContentSizeCategory > .extraExtraLarge
+        label.font = .preferredFont(forTextStyle: .footnote, compatibleWith: low ? UITraitCollection(preferredContentSizeCategory: .extraExtraLarge) : traitCollection)
         let pill = UIView()
         pill.backgroundColor = UIColor(white: 0.18, alpha: 0.95)
         pill.layer.cornerRadius = 12
@@ -1656,6 +1683,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         super.viewDidLayoutSubviews()
         fitBar()   // the bar's height after a turn
         if !kbAnimating { clipPartialRow() }
+        if view.bounds.size != voiceFitSize {
+            voiceFitSize = view.bounds.size
+            DispatchQueue.main.async { [weak self] in self?.fitVoice() }   // not from inside a layout
+        }
         guard kbOverlap > 0, let f = kbFrame else { return }
         let overlap = keyboardOverlap(f)
         guard overlap > 0, overlap != kbOverlap else { return }

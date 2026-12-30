@@ -163,6 +163,14 @@ final class VoiceCardTests: XCTestCase {
         XCTAssertGreaterThan(whole, label.font.lineHeight * 1.5, "more than one line")
         XCTAssertGreaterThanOrEqual(label.bounds.height, whole - 1, "none of it is cut")
         shot("reason-largest", vc.view)
+        // #3368: on its side, at the same text size, one line: two reached behind the keys.
+        windows.last?.traitOverrides.verticalSizeClass = .compact
+        try await Task.sleep(nanoseconds: 300_000_000)
+        r.voice.release(); r.voice.press()
+        vc.view.layoutIfNeeded()
+        let low = try XCTUnwrap(vc.view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel }.last { $0.text == text })
+        XCTAssertLessThan(low.bounds.height, 30)
+        XCTAssertGreaterThanOrEqual(low.bounds.width, low.intrinsicContentSize.width - 0.5, "whole")
     }
 
     func testTheCardLiesOnTheNumpad() async throws {
@@ -337,6 +345,154 @@ final class VoiceCardTests: XCTestCase {
         XCTAssertFalse(handle.keyboardShown)
     }
 
+    /// #3367: a terminal at the foot of the screen, where the keyboard covers it: tall as upright, or as low as on its side.
+    @MainActor private struct Turn {
+        let r = VoiceModeRig(), handle: TermHandle, vc: TerminalHostVC, w: UIWindow, spy = SpyTransport()
+        init(_ make: (VoiceModeRig, SpyTransport, TermHandle) throws -> TerminalHostVC) throws {
+            handle = TermHandle(voice: r.voice)
+            vc = try make(r, spy, handle)
+            handle.vc = vc
+            w = try XCTUnwrap(vc.view.window)
+            // Part of a whole window, as in the app: the keyboard comes in the window's coordinates.
+            let root = UIViewController()
+            w.rootViewController = root
+            w.frame = try XCTUnwrap(w.windowScene).screen.bounds
+            root.addChild(vc); root.view.addSubview(vc.view); vc.didMove(toParent: root)
+        }
+        func wait() async throws { try await Task.sleep(nanoseconds: 900_000_000); vc.view.layoutIfNeeded() }
+        func turn(upright: Bool, wait: Bool = true) async throws {
+            let screen = w.bounds, height: CGFloat = upright ? 800 : 400   // 39 pt over the keys, as on a phone
+            vc.view.frame = CGRect(x: 0, y: screen.maxY - height, width: screen.width, height: height)
+            w.layoutIfNeeded()
+            if wait { try await self.wait() }
+        }
+        var grids: [String] { spy.stream.resizes.map { "\($0.cols) \($0.rows)" } }
+        func keys() async throws { vc.toggleKeyboard(); try await wait() }
+        func card() async throws { r.voice.toggle(); try await wait() }
+    }
+    private func turn() throws -> Turn {
+        try Turn { try terminal($0, CGSize(width: 402, height: 700), transport: $1, handle: $2) }
+    }
+
+    func testTheKeyboardIsBackWhenThePhoneIsTurnedUpright() async throws {
+        var plain: [Bool: [String]] = [:]
+        let bare = try turn()
+        try await bare.turn(upright: false)
+        for upright in [true, false] {
+            bare.spy.stream.resizes.removeAll()
+            try await bare.turn(upright: upright)
+            plain[upright] = bare.grids
+        }
+        XCTAssertEqual(plain[true]?.count, 1)
+        try await bare.turn(upright: true); try await bare.keys(); try await bare.turn(upright: false)
+        XCTAssertTrue(bare.handle.keyboardShown, "with no card nothing lowers it")
+        bare.vc.viewWillDisappear(false)
+        let t = try turn()
+        try await t.turn(upright: false); try await t.keys()
+        XCTAssertLessThan(t.vc.clipsRoom(), TerminalHostVC.voiceMinRoom)
+        try await t.card()
+        XCTAssertFalse(t.handle.keyboardShown)
+        var shown: [Bool] = []
+        let sub = t.handle.$keyboardShown.dropFirst().removeDuplicates().sink { shown.append($0) }
+        defer { sub.cancel() }
+        for upright in [true, false, true] {
+            t.spy.stream.resizes.removeAll()
+            shown = []
+            try await t.turn(upright: upright)
+            XCTAssertEqual(shown, [upright], "once")
+            let card = try XCTUnwrap(t.vc.voiceCard), bar = try XCTUnwrap(t.vc.view.subviews.first { $0 is ShortcutBar })
+            XCTAssertEqual(card.frame.maxY, bar.frame.minY, accuracy: 0.5)
+            XCTAssertGreaterThanOrEqual(t.vc.clipsRoom(), TerminalHostVC.voiceMinRoom)
+            if upright {
+                let keys = try XCTUnwrap(t.vc.keyboardInputView)
+                XCTAssertEqual(bar.frame.maxY, keys.convert(keys.bounds, to: t.vc.view).minY, accuracy: 1, "on the keys")
+            }
+            XCTAssertEqual(t.grids, plain[upright], "the grid, once, as without a card")
+        }
+        XCTAssertEqual(t.r.voice.phase, .listening, "and the mic stays on")
+        XCTAssertFalse(t.r.log.contains("mic cancel"))
+        // Theirs again: put away now, it stays away after the card.
+        try await t.keys()
+        t.r.voice.close(); try await t.wait()
+        XCTAssertFalse(t.handle.keyboardShown)
+    }
+
+    func testTheCardBringsBackOnlyTheKeyboardItLowered() async throws {
+        // Closed before the card.
+        var t = try turn()
+        try await t.turn(upright: false); try await t.card()
+        try await t.turn(upright: true)
+        XCTAssertFalse(t.handle.keyboardShown, "it was closed")
+        t.vc.viewWillDisappear(false)
+        // Raised over the card, and closed by the person.
+        t = try turn()
+        try await t.turn(upright: false); try await t.keys(); try await t.card()
+        try await t.keys(); XCTAssertTrue(t.handle.keyboardShown)
+        try await t.keys(); XCTAssertFalse(t.handle.keyboardShown)
+        try await t.turn(upright: true)
+        XCTAssertFalse(t.handle.keyboardShown, "they closed it")
+        t.vc.viewWillDisappear(false)
+        // Raised over the card and lowered by a panel: that one's to bring back.
+        t = try turn()
+        try await t.turn(upright: false); try await t.keys(); try await t.card()
+        try await t.keys()
+        t.vc.showMenu(true); try await t.wait()
+        XCTAssertFalse(t.handle.keyboardShown)
+        try await t.turn(upright: true)
+        XCTAssertFalse(t.handle.keyboardShown, "the panel's")
+        t.vc.showMenu(false); try await t.wait()
+        XCTAssertTrue(t.handle.keyboardShown)
+        t.vc.viewWillDisappear(false)
+        // Still on its side, a little taller: no room yet.
+        t = try turn()
+        try await t.turn(upright: false); try await t.keys(); try await t.card()
+        t.vc.view.frame = t.vc.view.frame.inset(by: UIEdgeInsets(top: -20, left: 0, bottom: 0, right: 0)); t.w.layoutIfNeeded(); try await t.wait()
+        XCTAssertFalse(t.handle.keyboardShown, "no room")
+        t.r.voice.close(); try await t.wait()
+        XCTAssertTrue(t.handle.keyboardShown, "the card closed: as ever")
+        t.vc.viewWillDisappear(false)
+    }
+
+    /// What lies over the terminal keeps the keyboard down; it is back with the card's close, as ever.
+    func testNoKeyboardUnderAnotherScreen() async throws {
+        for over in ["panel", "drawer", "sheet"] {
+            let t = try turn()
+            t.handle.offersXray = true
+            try await t.turn(upright: false); try await t.keys(); try await t.card()
+            switch over {
+            case "panel": t.vc.showMenu(true)
+            case "drawer": t.handle.openDrawer()
+            default: t.vc.present(UIViewController(), animated: false)
+            }
+            try await t.wait()
+            try await t.turn(upright: true)
+            XCTAssertFalse(t.handle.keyboardShown, over)
+            switch over {
+            case "panel": t.vc.showMenu(false)
+            case "drawer": t.handle.drawerShown = false; t.handle.drawerClosed()
+            default: t.vc.dismiss(animated: false)
+            }
+            try await t.wait()
+            t.r.voice.close(); try await t.wait()
+            XCTAssertTrue(t.handle.keyboardShown, over)
+            t.vc.viewWillDisappear(false)
+        }
+    }
+
+    /// The keyboard waits for the turn's end; a turn that queues nothing doesn't hold it for good.
+    func testTheKeyboardWaitsForTheTurnsEnd() async throws {
+        for queues in [true, false] {
+            let t = try turn(), c = Coordinator(queues: queues)
+            try await t.turn(upright: false); try await t.keys(); try await t.card()
+            t.vc.viewWillTransition(to: CGSize(width: 402, height: 800), with: c)
+            try await t.turn(upright: true)
+            XCTAssertEqual(t.handle.keyboardShown, !queues)
+            c.done?(c); try await t.wait()
+            XCTAssertTrue(t.handle.keyboardShown)
+            t.vc.viewWillDisappear(false)
+        }
+    }
+
     /// The screen gives voice the session's current row, its open questions and a place in the bar.
     func testTheScreenTellsVoiceOfTheSession() async throws {
         let row = DchSession(name: "t", state: "idle", agent: "claude")
@@ -437,6 +593,35 @@ final class VoiceCardTests: XCTestCase {
         let off = VoiceModeRig(DchSession(name: "s", agent: "codex"))
         XCTAssertGreaterThanOrEqual(bar(402, off.voice, s, shot: "bar-off").voice.width, 44, "dimmed, still there")
     }
+}
+
+/// A turn whose end the test says.
+private final class Coordinator: NSObject, UIViewControllerTransitionCoordinator {
+    typealias Step = (UIViewControllerTransitionCoordinatorContext) -> Void
+    let queues: Bool
+    var done: Step?
+    init(queues: Bool) { self.queues = queues }
+    func animate(alongsideTransition animation: Step?, completion: Step?) -> Bool {
+        if queues { done = completion }
+        return queues
+    }
+    func animateAlongsideTransition(in view: UIView?, animation: Step?, completion: Step?) -> Bool { false }
+    func notifyWhenInteractionEnds(_ handler: @escaping Step) {}
+    func notifyWhenInteractionChanges(_ handler: @escaping Step) {}
+    var isAnimated: Bool { true }
+    var presentationStyle: UIModalPresentationStyle { .none }
+    var initiallyInteractive: Bool { false }
+    var isInterruptible: Bool { false }
+    var isInteractive: Bool { false }
+    var isCancelled: Bool { false }
+    var transitionDuration: TimeInterval { 0 }
+    var percentComplete: CGFloat { 0 }
+    var completionVelocity: CGFloat { 0 }
+    var completionCurve: UIView.AnimationCurve { .linear }
+    func viewController(forKey key: UITransitionContextViewControllerKey) -> UIViewController? { nil }
+    func view(forKey key: UITransitionContextViewKey) -> UIView? { nil }
+    let containerView = UIView()
+    var targetTransform: CGAffineTransform { .identity }
 }
 
 private final class StillCamera: CameraSource {
