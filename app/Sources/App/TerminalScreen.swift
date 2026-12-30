@@ -20,7 +20,7 @@ struct TerminalScreen: View {
     /// #2134: the bar's Questions and Schedules lists, read while the screen shows.
     @State private var inbox: [XrayTab: [XrayItem]] = [:]
     @StateObject private var conn: SessionConnection
-    @StateObject private var handle = TermHandle()
+    @StateObject private var handle: TermHandle
     @State private var editingShortcuts = false
     @State private var confirmKill = false
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +32,7 @@ struct TerminalScreen: View {
         self.ops = ops
         _live = State(initialValue: live ?? session)
         _conn = StateObject(wrappedValue: SessionConnection(transport: transport, session: session, pastesImages: pastesImages))
+        _handle = StateObject(wrappedValue: TermHandle(voice: .live(session: live ?? session, ops: ops, over: transport)))   // #3332
     }
 
     /// #2197: the one decision: claude and codex sessions only; a shell gets no bar and no drawer.
@@ -52,7 +53,7 @@ struct TerminalScreen: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if xray {
                 ContextBar(session: live, questions: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])),
-                           schedules: live.barSchedules(polled: XrayLists.openCount(inbox[.schedules]))) { handle.openDrawer($0, tab: $1) }
+                           schedules: live.barSchedules(polled: XrayLists.openCount(inbox[.schedules])), voice: handle.voice) { handle.openDrawer($0, tab: $1) }
             }
         }
         .navigationTitle(session.title)
@@ -127,6 +128,9 @@ struct TerminalScreen: View {
             handle.offersXray = on
             if !on { handle.drawerShown = false }
         }
+        // #3332: what voice says of the session is from its current row.
+        .onChange(of: live) { _, row in handle.voice?.session = row }
+        .onChange(of: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])), initial: true) { _, n in handle.voice?.questions = n ?? 0 }
         .onAppear { conn.deliver(ShareInbox.take(for: session.name)) }   // Share › Prosper (#610)
         .onDisappear { conn.close() }
     }
@@ -203,6 +207,10 @@ final class TermHandle: ObservableObject {
     private(set) var group = XrayGroup.xray
     private(set) var tab: XrayTab?
     private var keyboardBeforeDrawer = false
+    /// #3332: voice mode, nil where it can't run.
+    let voice: VoiceMode?
+
+    init(voice: VoiceMode? = nil) { self.voice = voice }
 
     /// #2197: false for shells: no path opens the drawer. Set by the screen.
     var offersXray = false
@@ -211,6 +219,7 @@ final class TermHandle: ObservableObject {
         guard offersXray, !drawerShown else { return }
         self.group = group
         self.tab = tab
+        MainActor.assumeIsolated { voice?.stopListening() }   // #3332: never the mic on under it; an answer is still said
         keyboardBeforeDrawer = keyboardShown
         if keyboardShown { vc?.toggleKeyboard() }
         drawerShown = true
@@ -239,7 +248,7 @@ private struct TerminalHost: UIViewControllerRepresentable {
 final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRecognizerDelegate,
                             UIEditMenuInteractionDelegate {
     private let conn: SessionConnection
-    private let handle: TermHandle
+    let handle: TermHandle
     private var tv: DchTerminalView!
     private var started = false
     private var scrollThumb: ScrollThumb?
@@ -321,6 +330,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     }
     /// Less room than the panel's 42 pt header and two 53 pt rows: the keyboard goes first.
     static let clipsMinRoom: CGFloat = 150
+    /// #3332: the voice card's one row on its side.
+    static let voiceMinRoom: CGFloat = 80
     /// The panel lowered the keyboard, so its close raises it again.
     private var panelLoweredKeyboard = false
 
@@ -360,6 +371,10 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     }()
     /// This dictation's last send, for the next phrase's spacing.
     private var lastDictated = ""
+    /// #3332: voice mode's card, while it is open.
+    private(set) var voiceCard: VoiceCard?
+    private var voiceSub: AnyCancellable?
+    private var voiceLoweredKeyboard = false
     /// Shows the Copy menu at a point in `tv`. Tests swap it to see when it would show.
     lazy var presentMenu: (CGPoint) -> Void = { [weak self] p in
         self?.editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: p))
@@ -390,7 +405,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         _ = DchTerminalView.routeReplace   // dictation/predictive replace goes the paste way (#281)
         self.tv = tv
         tv.terminalDelegate = self
-        tv.restyled = { [weak self] in self?.shortcutBar?.reload() }   // its caps and backdrop (#642)
+        tv.restyled = { [weak self] in self?.shortcutBar?.reload(); self?.voiceCard?.restyle() }   // its caps and backdrop (#642)
         tv.rowsChanged = { [weak self] in self?.fitBar() }   // Hide Toolbar on the Numpad (#692)
         tv.backgroundColor = .black
         tv.nativeBackgroundColor = .black
@@ -437,6 +452,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         // at the same default priority as the bar's: a long list squeezed the bar's rows. Its
         // height is its row count alone.
         bar.setContentCompressionResistancePriority(.required, for: .vertical)
+        // #3332: nor may the large texts of the voice card stretch it: the terminal ends at its height.
+        bar.setContentHuggingPriority(.required, for: .vertical)
         view.addSubview(bar)
         shortcutBar = bar
 
@@ -527,6 +544,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             dictation = d
         }
         #endif
+        startVoice()
         // Leaving for another app ends dictation as leaving the screen does (`disappear`).
         nc.addObserver(self, selector: #selector(onBackground),
                        name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -534,6 +552,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
 
     @objc private func onBackground() {
         dictation?.disappear()
+        handle.voice?.background()
         conn.background(grace: UpdateMode.effective.detachGrace)   // #771: battery
     }
 
@@ -549,6 +568,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     func applyInputState(_ state: ConnectionState) {
         let on = Self.acceptsInput(state)
         tv.inputLocked = !on
+        if let voice = handle.voice, voice.connected != on { voice.connected = on }   // #3332
         if !on, tv.isFirstResponder { _ = tv.resignFirstResponder() }
         if !on || state == .ended { closeCamera(raise: false) }   // #3316: nothing takes its photo
         tv.alpha = on ? 1 : 0.4
@@ -586,6 +606,52 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         closeCamera(raise: false)
         _ = tv.resignFirstResponder()
         dictation?.disappear()   // ✕, as the keyboard's: what's finished goes in, the strip clears
+        voiceLoweredKeyboard = false   // the card brings no keyboard back to a screen that goes
+        handle.voice?.close()
+    }
+
+    /// #3332: voice mode's card comes and goes with it; a recording ends whatever else uses the mic or its place.
+    private func startVoice() {
+        guard let voice = handle.voice else { return }
+        voice.onStart = { [weak self] in
+            guard let self else { return }
+            if let d = self.dictation, d.strip != .idle { d.cancel() }
+            if self.dictationStrip.noting { self.dictationStrip.show(.idle) }
+            self.closeCamera()
+            self.cover(nil)
+        }
+        voice.onReason = { [weak self] in self?.showToast($0) }
+        voiceSub = voice.$open.removeDuplicates().sink { [weak self, weak voice] on in
+            MainActor.assumeIsolated { self?.showVoice(on ? voice : nil) }
+        }
+    }
+
+    /// On the key bar and over the terminal's bottom rows: the grid stays. With the numpad in the bar's place it
+    /// lies on the keys.
+    private func showVoice(_ voice: VoiceMode?) {
+        voiceCard?.removeFromSuperview()
+        voiceCard = nil
+        guard let voice, let bar = shortcutBar else {
+            if voiceLoweredKeyboard {
+                voiceLoweredKeyboard = false
+                _ = tv.becomeFirstResponder()
+            }
+            return
+        }
+        // Too little room over the keys (landscape): they go for its time, as for a panel.
+        if tv.isFirstResponder, clipsRoom() < Self.voiceMinRoom { voiceLoweredKeyboard = tv.resignFirstResponder() }
+        let card = VoiceCard(voice: voice) { [weak voice] in voice?.close() }
+        card.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(card)
+        let top = card.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor)
+        top.priority = .required - 1   // with no room even for its mic it reaches higher; the bar keeps its height
+        NSLayoutConstraint.activate([
+            top,
+            card.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            card.bottomAnchor.constraint(equalTo: bar.topAnchor),
+        ])
+        voiceCard = card
     }
 
     /// The terminal's current input view: the compact keyboard on iPhone, nil where the
@@ -832,6 +898,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             _ = tv.becomeFirstResponder()
         }
         guard let new, let bar = shortcutBar else { return }
+        handle.voice?.stopListening()   // #3332: never the mic on under a panel
         if tv.isFirstResponder, clipsRoom() < Self.clipsMinRoom { panelLoweredKeyboard = tv.resignFirstResponder() }
         new.onClose = { [weak self] in self?.cover(nil) }
         new.translatesAutoresizingMaskIntoConstraints = false
@@ -892,6 +959,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// at once, as the keyboard's coming back.
     func dictate() {
         guard let d = dictation else { return }
+        handle.voice?.close()   // #3332: never two on one mic
         if d.strip == .idle {
             d.store.request = nil
             d.appear()
@@ -1041,6 +1109,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         // Not twice, nor over a sheet or for a screen or session gone while the system asked.
         guard camera == nil, view.window != nil, presentedViewController == nil, Self.acceptsInput(conn.state) else { return }
         cover(nil)   // brings back a keyboard the panel lowered
+        handle.voice?.close()   // #3332: likewise, before the keyboard's state is kept
         let cam = CameraView(source: cameraSource(), shrinks: TerminalKeyboard.appliesHere)
         cam.onClose = { [weak self] in self?.closeCamera() }
         cam.onSize = { [weak self] size in
@@ -1699,6 +1768,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     }
 
     @objc private func onForeground() {
+        handle.voice?.foreground()
         conn.foreground()   // #771: reattach if the background grace detached it
         forceRedraw()
     }

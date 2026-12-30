@@ -1,0 +1,713 @@
+import Combine
+@testable import Prosper
+import XCTest
+
+/// #3332: voice mode's states over a fake mic, voice, follow and Mac.
+@MainActor
+final class VoiceModeRig {
+    final class Sound: VoiceSound {
+        var onEnded: ((Int) -> Void)?
+        var onInterrupted: (() -> Void)?
+        var voices: Set<VoiceText.Language> = [.english, .bulgarian]
+        var said: [String] = []
+        var last = 0
+        var talks = false
+        var note: (String) -> Void = { _ in }
+        func hasVoice(_ language: VoiceText.Language) -> Bool { voices.contains(language) }
+        func takeSession() throws { note("sound on") }
+        func giveSessionBack() { note("sound off") }
+        func say(_ sentence: String, _ language: VoiceText.Language, id: Int) { said.append(sentence); last = id; talks = true }
+        func stopAtWord() -> Bool { let was = talks; talks = false; return was }
+        func stopNow() { talks = false }
+        func end() { talks = false; onEnded?(last) }
+    }
+
+    private static var all: [VoiceModeRig] = []   // a terminal or a timer can outlive its test
+    var log: [String] = []
+    var state: Dictation.State?
+    var ending: VoicePause.Ending?
+    let changed = PassthroughSubject<Void, Never>()
+    let sound = Sound()
+    var expected: [String] = []
+    var sent: [(id: String, text: String)] = []
+    var answers: [CheckedContinuation<TellResult, Never>] = []
+    var follows: [AsyncStream<VoiceEvent>.Continuation] = []
+    var stopped = 0
+    var clock = Date(timeIntervalSince1970: 1000)
+    var awake: [Bool] = []
+    var kept: [Bool] = []
+    var times: [String] = []
+    let defaults = UserDefaults(suiteName: "voice-tests")!
+    private(set) var voice: VoiceMode!
+    static let ops: Set<SessionVerb> = [.ctlTell, .ctl, .xray]
+
+    init(_ session: DchSession = DchSession(name: "s", state: "idle", agent: "claude"), ops: Set<SessionVerb> = VoiceModeRig.ops, fresh: Bool = true, ear own: VoiceEar? = nil) {
+        defer { Self.all.append(self) }
+        if fresh { defaults.removePersistentDomain(forName: "voice-tests") }
+        sound.note = { [unowned self] in log.append($0) }
+        let ear = VoiceEar(start: { [unowned self] id, mode in
+            log.append("mic \(mode.rawValue)")
+            if state?.id != id || state?.isRunning != true {
+                ending = nil
+                state = Dictation.State(id: id, phase: .listening, heartbeat: clock)
+            }
+        }, end: { [unowned self] _ in log.append("mic end") }, cancel: { [unowned self] _ in log.append("mic cancel") },
+        state: { [unowned self] in state }, ending: { [unowned self] in ending }, changed: changed.eraseToAnyPublisher(),
+        keep: { [unowned self] in kept.append($0) })
+        voice = VoiceMode(session: session, ops: ops, parts: .init(ear: own ?? ear, speaker: VoiceSpeaker(sound: sound), follow: { [unowned self] in
+            log.append("follow")
+            let (events, c) = AsyncStream<VoiceEvent>.makeStream()
+            follows.append(c)
+            return VoiceTail(events: events, expect: { [unowned self] in expected.append($0); log.append("expect") }, stop: { [unowned self] in stopped += 1 })
+        }, tell: { [unowned self] id, text in
+            log.append("tell")
+            sent.append((id, text))
+            return await withCheckedContinuation { answers.append($0) }
+        }, defaults: defaults, now: { [unowned self] in clock }, keepAwake: { [unowned self] in awake.append($0) },
+        felt: { [unowned self] in log.append("felt") }, log: { [unowned self] in times.append($0) }))
+    }
+
+    func settle() async { for _ in 0..<20 { await Task.yield() }; try? await Task.sleep(nanoseconds: 5_000_000) }
+    func on(_ e: VoiceEvent...) async { e.forEach { follows.last!.yield($0) }; await settle() }
+    func hear(_ words: String) { state?.tail = words; changed.send() }
+    func end(_ words: String, _ why: VoicePause.Ending? = .pause, phase: Dictation.State.Phase = .ended, note: String? = nil) async {
+        ending = why
+        state?.phase = phase
+        state?.tail = ""
+        state?.phrases = words.isEmpty ? [] : [words]
+        state?.note = note
+        changed.send()
+        await settle()
+    }
+    /// A tapped message, up to the Mac's answer.
+    func say(_ words: String) async { voice.toggle(); await end(words) }
+    func told(_ r: TellResult = .told(again: false, stored: true, why: nil)) async { answers.removeFirst().resume(returning: r); await settle() }
+    var id: String { sent.last!.id }
+    func later(_ s: TimeInterval) { clock += s; voice.tick() }
+}
+
+@MainActor
+final class VoiceModeTests: XCTestCase {
+    private func answer(_ t: String, _ o: Int = 1, cut: Bool = false) -> VoiceAnswer { VoiceAnswer(text: t, offset: o, cut: cut) }
+
+    func testAMessageFromThePressToTheTurnsEnd() async {
+        let r = VoiceModeRig(), v = r.voice!
+        XCTAssertEqual(v.phase, .idle)
+        v.press()
+        XCTAssertEqual(v.phase, .listening)
+        XCTAssertEqual(v.status, "Listening…")
+        XCTAssertTrue(v.open)
+        XCTAssertEqual(r.log, ["follow", "felt", "mic hold"], "the follow opens with the mic")
+        v.release()
+        XCTAssertEqual(r.log.last, "mic tap")
+        r.hear("run the")
+        XCTAssertEqual(v.words, "run the")
+        r.clock += 2
+        r.state?.phase = .transcribing; r.changed.send()
+        XCTAssertEqual(v.phase, .finishing)
+        XCTAssertEqual(r.log.last, "felt")
+        await r.end("run the tests")
+        XCTAssertEqual(v.phase, .sending)
+        XCTAssertEqual(v.words, "run the tests")
+        XCTAssertEqual(Array(r.log.suffix(2)), ["expect", "tell"])
+        XCTAssertEqual(r.sent.map(\.text), ["run the tests"])
+        XCTAssertEqual(r.expected, [r.id])
+        XCTAssertNil(VoiceMessage.problem(r.sent[0].text)); XCTAssertEqual(r.id.count, 32)
+        XCTAssertEqual(r.sound.said, [], "nothing is said before the Mac's answer")
+        r.clock += 1
+        await r.told()
+        XCTAssertEqual(v.phase, .delivered)
+        XCTAssertEqual(v.status, "Delivered.")
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+        await r.on(.arrived(id: r.id))
+        XCTAssertEqual(v.phase, .reading)
+        XCTAssertEqual(v.status, "Read, answering…")
+        r.clock += 1
+        await r.on(.reply(answer("On it.\n\nNow I'll run them.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(v.phase, .working)
+        XCTAssertEqual(v.answer, "On it.")
+        r.sound.end()   // "Delivered." is cut at its word, then the reply
+        XCTAssertEqual(r.sound.said, ["Delivered.", "On it."])
+        XCTAssertTrue(v.speaking)
+        r.sound.end()
+        await r.settle()
+        XCTAssertFalse(v.speaking)
+        await r.on(.response(answer("All pass.\n\nDetails.", 9)), .ended(id: r.id, offset: 9))
+        XCTAssertEqual(v.phase, .done)
+        XCTAssertEqual(r.sound.said.last, "All pass.")
+        XCTAssertEqual(v.answer, "All pass.")
+        XCTAssertFalse(v.playable)
+        XCTAssertEqual(r.times, ["voice message: listening over 2.00, text 2.00, told 3.00, arrived 3.00, reply 4.00, voice 4.00"], "one line, times only")
+    }
+
+    func testTapAndHoldAround035() {
+        for (held, wants) in [(0.0, "mic tap"), (0.34, "mic tap"), (0.35, "mic end"), (2, "mic end")] {
+            let r = VoiceModeRig()
+            r.voice.press(); r.clock += held; r.voice.release()
+            XCTAssertEqual(r.log.last, wants, "\(held)")
+            r.voice.release()
+            XCTAssertEqual(r.log.filter { $0.hasPrefix("mic") }.count, 2, "one release counts")
+        }
+    }
+
+    func testAReleaseAfterTheEndStartsNothing() async {
+        let r = VoiceModeRig()
+        r.voice.press()
+        r.state?.phase = .off; r.state?.note = "Microphone access is off"   // its news is on the way
+        r.voice.release()
+        XCTAssertEqual(r.log.filter { $0.hasPrefix("mic") }, ["mic hold"])
+        r.changed.send()
+        XCTAssertEqual(r.voice.status, "Microphone access is off")
+        XCTAssertEqual(r.voice.phase, .idle)
+    }
+
+    func testTwoQuickPressesSendWhatWasSaidOnce() async {
+        let r = VoiceModeRig()
+        r.voice.press(); r.voice.release()
+        r.voice.press()
+        XCTAssertEqual(r.log.filter { $0.hasPrefix("mic") }, ["mic hold", "mic tap", "mic end"])
+        r.voice.release()
+        XCTAssertEqual(r.log.last, "mic end")
+        r.state?.phase = .finishing; r.changed.send()
+        r.voice.press(); r.voice.release()
+        XCTAssertEqual(r.log.filter { $0.hasPrefix("mic") }.count, 3, "the text on its way is left alone")
+        await r.end("", .asked)
+        XCTAssertEqual(r.voice.status, VoiceLine.heardNothing)
+        XCTAssertEqual(r.sent.count, 0)
+        XCTAssertEqual(r.follows.count, 1)
+        // A second finger while held is nothing.
+        r.voice.press(); r.voice.press()
+        XCTAssertEqual(r.log.last, "mic hold")
+        // While it is sent, a press waits.
+        r.voice.release(); await r.end("go on")
+        r.voice.press()
+        XCTAssertEqual(r.voice.phase, .sending)
+        XCTAssertEqual(r.log.last, "tell")
+    }
+
+    func testOnlyAPauseOrTheirOwnEndSends() async {
+        let cases: [(String, VoicePause.Ending?, Dictation.State.Phase, String?, Bool, String?)] = [
+            ("go", .pause, .ended, nil, true, nil), ("go", .asked, .ended, nil, true, nil),
+            ("go", .tooLong, .ended, nil, false, "Send"), ("go", nil, .ended, nil, false, "Send"),
+            ("go", .pause, .off, "A call", false, "Send"), ("", .noSpeech, .ended, nil, false, nil),
+            ("  ", .pause, .ended, nil, false, nil), ("", nil, .off, "The mic is off", false, nil),
+        ]
+        for (words, why, phase, note, sends, button) in cases {
+            let r = VoiceModeRig()
+            r.voice.toggle()
+            await r.end(words, why, phase: phase, note: note)
+            let name = "\(words) \(String(describing: why)) \(phase)"
+            XCTAssertEqual(r.sent.count, sends ? 1 : 0, name)
+            XCTAssertEqual(r.voice.sendTitle, button, name)
+            XCTAssertEqual(r.voice.phase, sends ? .sending : button == nil ? .idle : .failed, name)
+            if button != nil { XCTAssertEqual(r.voice.words, "go", "kept: \(name)") }
+            if why == .tooLong { XCTAssertEqual(r.voice.status, "That was over 3 minutes. Nothing was sent.") }
+            if phase == .off, button != nil { XCTAssertEqual(r.voice.status, "A call. Nothing was sent."); XCTAssertEqual(r.sound.said, []) }
+            guard button != nil else { continue }
+            r.voice.sendAgain()
+            await r.settle()
+            XCTAssertEqual(r.sent.map(\.text), ["go"], name)
+        }
+    }
+
+    func testAnotherDictationTakesTheMic() async {
+        let r = VoiceModeRig()
+        r.voice.toggle()
+        r.state = Dictation.State(id: UUID(), phase: .ended, heartbeat: r.clock, phrases: ["someone else's"])
+        r.ending = .pause
+        r.changed.send()
+        await r.settle()
+        XCTAssertEqual(r.voice.phase, .idle)
+        XCTAssertEqual(r.sent.count, 0)
+    }
+
+    func testThePhonesOwnLines() {
+        func d(_ l: VoiceText.Language, _ s: String?, _ t: String? = nil, _ q: Int = 0) -> String { VoiceLine.delivered(l, state: s, title: t, questions: q).shown }
+        XCTAssertEqual(d(.english, "idle"), "Delivered.")
+        XCTAssertEqual(d(.bulgarian, nil), "Доставено.")
+        XCTAssertEqual(d(.english, "working", "Fix the flaky build.", 2), "Delivered. It is working on Fix the flaky build. It answers when this step ends.")
+        XCTAssertEqual(d(.english, "working"), "Delivered. It is working. It answers when this step ends.")
+        XCTAssertEqual(d(.bulgarian, "working", "Fix the flaky build"), "Доставено. Работи по Fix the flaky build. Ще отговори, когато стъпката свърши.")
+        XCTAssertEqual(d(.english, "blocked", "x", 2), "Delivered. It is waiting for you on the screen. Voice cannot answer that.")
+        XCTAssertEqual(d(.bulgarian, "blocked"), "Доставено. Чака те на екрана. С глас не може да се отговори на това.")
+        XCTAssertEqual(d(.english, "idle", nil, 2), "Delivered. It also has 2 open questions; name one to answer it.")
+        XCTAssertEqual(d(.english, "done", nil, 1), "Delivered. It also has 1 open question; name it to answer it.")
+        XCTAssertEqual(d(.bulgarian, "idle", nil, 2), "Доставено. Има и 2 отворени въпроса; назови въпроса, за да отговориш.")
+        XCTAssertEqual(d(.bulgarian, "idle", nil, 1), "Доставено. Има и 1 отворен въпрос; назови го, за да отговориш.")
+        // The English voice is never given Cyrillic; the card shows it.
+        let mixed = VoiceLine.delivered(.english, state: "working", title: "Оправи теста", questions: 0)
+        XCTAssertTrue(mixed.shown.contains("on Оправи теста."))
+        XCTAssertEqual(mixed.said, "Delivered. It is working. It answers when this step ends.")
+        XCTAssertTrue(VoiceLine.delivered(.english, state: "working", title: "Read https://example.com/a/b", questions: 0).said.contains("Read a link."))
+        XCTAssertEqual(VoiceLine.noAnswer(.bulgarian), "Още няма отговор. Не знам дали е прочела съобщението.")
+        XCTAssertEqual(VoiceLine.finished(.bulgarian), "Приключи без отговор.")
+        XCTAssertEqual(VoiceLine.unknown(.bulgarian), "Не знам дали пристигна.")
+    }
+
+    func testTheLineIsInTheirLanguageAndNamesTheWork() async {
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"))
+        r.voice.toggle()
+        await r.on(.title("Fix the build"))
+        await r.end("пусни тестовете")
+        await r.told()
+        XCTAssertEqual(r.sound.said, ["Доставено."])
+        XCTAssertEqual(r.voice.status, "Доставено. Работи по Fix the build. Ще отговори, когато стъпката свърши.")
+        await r.on(.arrived(id: r.id), .reply(answer("Пускам ги.")), .answered(id: r.id, offset: 1))
+        r.sound.end()
+        XCTAssertEqual(r.sound.said, ["Доставено.", "Пускам ги."], "the reply comes in place of the rest of the line")
+    }
+
+    func testQuestionsAreNamedOncePerOpening() async {
+        let r = VoiceModeRig()
+        r.voice.questions = 2
+        await r.say("one"); await r.told()
+        XCTAssertTrue(r.voice.status.contains("2 open questions"))
+        await r.say("two"); await r.told()
+        XCTAssertEqual(r.voice.status, "Delivered.")
+        r.voice.close()
+        await r.say("three"); await r.told()
+        XCTAssertTrue(r.voice.status.contains("2 open questions"))
+    }
+
+    func testRefusalsAndTheUnknown() async {
+        let cases: [(TellResult, String, String?)] = [
+            (.refused(.unreachable, stored: false), "Not sent. Your Mac could not be reached.", "Send Again"),
+            (.refused(.server("busy"), stored: false), "Not sent. busy", "Send Again"),
+            (.refused(.text(.tooLong), stored: false), "Not sent. The message is too long.", nil),
+            (.refused(.badId, stored: false), "Not sent.", nil),
+            (.refused(.oldMac, stored: false), "Not delivered. Update Prosper on your Mac to use voice.", nil),
+            (.refused(.notClaude, stored: true), "Not delivered. Voice works with Claude sessions for now. It is saved in the ledger.", nil),
+            (.refused(.noInbox, stored: false), "Not delivered. The session takes no messages now.", "Send Again"),
+            (.refused(.notTold("no_agent"), stored: false), "Not delivered.", "Send Again"),
+            (.refused(.idTaken, stored: false), "Not delivered.", "Send Again"),
+            (.refused(.otherSession, stored: false), "Not delivered.", nil), (.refused(.usage, stored: false), "Not delivered.", nil),
+            (.unknown, "I don't know if it arrived.", "Send Again"),
+        ]
+        for (result, line, button) in cases {
+            let r = VoiceModeRig()
+            await r.say("go"); await r.told(result)
+            XCTAssertEqual(r.voice.phase, .failed, line)
+            XCTAssertEqual(r.voice.status, line)
+            XCTAssertEqual(r.voice.sendTitle, button, line)
+            XCTAssertEqual(r.voice.words, "go")
+            r.sound.end(); r.sound.end()
+            XCTAssertFalse(r.sound.said.joined().contains("busy"), "the server's words are not said")
+            r.voice.sendAgain(); await r.settle()
+            guard button != nil else { XCTAssertEqual(r.sent.count, 1, line); continue }
+            XCTAssertEqual(r.sent.count, 2, line)
+            XCTAssertEqual(r.sent[0].id == r.sent[1].id, result != .refused(.idTaken, stored: false), line)
+            XCTAssertEqual(r.expected.last, r.id)
+            await r.told(.told(again: true, stored: true, why: nil))
+            XCTAssertEqual(r.voice.phase, .delivered)
+        }
+    }
+
+    func testAnUnknownThatArrivesIsNoError() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(.unknown)
+        await r.on(.arrived(id: r.id))
+        XCTAssertEqual(r.voice.phase, .reading)
+        XCTAssertNil(r.voice.sendTitle)
+        // In the transcript before the Mac's answer was lost.
+        await r.say("more"); await r.on(.arrived(id: r.id))
+        XCTAssertEqual(r.voice.phase, .sending, "never read before told")
+        await r.told(.unknown)
+        XCTAssertEqual(r.voice.phase, .reading)
+    }
+
+    func testAReplyBeforeToldIsSaidAndDeliveredIsNot() async {
+        let r = VoiceModeRig()
+        await r.say("go")
+        await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(r.sound.said, ["Yes."])
+        XCTAssertEqual(r.voice.phase, .sending)
+        await r.told()
+        XCTAssertEqual(r.voice.phase, .working)
+        r.sound.end()
+        XCTAssertEqual(r.sound.said, ["Yes."])
+    }
+
+    func testReplyAndResponseOnceEach() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told()
+        r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("First.")), .answered(id: r.id, offset: 1), .response(answer("Last.", 5)), .ended(id: r.id, offset: 5))
+        XCTAssertEqual(r.sound.said, ["Delivered.", "First."], "the end waits for the reply")
+        r.sound.end()
+        XCTAssertEqual(r.sound.said, ["Delivered.", "First.", "Last."])
+        XCTAssertEqual(r.voice.phase, .done)
+        r.sound.end()
+        // The same words at the end are not said again; a new message's are.
+        await r.say("again"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("Done.", 7)), .answered(id: r.id, offset: 7), .response(answer("Done.", 8)), .ended(id: r.id, offset: 8))
+        r.sound.end()
+        XCTAssertEqual(r.sound.said.filter { $0 == "Done." }.count, 1)
+        await r.say("once more"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("Done.", 11)), .answered(id: r.id, offset: 11))
+        XCTAssertEqual(r.sound.said.filter { $0 == "Done." }.count, 2)
+    }
+
+    func testOneReplyForTwoMessages() async {
+        let r = VoiceModeRig()
+        await r.say("one"); await r.told()
+        let first = r.id
+        await r.say("two"); await r.told()
+        r.sound.end()
+        await r.on(.arrived(id: first), .arrived(id: r.id), .reply(answer("Both.")), .answered(id: first, offset: 1), .answered(id: r.id, offset: 1),
+                   .ended(id: first, offset: 1), .ended(id: r.id, offset: 1))
+        XCTAssertEqual(r.sound.said.filter { $0 == "Both." }.count, 1)
+        XCTAssertEqual(r.voice.phase, .done)
+        XCTAssertEqual(r.times.count, 2)
+        r.later(200)
+        XCTAssertFalse(r.sound.said.contains { $0.contains("No answer") })
+    }
+
+    func testACutResponseIsSaidToItsLastSentence() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .response(answer("It works. The rest of this is lo\n…\nthe very end", 3, cut: true)), .ended(id: r.id, offset: 3))
+        XCTAssertEqual(r.voice.answer, "It works.")
+    }
+
+    func testAnAnswerWaitsWhileTheMicIsOn() async {
+        let r = VoiceModeRig()
+        await r.say("one"); await r.told()
+        let first = r.id
+        r.voice.toggle()
+        await r.on(.arrived(id: first), .reply(answer("Ready.")), .answered(id: first, offset: 1))
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+        XCTAssertEqual(r.voice.phase, .listening)
+        await r.end("", .noSpeech)
+        XCTAssertEqual(r.sound.said, ["Delivered.", "Ready."])
+        XCTAssertEqual(r.voice.phase, .working)
+        r.voice.toggle()
+        await r.on(.response(answer("All done.", 4)), .ended(id: first, offset: 4))
+        XCTAssertEqual(r.sound.said.last, "Ready.")
+        r.voice.stopListening()
+        XCTAssertEqual(r.sound.said.last, "All done.", "a dropped recording lets it out too")
+    }
+
+    func testAPressWhileSpeakingStopsTheVoiceFirst() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told()
+        await r.on(.arrived(id: r.id), .reply(answer("One. Two.")), .answered(id: r.id, offset: 1))
+        r.log = []
+        r.voice.press()
+        XCTAssertEqual(r.log, ["sound off", "felt", "mic hold"])
+        r.voice.play()
+        XCTAssertEqual(r.sound.said, ["Delivered."], "nothing is said while the mic is on")
+        r.voice.release(); await r.end("", .asked)
+        XCTAssertEqual(r.sound.said, ["Delivered."], "a stopped reply is not taken up by itself")
+        XCTAssertTrue(r.voice.playable)
+        r.voice.play()
+        XCTAssertEqual(r.sound.said.last, "One.")
+        XCTAssertFalse(r.voice.playable)
+        r.voice.stopSpeaking()
+        XCTAssertTrue(r.voice.playable)
+        r.voice.play(); r.sound.end(); r.sound.end(); await r.settle()
+        XCTAssertFalse(r.voice.playable, "heard to its end")
+    }
+
+    func testACallAndAMissingVoiceKeepTheText() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("One.")), .answered(id: r.id, offset: 1))
+        r.sound.onInterrupted?()
+        XCTAssertEqual(r.voice.answer, "One.")
+        XCTAssertTrue(r.voice.playable)
+        r.sound.voices = [.english]
+        await r.on(.response(answer("Готово е.", 2)), .ended(id: r.id, offset: 2))
+        XCTAssertEqual(r.voice.answer, "Готово е.")
+        XCTAssertFalse(r.sound.said.contains("Готово е."))
+        XCTAssertEqual(r.voice.status, VoiceLine.noVoice)
+    }
+
+    func testMuteIsRememberedAndShowsTheText() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told()
+        r.voice.muted = true
+        XCTAssertFalse(r.sound.talks)
+        await r.on(.arrived(id: r.id), .reply(answer("One.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+        XCTAssertEqual(r.voice.answer, "One.")
+        let again = VoiceModeRig(fresh: false)
+        XCTAssertTrue(again.voice.muted)
+        await again.say("go"); await again.told()
+        XCTAssertEqual(again.sound.said, [])
+        again.voice.muted = false
+        XCTAssertFalse(VoiceModeRig(fresh: false).voice.muted)
+    }
+
+    func testNoAnswerAfterAMinuteOnce() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        r.later(59)
+        XCTAssertEqual(r.sound.said.count, 1)
+        r.voice.session.state = "working"
+        r.later(2)
+        XCTAssertEqual(r.sound.said.count, 1, "it works")
+        r.voice.session.state = "idle"
+        r.later(4)
+        XCTAssertEqual(r.sound.said.count, 1, "it only just stopped")
+        r.later(1)
+        XCTAssertEqual(r.sound.said.last, "No answer yet.")
+        XCTAssertEqual(r.voice.status, "No answer yet. I don't know if it read the message.")
+        r.sound.end(); r.sound.end()
+        r.later(100)
+        XCTAssertEqual(r.sound.said.count, 3, "once")
+        await r.on(.arrived(id: r.id))
+        XCTAssertEqual(r.voice.phase, .reading)
+    }
+
+    func testATurnThatEndsWithoutText() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id))
+        r.later(30)
+        XCTAssertEqual(r.voice.phase, .reading, "the list may be behind")
+        r.voice.session.state = "working"
+        r.voice.session.state = "blocked"
+        r.later(90)
+        XCTAssertEqual(r.voice.phase, .reading, "a prompt is no end")
+        r.voice.session.state = "idle"
+        r.later(5)
+        XCTAssertEqual(r.voice.phase, .done)
+        XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")
+        XCTAssertEqual(r.sound.said.last, "It finished without a spoken answer.")
+        // An end whose text dch left out.
+        await r.say("more"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .answered(id: r.id, offset: 40), .ended(id: r.id, offset: 40))
+        XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")
+        // Over before the Mac said "told".
+        await r.say("quick"); await r.on(.arrived(id: r.id), .ended(id: r.id, offset: 50))
+        XCTAssertEqual(r.voice.phase, .sending)
+        let before = r.sound.said.count
+        await r.told(); r.sound.end()
+        XCTAssertEqual(Array(r.sound.said.dropFirst(before)), ["It finished without a spoken answer."])
+        XCTAssertEqual(r.voice.status, "It finished without a spoken answer.")
+        // Seen at work, then resting: no minute more.
+        await r.say("short"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id))
+        r.voice.session.state = "working"; r.voice.session.state = "idle"
+        r.later(4); XCTAssertEqual(r.voice.phase, .reading)
+        r.later(1); XCTAssertEqual(r.voice.phase, .done)
+        // While the mic is on it is only shown.
+        await r.say("next"); await r.told(); r.sound.end()
+        r.voice.toggle()
+        await r.on(.arrived(id: r.id), .ended(id: r.id, offset: 60))
+        XCTAssertEqual(r.sound.said.last, "Delivered.")
+        await r.end("", .noSpeech)
+        XCTAssertTrue(r.voice.status.hasSuffix("It finished without a spoken answer."))
+        // Never seen at work: after a minute.
+        await r.say("last"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id))
+        r.later(59); XCTAssertEqual(r.voice.phase, .reading)
+        r.later(1); XCTAssertEqual(r.voice.phase, .done)
+    }
+
+    func testAnAnswerWithNothingToSayIsShown() async {
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("👍")), .answered(id: r.id, offset: 1), .ended(id: r.id, offset: 1))
+        XCTAssertEqual(r.voice.answer, "👍")
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+        XCTAssertEqual(r.voice.status, "")
+        XCTAssertFalse(r.voice.playable)
+    }
+
+    func testClosingSendsNothingAndSaysNothingMore() async {
+        let r = VoiceModeRig()
+        r.voice.press()
+        r.voice.close()
+        XCTAssertEqual(r.log.last, "mic cancel")
+        XCTAssertFalse(r.voice.open)
+        await r.end("go", .pause)
+        XCTAssertEqual(r.sent.count, 0)
+        XCTAssertEqual(r.stopped, 1)
+        XCTAssertEqual(r.awake, [true, false])
+        XCTAssertEqual(r.kept, [true, false])
+        // Closed while it is sent, and while it speaks.
+        await r.say("go")
+        r.voice.close()
+        await r.told()
+        XCTAssertEqual(r.sound.said, [])
+        XCTAssertFalse(r.voice.open)
+        await r.say("go"); await r.told()
+        XCTAssertTrue(r.sound.talks)
+        r.voice.close()
+        XCTAssertFalse(r.sound.talks)
+        await r.on(.reply(answer("Late.")))
+        XCTAssertNil(r.voice.answer)
+        XCTAssertEqual(r.awake.last, false)
+        XCTAssertEqual(r.times.count, 2, "a line for each message all the same")
+        XCTAssertFalse(r.times.joined().contains("go"))
+    }
+
+    func testTheBackgroundAndTheReturn() async {
+        let r = VoiceModeRig()
+        r.voice.toggle()
+        r.voice.background()
+        XCTAssertEqual(r.log.last, "mic cancel")
+        XCTAssertEqual(r.voice.status, VoiceLine.left)
+        XCTAssertEqual(r.kept, [true, false])
+        XCTAssertEqual(r.awake, [true, false])
+        await r.end("go", .pause)
+        XCTAssertEqual(r.sent.count, 0)
+        r.voice.foreground()
+        XCTAssertEqual(r.kept, [true, false, true])
+        XCTAssertEqual(r.awake, [true, false])
+
+        await r.say("go"); await r.told()
+        XCTAssertTrue(r.sound.talks)
+        r.voice.background()
+        XCTAssertTrue(r.sound.talks, "a sentence may end there")
+        XCTAssertEqual(r.awake.last, false)
+        r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("Ready.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(r.sound.said, ["Delivered."], "nothing starts there")
+        XCTAssertTrue(r.voice.playable)
+        r.voice.foreground()
+        XCTAssertEqual(r.voice.answer, "Ready.")
+        r.voice.play()
+        XCTAssertEqual(r.sound.said.last, "Ready.")
+        r.voice.stopSpeaking()
+
+        // Back after a while: the follow gets its time before "no answer".
+        await r.say("more"); await r.told(); r.sound.end()
+        r.voice.background(); r.clock += 100; r.voice.foreground()
+        r.later(9); XCTAssertEqual(r.voice.status, "Delivered.")
+        r.later(1); XCTAssertEqual(r.voice.status, VoiceLine.noAnswer(.english))
+        // Sent, then away: what the Mac says is shown, not said there.
+        await r.say("last")
+        r.voice.background()
+        let before = r.sound.said.count
+        r.sound.end(); r.sound.end()
+        await r.told()
+        XCTAssertEqual(r.sound.said.count, before)
+        XCTAssertEqual(r.voice.status, "Delivered.")
+    }
+
+    func testALongSendingSaysSo() async {
+        let r = VoiceModeRig()
+        await r.say("go")
+        r.later(4); XCTAssertEqual(r.voice.status, "Sending…")
+        r.later(1); XCTAssertEqual(r.voice.status, "Still sending…")
+        r.later(39); XCTAssertEqual(r.voice.phase, .sending)
+        XCTAssertEqual(r.sound.said, [], "no word of failure meanwhile")
+        await r.told(.unknown); r.voice.sendAgain()
+        XCTAssertEqual(r.voice.status, "Sending…", "counted anew")
+    }
+
+    func testAwakeForFiveMinutesAtMost() async {
+        let r = VoiceModeRig()
+        r.voice.session.state = "working"
+        await r.say("go"); await r.told(); r.sound.end()
+        XCTAssertEqual(r.awake, [true])
+        r.later(299); XCTAssertEqual(r.awake, [true])
+        r.later(1); XCTAssertEqual(r.awake, [true, false])
+        await r.on(.arrived(id: r.id), .reply(answer("Late.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(r.awake, [true, false])
+        r.later(10)
+        XCTAssertTrue(r.sound.talks, "a late answer is said whole")
+        r.later(300)
+        XCTAssertFalse(r.sound.talks, "a voice that never ends is stopped")
+        r.voice.toggle()
+        XCTAssertEqual(r.awake, [true, false, true])
+        await r.end("", .noSpeech)
+        await r.on(.ended(id: r.id, offset: 1))
+        XCTAssertEqual(r.awake.last, false, "nothing is awaited")
+    }
+
+    func testATouchTakenAwaySendsNothing() async {
+        let r = VoiceModeRig()
+        r.voice.press(); r.voice.pressLost()
+        XCTAssertEqual(r.log.last, "mic cancel")
+        await r.end("go", .asked)
+        XCTAssertEqual(r.sent.count, 0)
+        await r.say("go"); await r.told(.unknown)
+        r.voice.press(); r.voice.sendAgain(); await r.settle()
+        XCTAssertEqual(r.sent.count, 1, "not while the mic is on")
+        r.voice.pressLost()
+        r.voice.toggle(); r.voice.pressLost()
+        XCTAssertEqual(r.log.last, "mic tap", "not held: the tap goes on")
+        r.voice.stopListening()
+        XCTAssertEqual(r.log.last, "mic cancel")
+        XCTAssertTrue(r.voice.open)
+    }
+
+    func testWhyTheButtonIsOff() {
+        let c = DchSession(name: "s", agent: "claude")
+        var other = c; other.name = "mini:s"
+        let cases: [(DchSession, Set<SessionVerb>, String?)] = [
+            (c, VoiceModeRig.ops, nil), (other, VoiceModeRig.ops, "Voice works with sessions on this Mac for now."),
+            (DchSession(name: "s", agent: "codex"), VoiceModeRig.ops, "Voice works with Claude sessions for now."),
+            (c, [.ctl, .xray], "Update Prosper on your Mac to use voice."), (c, [.ctl, .xray, .create], "Update dch on this host to use voice."),
+        ]
+        for (s, ops, why) in cases {
+            let r = VoiceModeRig(s, ops: ops)
+            var shown: String?
+            r.voice.onReason = { shown = $0 }
+            XCTAssertEqual(r.voice.reason, why)
+            XCTAssertTrue(r.voice.hasButton)
+            r.voice.toggle()
+            XCTAssertEqual(shown, why)
+            XCTAssertEqual(r.voice.open, why == nil)
+            XCTAssertEqual(r.log.isEmpty, why != nil)
+        }
+        let r = VoiceModeRig()
+        r.voice.connected = false
+        XCTAssertEqual(r.voice.reason, "Not connected.")
+        XCTAssertFalse(VoiceModeRig(DchSession(name: "s")).voice.hasButton, "a shell")
+        XCTAssertTrue(VoiceMode.offered)
+    }
+
+    func testTheHintShowsOnFirstUseOnly() {
+        let r = VoiceModeRig()
+        r.voice.toggle()
+        XCTAssertTrue(r.voice.showsHint)
+        r.voice.close(); r.voice.toggle()
+        XCTAssertFalse(r.voice.showsHint)
+    }
+
+    func testTheFollowIsOneAndClosesWithTheCard() async {
+        let r = VoiceModeRig()
+        await r.say("one"); await r.told(); await r.say("two"); await r.told()
+        XCTAssertEqual(r.follows.count, 1)
+        r.voice.close()
+        XCTAssertEqual(r.stopped, 1)
+        r.voice.toggle()
+        XCTAssertEqual(r.follows.count, 2)
+    }
+
+    #if DEBUG
+    func testTypedTextInTheMicsPlace() async throws {
+        let ear = VoiceEar.typed(["one", "two"])
+        for (words, tap) in [("one", false), ("two", true), ("two", false)] {
+            let id = UUID()
+            ear.start(id, .hold)
+            XCTAssertEqual(ear.state()?.tail, words)
+            if tap {
+                ear.start(id, .tap)
+                try await Task.sleep(nanoseconds: 1_700_000_000)
+                XCTAssertEqual(ear.ending(), .pause)
+            } else { ear.end(id); XCTAssertEqual(ear.ending(), .asked) }
+            XCTAssertEqual(ear.state()?.phrases, [words])
+            XCTAssertEqual(ear.state()?.phase, .ended)
+        }
+        let id = UUID()
+        ear.start(id, .hold); ear.cancel(id)
+        XCTAssertEqual(ear.state()?.phrases, [])
+
+        // A press goes the whole way with them.
+        let r = VoiceModeRig(ear: .typed(["one", "two"]))
+        r.voice.press(); r.clock += 1; r.voice.release()
+        await r.settle()
+        XCTAssertEqual(r.sent.map(\.text), ["one"])
+        await r.told()
+        XCTAssertEqual(r.sound.said, ["Delivered."])
+        r.voice.toggle()
+        try await Task.sleep(nanoseconds: 1_700_000_000)
+        XCTAssertEqual(r.sent.map(\.text), ["one", "two"])
+    }
+    #endif
+}

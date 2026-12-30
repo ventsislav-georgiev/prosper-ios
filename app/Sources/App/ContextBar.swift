@@ -48,13 +48,19 @@ extension DchSession {
 /// #2098: the X-ray button's frame in the bar, read by the layout test.
 struct XrayFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { let n = nextValue(); if n != .zero { value = n } }   // #3332: a UIKit view gives .zero
 }
 
 /// #2098: the model text's frame in the bar, read by the layout test.
 struct ModelFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { let n = nextValue(); if n != .zero { value = n } }   // #3332: a UIKit view gives .zero
+}
+
+/// #3332: the voice button's frame in the bar, read by the layout test.
+struct VoiceFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { let n = nextValue(); if n != .zero { value = n } }   // #3332: a UIKit view gives .zero
 }
 
 /// #2140: the five count slots' frames in the bar, read by the layout test.
@@ -70,27 +76,36 @@ struct ContextBar: View {
     let session: DchSession
     var questions: Int? = nil
     var schedules: Int? = nil
+    /// #3332: voice mode; nil: no button.
+    var voice: VoiceMode? = nil
     let open: (XrayGroup, XrayTab?) -> Void
 
     var body: some View {
         let counts = session.contextCounts(questions: questions, schedules: schedules)
         GeometryReader { g in
         // #2140: five slots of one width, live or not, evenly spaced; they shrink to fit (floor 44).
-        let slot = min(Self.slotMax, max(44, (g.size.width - 16 - Self.xrayWidth - 4 - 4 * Self.gap) / 5))
+        // #3332: with voice's button at most 44, so the model text keeps some room; the floor is 36, met only at 320 pt.
+        let voice = voice?.hasButton == true ? voice : nil
+        let right = voice == nil ? Self.xrayWidth : 2 * Self.xrayWidth + Self.gap
+        let slot = min(voice == nil ? Self.slotMax : 44, max(voice == nil ? 44 : 36, (g.size.width - 16 - right - 4 - 4 * Self.gap) / 5))
         HStack(spacing: 0) {
             HStack(spacing: Self.gap) { ForEach(counts, id: \.self) { button($0, slot: slot) } }
             // #2098: the buttons are fixed-size, so this and the Spacer are the only flexible views;
             // the text takes what the buttons leave and truncates first.
             if let m = session.contextModelText {
-                let text = Text(verbatim: m).truncationMode(.tail)
-                    .padding(.leading, 8)
-                    .accessibilityLabel(session.contextModelSpoken ?? m)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
-                    })
-                // Whole, else cut while 28 pt are left, else gone rather than a lone "…".
+                let label = { (t: String) in
+                    Text(verbatim: t).truncationMode(.tail)
+                        .padding(.leading, 8)
+                        .accessibilityLabel(session.contextModelSpoken ?? m)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: ModelFrameKey.self, value: g.frame(in: .named("contextBar")))
+                        })
+                }
+                let text = label(m)
+                // Whole, else the model alone (#3332), else cut while 28 pt are left, else gone rather than a lone "…".
                 ViewThatFits(in: .horizontal) {
                     text
+                    if let model = session.model { label(model) }
                     text.frame(minWidth: 0, idealWidth: 28, alignment: .leading)
                     Color.clear.frame(width: 0)
                 }
@@ -102,6 +117,13 @@ struct ContextBar: View {
             .background(GeometryReader { g in
                 Color.clear.preference(key: XrayFrameKey.self, value: g.frame(in: .named("contextBar")))
             })
+            if let voice {
+                VoiceKey(voice: voice)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: VoiceFrameKey.self, value: g.frame(in: .named("contextBar")))
+                    })
+                    .padding(.leading, Self.gap)
+            }
         }
         .padding(.horizontal, 8)
         .frame(width: g.size.width, height: g.size.height)
@@ -139,7 +161,11 @@ struct ContextBar: View {
         @Environment(\.isEnabled) private var enabled
 
         func makeBody(configuration c: Configuration) -> some View {
-            c.label
+            Self.key(c.label, ink, width, enabled: enabled, pressed: c.isPressed)
+        }
+
+        static func key(_ label: some View, _ ink: Color, _ width: CGFloat, enabled: Bool, pressed: Bool) -> some View {
+            label
                 .fixedSize()
                 .frame(width: width, height: 30)
                 .background {
@@ -147,13 +173,34 @@ struct ContextBar: View {
                     let key = RoundedRectangle(cornerRadius: TerminalKeyboard.Style.radius, style: .continuous)
                     let bar = TerminalKeyboard.Style.bar
                     key.fill(Color(bar.surface))
-                        .overlay(key.fill(ink.opacity(enabled ? c.isPressed ? 0.22 : 0.12 : 0)))
+                        .overlay(key.fill(ink.opacity(enabled ? pressed ? 0.22 : 0.12 : 0)))
                         .overlay(key.strokeBorder(Color(bar.border).opacity(enabled ? 1 : 0.5), lineWidth: 1))
                 }
-                .scaleEffect(c.isPressed ? 0.94 : 1)
-                .animation(.easeOut(duration: c.isPressed ? 0.05 : 0.13), value: c.isPressed)
+                .scaleEffect(pressed ? 0.94 : 1)
+                .animation(.easeOut(duration: pressed ? 0.05 : 0.13), value: pressed)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
+        }
+    }
+
+    /// #3332: voice mode's button: listens from the press on, red meanwhile; dimmed where voice can't work, and a
+    /// press then says why. Its own view, so the words heard never redraw the bar.
+    private struct VoiceKey: View {
+        @ObservedObject var voice: VoiceMode
+        @State private var down = false
+
+        var body: some View {
+            let on = voice.reason == nil, listens = voice.phase == .listening
+            Pill.key(Image(systemName: "mic").imageScale(.medium)
+                        .foregroundStyle(listens ? Color.red : Color(TerminalKeyboard.Style.bar.icon).opacity(on ? 1 : 0.35)),
+                     listens ? .red : .secondary, ContextBar.xrayWidth, enabled: on, pressed: down)
+                .overlay(VoiceTouch(voice: voice, down: $down))
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits([.isButton, .startsMediaSession])
+                .accessibilityLabel("Talk to the session")
+                .accessibilityValue(listens ? "Listening" : voice.reason ?? "")
+                .accessibilityHint("Double tap to start, and again to send")
+                .accessibilityAction { voice.toggle() }
         }
     }
 
@@ -166,6 +213,7 @@ struct ContextBar: View {
                 if let s = bar?.symbol { Image(systemName: s).imageScale(.medium) } else { RobotGlyph() }
                 if let t = c.text { Text(verbatim: t).font((c.compact ? Font.caption : .footnote).monospacedDigit()).fontWeight(.semibold) }
             }
+            .scaleEffect(min(1, slot / 44))   // #3332: at 320 pt two digits stay inside their key
             // #2154: the key's surface follows the Toolbar theme, so the glyph does too (the system scheme can disagree).
             .foregroundStyle(c.enabled ? (c.tab == .shells ? Color(TerminalKeyboard.Style.bar.icon) : ink) : Color(TerminalKeyboard.Style.bar.icon).opacity(0.35))
         }
