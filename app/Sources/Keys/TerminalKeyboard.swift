@@ -1124,10 +1124,11 @@ final class TerminalKeyboard: UIInputView, UIInputViewAudioFeedback {
     /// The numpad (Numbers: Key, #625), in every key row's place: 1–9 and 0 as on a calculator
     /// (0 under 8), two columns of the symbols numbers come with, then return, space and ABC
     /// back to the letters. ABC is bottom-left where 123 is, delete the third row's last key
-    /// where the letters' delete is (#1827). No holds, previews or autocorrect on it (`press`).
+    /// where the letters' delete is (#1827). No previews or autocorrect on it (`press`);
+    /// its holds are `activeHolds`.
     static let numpadRows: [[Key]] = [
         chars("123-/") + [.space],
-        chars("456:;") + [.char("\"")],
+        chars("456:+") + [.char("\"")],
         chars("789()") + [.backspace],
         [.numbers] + chars("0.,@") + [.ret],   // ABC, delete and return where the letters have them (#1827)
     ]
@@ -2329,9 +2330,11 @@ final class TerminalKeyboard: UIInputView, UIInputViewAudioFeedback {
     }
 
     /// The holds in force: the layout's, and on the numpad (#1525) only the digits', as on the
-    /// digit row, so Numbers: Key keeps ! % ^ and the rest. Its other keys type as they are.
+    /// digit row, so Numbers: Key keeps ! % ^ and the rest, and ; on the colon, + having its key
+    /// (#3313). Its other keys type as they are.
     private var activeHolds: [String: String] {
-        showsNumpad ? layout.holdSymbol.filter { $0.key.first?.isNumber == true } : layout.holdSymbol
+        guard showsNumpad else { return layout.holdSymbol }
+        return layout.holdSymbol.filter { $0.key.first?.isNumber == true }.merging([":": ";"]) { $1 }
     }
 
     /// `c` as shift types it: a letter uppercased, anything else as is.

@@ -261,7 +261,7 @@ final class PanelFilter: UIScrollView, UITableViewDataSource, UITableViewDelegat
             if case .char(let c) = $0, Int(c) == nil { return Character(c) } else { return nil }
         })
         let chars: [[Character]] = !digits ? letters.letterRows
-            : moreSymbols ? Self.symbolRows : [Array("1234567890"), Array(symbols), Array("_#&+'?!")]
+            : moreSymbols ? Self.symbolRows : [Array("1234567890"), Array(symbols), Array("_#&;'?!")]
         rows = chars.map { row in
             row.map { c in
                 let key = Key(special: false)

@@ -379,12 +379,50 @@ final class NumbersKeyTests: XCTestCase {
             XCTAssertEqual(doc.text, "!1@2#3$4%5^6&7*8(9)0")
             let hints = try cap(kb, "5").subviews.compactMap { ($0 as? UILabel)?.text }
             XCTAssertTrue(hints.contains("%"), "\(layout): the corner hint")
-            let before = doc.text
-            let f = try cap(kb, ",").frame
-            kb.track(.began, id: 1, at: CGPoint(x: f.midX, y: f.midY))
+            for s in "-/+\"().,@" {
+                let before = doc.text
+                let f = try cap(kb, String(s)).frame
+                kb.track(.began, id: 1, at: CGPoint(x: f.midX, y: f.midY))
+                kb.fireHold()
+                kb.track(.ended, id: 1, at: CGPoint(x: f.midX, y: f.midY))
+                XCTAssertEqual(doc.text, before + String(s), "\(layout) \(s): only the colon of the numpad's symbols has a hold")
+            }
+        }
+    }
+
+    /// #3313: + is a tap on the numpad; the ; it replaced is the hold on the colon.
+    func testTheNumpadHasAPlusAndItsColonHoldsTheSemicolon() throws {
+        for layout in TerminalKeyboard.Layout.allCases {
+            let (kb, _, doc, _) = rig(layout)
+            try tap(kb, "123")
+            try tap(kb, ":")
+            let colon = try cap(kb, ":"), at = CGPoint(x: colon.frame.midX, y: colon.frame.midY)
+            XCTAssertTrue(colon.subviews.contains { ($0 as? UILabel)?.text == ";" }, "\(layout): the corner hint")
+            XCTAssertEqual(colon.accessibilityCustomActions?.map(\.name), [";"], "\(layout): VoiceOver")
+            kb.track(.began, id: 1, at: at)
             kb.fireHold()
-            kb.track(.ended, id: 1, at: CGPoint(x: f.midX, y: f.midY))
-            XCTAssertEqual(doc.text, before + ",", "the numpad's symbols have no hold")
+            kb.track(.ended, id: 1, at: at)
+            XCTAssertEqual(doc.text, ":;", "\(layout): a tap, a hold")
+            for k in ["1", "+", "2"] { try tap(kb, k) }
+            XCTAssertEqual(doc.text, ":;1+2", "\(layout): + is a tap")
+        }
+    }
+
+    /// #3313: with Numbers: Key every ASCII symbol is a tap or a hold on the letters or the numpad.
+    func testEveryASCIISymbolIsReachableInKeyMode() {
+        let symbols = Set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".map(String.init))
+        XCTAssertEqual(symbols.count, 32)
+        for layout in TerminalKeyboard.Layout.allCases {
+            let (kb, _, _, _) = rig(layout)
+            var reachable = Set<String>()
+            for _ in 1...2 {   // the letters, then the numpad
+                for case let cap as UIButton in kb.subviews {
+                    reachable.formUnion([cap.title(for: .normal)].compactMap { $0 })
+                    reachable.formUnion(cap.accessibilityCustomActions?.map(\.name) ?? [])
+                }
+                kb.press(.numbers)
+            }
+            XCTAssertEqual(symbols.subtracting(reachable).sorted(), [], "\(layout)")
         }
     }
 
