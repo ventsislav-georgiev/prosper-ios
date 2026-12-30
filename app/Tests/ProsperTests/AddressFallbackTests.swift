@@ -56,7 +56,7 @@ final class AddressFallbackTests: XCTestCase {
     /// the Wake card, so it must survive the walk.
     func testAllFailingThrowsTheLastError() async {
         do {
-            _ = try await connectFirst(["a", "b"], timeout: 1) { host -> String in
+            _ = try await connectFirst(["a", "b"], timeout: 1, interfaces: { [] }) { host -> String in
                 throw TransportError.hostUnreachable(host)
             }
             XCTFail("expected a throw")
@@ -484,11 +484,97 @@ final class TailnetRuleTests: XCTestCase {
                                ([off, .server("off")], .server("off")), ([off, .notTailscale(.peerOutside)], .notTailscale(.peerOutside))] {
             let left = Box(errors)
             do {
-                _ = try await connectFirst(errors.map { _ in "a" }) { _ -> Int in throw left.v.removeFirst() }
+                _ = try await connectFirst(errors.map { _ in "a" }, interfaces: { Self.on }) { _ -> Int in throw left.v.removeFirst() }
                 XCTFail("no address works")
             } catch { XCTAssertEqual("\(error)", "\(want)") }
             XCTAssertEqual(left.v.count, 0, "every address was tried")
         }
+    }
+
+    // MARK: #3275: Tailscale off, so no address answers
+
+    private nonisolated static let wifi: TailnetPath.Interfaces = [("lo0", [127, 0, 0, 1]), ("en0", [192, 168, 1, 5])]
+    private nonisolated static let on = wifi + [("utun4", [100, 64, 0, 1])]
+
+    func testOffIsNoTunnelWithATailscaleAddress() {
+        let six: [UInt8] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0] + [UInt8](repeating: 1, count: 10)
+        for (list, off, why) in [
+            ([], false, "not read"), (Self.wifi, true, "Wi-Fi alone"), (Self.on, false, "IPv4"), (Self.wifi + [("utun4", six)], false, "IPv6"),
+            (Self.wifi + [("pdp_ip0", [100, 64, 0, 1])], true, "a carrier's address in the same range"),
+            (Self.wifi + [("utun2", [10, 8, 0, 2])], true, "another VPN"),
+            (Self.on + [("utun2", [10, 8, 0, 2])], false, "Tailscale beside another VPN"),
+        ] as [(TailnetPath.Interfaces, Bool, String)] {
+            XCTAssertEqual(TailnetPath.isOff(list), off, why)
+        }
+    }
+
+    /// Every request goes through `connect`. Nothing listens on port 1.
+    func testAConnectionThatFailsSaysTailscaleIsOff() async {
+        let t = ProsperTransport(host: "127.0.0.1", port: 1)
+        XCTAssertEqual(t.interfaces().map(\.name), TailnetPath.interfaces().map(\.name), "the device's own, unless a test says otherwise")
+        for (list, loopback, off) in [(Self.wifi, false, true), (Self.on, false, false), ([], false, false), (Self.wifi, true, false)]
+            as [(TailnetPath.Interfaces, Bool, Bool)] {
+            t.interfaces = { list }
+            ProsperTransport.allowsLoopback = loopback
+            do {
+                _ = try await t.connect(timeout: 0.3)
+                XCTFail("nothing listens")
+            } catch {
+                XCTAssertEqual("\(error)", "\(off ? TransportError.notTailscale(.ownOutside) : .hostUnreachable("timed out"))", "\(list) \(loopback)")
+            }
+        }
+    }
+
+    /// The walk's own deadline ends an address before `connect` does.
+    func testAWalkNoAddressAnsweredSaysTailscaleIsOff() async {
+        for (list, off) in [(Self.wifi, true), (Self.on, false), ([], false)] as [(TailnetPath.Interfaces, Bool)] {
+            do {
+                _ = try await connectFirst(["a", "b"], timeout: 0.05, interfaces: { list }) { _ in try await Task.sleep(nanoseconds: 2_000_000_000) }
+                XCTFail("nothing answers")
+            } catch {
+                XCTAssertEqual(TransportError.message(error, host: "Studio").contains("Turn on Tailscale on this device."), off, "\(list)")
+                XCTAssertEqual((error as? TransportError).map { SessionListView.offersWake($0, server: nil) }, !off, "\(list)")
+            }
+        }
+        // Unless a test says otherwise the list is the device's own, here this computer's, with or without Tailscale.
+        let off = TailnetPath.isOff(TailnetPath.interfaces())
+        do {
+            _ = try await connectFirst(["a"]) { _ -> Int in throw TransportError.hostUnreachable("x") }
+            XCTFail("an error")
+        } catch { XCTAssertEqual("\(error)", "\(off ? TransportError.notTailscale(.ownOutside) : .hostUnreachable("x"))", "the default list") }
+        // What the Mac itself said stays.
+        do {
+            _ = try await connectFirst(["a"], interfaces: { Self.wifi }) { _ -> Int in throw TransportError.server("off") }
+            XCTFail("an error")
+        } catch { XCTAssertEqual("\(error)", #"server("off")"#) }
+    }
+
+    /// Tailscale switched on: the list's poll dials again by itself, and lists.
+    func testThePollRecoversOnceTailscaleIsOn() async {
+        let list = Box(Self.wifi), down = Box<TransportError?>(nil), dials = Box(0), waits = Box<[TimeInterval]>([])
+        func refresh() async {   // as SessionListView's: `unreachable` is set for `isDown` alone
+            dials.v += 1
+            let interfaces = list.v
+            do {
+                _ = try await connectFirst(["a"], interfaces: { interfaces }) { _ in
+                    if TailnetPath.isOff(interfaces) { throw TransportError.hostUnreachable("timed out") }
+                }
+                down.v = nil
+            } catch { down.v = (error as? TransportError).flatMap { $0.isDown ? $0 : nil } }
+        }
+        await refresh()
+        guard case .notTailscale(.ownOutside)? = down.v else { return XCTFail("\(String(describing: down.v))") }
+        await Task { @MainActor in
+            await SessionPoll.run(DownMac(error: .notConnected), mode: .live, first: SessionPoll.failureBackoff, shown: { [] }, ready: { true },
+                                  apply: { _ in }, refused: { XCTFail("\($0)") }, down: { down.v != nil }, redial: refresh, sleep: { wait in
+                waits.v.append(wait)
+                if waits.v.count == 2 { list.v = Self.on }
+                if down.v == nil || waits.v.count > 5 { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+        }.value
+        XCTAssertNil(down.v)
+        XCTAssertEqual(dials.v, 3, "the first, one still off, one on")
+        XCTAssertEqual(waits.v.prefix(2), [SessionPoll.failureBackoff, SessionPoll.failureBackoff])
     }
 
     /// Tailscale off in the middle of a session: it goes on trying, and what was typed meanwhile arrives

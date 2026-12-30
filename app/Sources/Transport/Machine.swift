@@ -166,6 +166,7 @@ func isCancellation(_ error: Error) -> Bool {
 /// `probe` decides what "connected" means and is what the tests substitute; the shipping
 /// callers use `connectFirstTransport`, which probes with a real round-trip.
 func connectFirst<T>(_ addresses: [String], timeout: TimeInterval = addressAttemptTimeout,
+                     interfaces: () -> TailnetPath.Interfaces = TailnetPath.interfaces,
                      onTry: @escaping @MainActor (String) -> Void = { _ in },
                      probe: @escaping (String) async throws -> T) async throws -> (T, String) {
     var lastError: Error = TransportError.hostUnreachable("no addresses")
@@ -180,6 +181,8 @@ func connectFirst<T>(_ addresses: [String], timeout: TimeInterval = addressAttem
         } catch {
             // #827: a refusal is the host's answer; the next address reaches the same host.
             if isCancellation(error) || (error as? TransportError)?.isRefusal == true { throw error }
+            // #3275: here too, for `timeout` ends the attempt before `connect` gives up on its own.
+            let error = TailnetPath.unreached(error, host: addr, interfaces: interfaces)
             Logger(subsystem: "eu.illegible.prosper", category: "transport")
                 .error("\(addr, privacy: .public) failed: \(error, privacy: .public)")   // #801: the UI shows only the label
             // #2944: a later address that says nothing does not hide that Tailscale is off.

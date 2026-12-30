@@ -21,6 +21,8 @@ final class ProsperTransport: SessionTransport {
     /// #1017: a deadline on every one-shot reply that has none of its own; none in the app (a
     /// restart may take 4 h). Settable for tests, so a reply that never comes fails, not hangs.
     var replyDeadline: TimeInterval?
+    /// #3275: this device's addresses, read when a connection fails. Settable for tests.
+    var interfaces: () -> TailnetPath.Interfaces = TailnetPath.interfaces
 
     init(host: String, port: UInt16 = 8771) {
         self.host = host
@@ -761,7 +763,10 @@ final class ProsperTransport: SessionTransport {
     /// #2944: every connection to a Mac. One that does not go through Tailscale is closed here, before
     /// any caller can send on it.
     func connect(timeout: TimeInterval = 6) async throws -> NWConnection {
-        let conn = try await connectUnguardedForSignInTrial(timeout: timeout)
+        let conn: NWConnection
+        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout) } catch {
+            throw TailnetPath.unreached(error, host: host, interfaces: interfaces)
+        }
         guard let refusal = Self.refusal(TailnetPath(conn)) else { return conn }
         conn.cancel()
         Self.log.error("\(self.host, privacy: .public): refused: \(refusal.rawValue, privacy: .public)")
@@ -1136,7 +1141,9 @@ struct TailnetPath {
     /// nil: goes through Tailscale.
     let refusal: Refusal?
 
-    init(local: NWEndpoint?, remote: NWEndpoint?, interfaces list: [(name: String, address: [UInt8])]) {
+    typealias Interfaces = [(name: String, address: [UInt8])]
+
+    init(local: NWEndpoint?, remote: NWEndpoint?, interfaces list: Interfaces) {
         own = local
         peer = remote
         let ownBytes = local.flatMap(Self.bytes), peerBytes = remote.flatMap(Self.bytes)
@@ -1152,6 +1159,21 @@ struct TailnetPath {
         guard !holders.isEmpty, holders.allSatisfy({ $0.hasPrefix("utun") }) else { return .notOnTunnel }
         guard let peer else { return .peerUnreadable }
         return isTailscale(peer) ? nil : .peerOutside
+    }
+
+    /// #3275: what to throw for `error`, which an attempt to reach `host` ended with. With Tailscale off every
+    /// address says nothing, as a Mac asleep does, so `hostUnreachable` is then `notTailscale`.
+    static func unreached(_ error: Error, host: String, interfaces: () -> Interfaces) -> Error {
+        guard case TransportError.hostUnreachable = error else { return error }
+        #if targetEnvironment(simulator)
+        if ProsperTransport.allowsLoopback, ["127.0.0.1", "::1", "localhost"].contains(host) { return error }
+        #endif
+        return isOff(interfaces()) ? TransportError.notTailscale(.ownOutside) : error
+    }
+
+    /// #3275: no tunnel holds a Tailscale address. An empty list could not be read, and says nothing.
+    static func isOff(_ list: Interfaces) -> Bool {
+        !list.isEmpty && !list.contains { $0.name.hasPrefix("utun") && isTailscale($0.address) }
     }
 
     /// Of a connection that is `.ready`, before anything is sent on it.
@@ -1191,7 +1213,7 @@ struct TailnetPath {
     }
 
     /// Every address of this device with its interface's name; none when they cannot be read.
-    static func interfaces() -> [(name: String, address: [UInt8])] {
+    static func interfaces() -> Interfaces {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let head else { return [] }
         defer { freeifaddrs(head) }
