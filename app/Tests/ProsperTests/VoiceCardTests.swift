@@ -144,7 +144,6 @@ final class VoiceCardTests: XCTestCase {
             vc.view.layoutIfNeeded()
             let label = try XCTUnwrap(vc.view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel }.first { $0.text == text })
             let pill = try XCTUnwrap(label.superview)
-            print("PILL", pill.frame, label.frame, pill.layoutMargins)
             XCTAssertEqual(label.frame.minX, 12, accuracy: 0.5)
             XCTAssertEqual(pill.bounds.width - label.frame.maxX, 12, accuracy: 0.5)
             XCTAssertEqual(label.frame.minY, 8, accuracy: 0.5)

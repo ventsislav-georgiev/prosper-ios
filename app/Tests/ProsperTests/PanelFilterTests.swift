@@ -314,6 +314,30 @@ final class PanelFilterTests: XCTestCase {
         XCTAssertEqual(rest(1.4 * row, filter), 1.4 * row, accuracy: 0.01, "another scroll view's target is its own")
     }
 
+    /// #3314: at the largest text size the header's buttons are as at the normal one, whole in its 40 pt.
+    func testTheHeaderFitsAtTheLargestText() throws {
+        func sizes(_ category: UIContentSizeCategory) throws -> [CGRect] {
+            let clear = UIButton(configuration: .plain())
+            clear.configuration?.title = "Clear all"
+            let panel = KeysPanel(title: "Clipboard", empty: "", trailing: [clear])
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 308))
+            window.traitOverrides.preferredContentSizeCategory = category
+            window.isHidden = false
+            defer { window.isHidden = true }
+            panel.frame = window.bounds
+            window.addSubview(panel)
+            window.layoutIfNeeded()
+            let parts: [UIView] = [try XCTUnwrap(panel.backButton.imageView), panel.title, try XCTUnwrap(clear.titleLabel)]
+            return parts.map { v in v.layoutIfNeeded(); return v.convert(v.bounds, to: panel) }
+        }
+        let normal = try sizes(.large), largest = try sizes(.accessibilityExtraExtraExtraLarge)
+        XCTAssertEqual(largest, normal)
+        for f in largest {
+            XCTAssertGreaterThan(f.height, 8, "drawn")
+            XCTAssertTrue((2...42).contains(f.minY) && (2...42).contains(f.maxY), "\(f) in the header")
+        }
+    }
+
     /// No hairline on the card's top or bottom edge (#681): none under a lone match, in the
     /// Snippets and Quicklinks panels, and at every rest of six matches only the hairlines
     /// between the visible rows.

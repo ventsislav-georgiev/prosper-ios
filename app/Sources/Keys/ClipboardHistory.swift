@@ -352,6 +352,7 @@ class KeysPanel: UIView {
         let header = UIStackView(arrangedSubviews: [backButton, title, UIView()] + trailing)
         header.spacing = 6
         header.alignment = .center
+        header.maximumContentSizeCategory = .large   // #3314: 40 pt high; a larger glyph was cut
 
         table.backgroundColor = Style.surface
         table.hideEdgeEffects()
