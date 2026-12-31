@@ -62,7 +62,7 @@ final class VoiceCard: UIView {
     /// What `aim` last scrolled for, so a text the person scrolled stays where they left it.
     private var aimed: [String?] = []
 
-    static let hint = "Voice asks for work. It never approves anything."
+    static let hint = "Voice asks for work. It never approves anything. Its voice is chosen in Settings."
 
     init(voice: VoiceMode, onClose: @escaping () -> Void) {
         self.voice = voice

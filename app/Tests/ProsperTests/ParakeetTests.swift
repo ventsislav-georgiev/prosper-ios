@@ -971,6 +971,32 @@ extension ParakeetTests {
 
     private func pause(_ seconds: Double = 0.4) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
 
+    /// #3470: a voice's sample in Settings never takes the audio session from the mic.
+    func testNoVoiceSampleWhileTheMicIsOn() async {
+        let rig = VoiceRig(), sound = VoiceModeRig.Sound()
+        defer { rig.done() }
+        var log: [String] = []
+        sound.note = { [unowned rig] in log.append("\($0), mic \(rig.running ? "on" : "off")") }
+        let sample = VoiceSample(speaker: VoiceSpeaker(sound: sound), dictation: rig.service)
+        sample.pick("a", .english, in: .constant(""))
+        XCTAssertEqual(log, ["sound on, mic off"])
+        let id = UUID()
+        rig.service.start(id)
+        XCTAssertEqual(log, ["sound on, mic off", "sound off, mic off"], "the session is back before the mic takes it")
+        await until("listens") { rig.phase == .listening }
+        sample.pick("b", .english, in: .constant(""))
+        DarwinPings.post(.cancel)   // the keyboard's ✕
+        await until("over") { !rig.service.warm }
+        XCTAssertTrue(rig.service.micLive, "ready for the next")
+        sample.pick("c", .english, in: .constant(""))
+        XCTAssertEqual(log.count, 2)
+        rig.service.stop()
+        sample.pick("d", .english, in: .constant(""))
+        XCTAssertEqual(log.last, "sound on, mic off")
+        XCTAssertEqual(log.count, 3)
+        sample.stop()
+    }
+
     /// The pause rule alone: levels in tenths of a second, the live words, the time, the mode.
     func testVoicePauseRule() {
         func l(_ parts: (Double, Float)...) -> [Float] { parts.flatMap { [Float](repeating: $0.1, count: Int(($0.0 * 10).rounded())) } }

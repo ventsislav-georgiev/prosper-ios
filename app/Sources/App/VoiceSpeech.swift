@@ -368,6 +368,45 @@ final class VoiceSpeaker: ObservableObject {
     }
 }
 
+/// #3470: the voice and speed picked in Settings › Voice Mode. In the app's own defaults, as `voice.muted`:
+/// a voice's id belongs to one phone, and no keyboard needs it.
+enum VoiceChoice {
+    enum Speed: String, CaseIterable {
+        case slower, normal, faster, fastest
+        var name: String { rawValue.capitalized }
+        /// iOS's rate is not linear: these take about 0.85, 1, 1.2 and 1.4 times the speed of normal, measured.
+        var rate: Float {
+            switch self {
+            case .slower: 0.34
+            case .normal: AVSpeechUtteranceDefaultSpeechRate   // 0.5
+            case .faster: 0.54
+            case .fastest: 0.57
+            }
+        }
+    }
+
+    static let speedKey = "voice.speed"
+    /// Holds the voice's identifier; none or "" is Automatic.
+    static func key(_ language: VoiceText.Language) -> String { "voice.\(language.rawValue)" }
+
+    static func speed(_ defaults: UserDefaults) -> Speed { defaults.string(forKey: speedKey).flatMap(Speed.init(rawValue:)) ?? .normal }
+
+    static func fits(_ code: String, _ language: VoiceText.Language) -> Bool { code.hasPrefix(language == .bulgarian ? "bg" : "en") }
+
+    /// nil when none is picked, it is no longer on the phone, or it speaks another language.
+    static func picked(_ language: VoiceText.Language, _ defaults: UserDefaults) -> AVSpeechSynthesisVoice? {
+        guard let id = defaults.string(forKey: key(language)), !id.isEmpty,
+              let voice = AVSpeechSynthesisVoice(identifier: id), fits(voice.language, language) else { return nil }
+        return voice
+    }
+
+    /// The user's own English when that is what the phone speaks. Never another language's voice.
+    static func automatic(_ language: VoiceText.Language) -> AVSpeechSynthesisVoice? {
+        let codes = [AVSpeechSynthesisVoice.currentLanguageCode(), language == .bulgarian ? "bg-BG" : "en-US"]
+        return codes.lazy.filter { fits($0, language) }.compactMap { AVSpeechSynthesisVoice(language: $0) }.first { fits($0.language, language) }
+    }
+}
+
 /// #3330: iOS's own voice, in the app's audio session.
 @MainActor
 final class LiveVoice: NSObject, VoiceSound, AVSpeechSynthesizerDelegate {
@@ -376,21 +415,21 @@ final class LiveVoice: NSObject, VoiceSound, AVSpeechSynthesizerDelegate {
     var onEnded: ((Int) -> Void)?
     var onInterrupted: (() -> Void)?
     private let make: () -> AVSpeechSynthesizer
+    private let defaults: UserDefaults
     private lazy var synthesizer = fresh()
     /// Stopped, their last sentence not reported over yet.
     private var retired: [AVSpeechSynthesizer] = []
 
-    init(center: NotificationCenter = .default, make: @escaping () -> AVSpeechSynthesizer = { AVSpeechSynthesizer() }) {
+    init(center: NotificationCenter = .default, defaults: UserDefaults = .standard, make: @escaping () -> AVSpeechSynthesizer = { AVSpeechSynthesizer() }) {
         self.make = make
+        self.defaults = defaults
         super.init()
         center.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
     }
 
-    /// The user's own English when that is what the phone speaks. Never another language's voice.
+    /// #3470: read for each sentence (0.2 ms), so a change in Settings counts from the next one.
     private func voice(_ language: VoiceText.Language) -> AVSpeechSynthesisVoice? {
-        let prefix = language == .bulgarian ? "bg" : "en"
-        let codes = [AVSpeechSynthesisVoice.currentLanguageCode(), language == .bulgarian ? "bg-BG" : "en-US"]
-        return codes.lazy.filter { $0.hasPrefix(prefix) }.compactMap { AVSpeechSynthesisVoice(language: $0) }.first { $0.language.hasPrefix(prefix) }
+        VoiceChoice.picked(language, defaults) ?? VoiceChoice.automatic(language)
     }
 
     func hasVoice(_ language: VoiceText.Language) -> Bool { voice(language) != nil }
@@ -411,6 +450,7 @@ final class LiveVoice: NSObject, VoiceSound, AVSpeechSynthesizerDelegate {
         let utterance = Utterance(string: sentence)
         utterance.id = id
         utterance.voice = voice(language)
+        utterance.rate = VoiceChoice.speed(defaults).rate
         synthesizer.speak(utterance)
     }
 
