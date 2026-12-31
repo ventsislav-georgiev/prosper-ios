@@ -190,8 +190,6 @@ struct VoicePicker: View {
         List {
             Section {
                 row("", "Automatic", automatic, isPicked: picked == nil && (list.found != nil || choice.isEmpty))
-            } footer: {
-                if dictation.micLive { Text("The mic is on, so no sample is said. Stop the Mic, in Settings under Dictation, turns it off.") }
             }
             if let found = list.found {
                 ForEach(PhoneVoice.groups(found.voices, language), id: \.quality) { group in
@@ -201,6 +199,16 @@ struct VoicePicker: View {
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {   // #3487: seen wherever the list is scrolled to
+            if dictation.micLive {
+                Text("The mic is on, so no sample is said. Stop the Mic, in Settings under Dictation, turns it off.")
+                    .font(.footnote).foregroundStyle(Color.secondary)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)   // the list keeps its room
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .background(.bar)
             }
         }
         .onDisappear { sample.stop() }

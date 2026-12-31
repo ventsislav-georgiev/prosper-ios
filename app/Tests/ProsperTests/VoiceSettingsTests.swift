@@ -220,7 +220,7 @@ final class VoiceSettingsTests: XCTestCase {
             for (screen, view) in [("settings", AnyView(NavigationStack { Form { VoiceModeSettings(store: defaults, list: list) }.navigationTitle("Settings").navigationBarTitleDisplayMode(.inline) })),
                                    ("english", AnyView(NavigationStack { VoicePicker(title: "English Voice", language: .english, choice: .constant("ava"), list: list, sample: self.sample(VoiceModeRig.Sound())) })),
                                    ("bulgarian", AnyView(NavigationStack { VoicePicker(title: "Bulgarian Voice", language: .bulgarian, choice: .constant(""), list: list, sample: self.sample(VoiceModeRig.Sound())) })),
-                                   ("mic-on", AnyView(NavigationStack { VoicePicker(title: "Bulgarian Voice", language: .bulgarian, choice: .constant(""), list: list, sample: self.sample(VoiceModeRig.Sound()), dictation: busy) }))] {
+                                   ("mic-on", AnyView(NavigationStack { VoicePicker(title: "English Voice", language: .english, choice: .constant("ava"), list: list, sample: self.sample(VoiceModeRig.Sound()), dictation: busy) }))] {
                 let host = show(view, text: text)
                 try await Task.sleep(nanoseconds: 700_000_000)
                 let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true) }
