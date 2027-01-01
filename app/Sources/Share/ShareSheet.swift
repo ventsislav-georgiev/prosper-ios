@@ -29,7 +29,7 @@ final class ShareModel: ObservableObject {
     @Published var note: String?
     @Published var loading = false
     /// Settable for tests: the live list, as the app's session list dials it.
-    var list: (Machine) async throws -> [DchSession] = { try await connectFirstTransport($0.addresses).sessions }
+    var list: (Machine) async throws -> [DchSession] = { try await connectFirstTransport($0).sessions }
 
     init(machines: [Machine] = ShareInbox.machines(), target: ShareTarget? = nil) {
         self.machines = machines
@@ -65,7 +65,7 @@ final class ShareModel: ObservableObject {
             note = sessions.isEmpty ? "No sessions on \(m.name)." : nil
         } catch {
             sessions = []
-            note = TransportError.message(error, host: m.label)
+            note = (error as? TransportError)?.keyLine.map { $0 + " Open Prosper." } ?? TransportError.message(error, host: m.label)   // #2945
         }
     }
 

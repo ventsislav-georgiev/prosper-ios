@@ -604,7 +604,7 @@ struct PathCheck {
                     each: (_ mac: String, _ address: String, PathCheck) -> Void) async {
         for mac in machines {
             for address in mac.addresses {
-                let check = await ProsperTransport(host: address, port: port).checkPath(timeout: timeout)
+                let check = await ProsperTransport(host: address, port: port, mac: .unsaved).checkPath(timeout: timeout)
                 if Task.isCancelled { return }   // the page is gone
                 each(mac.label, address, check)
             }
@@ -683,7 +683,7 @@ private struct PathCheckSection: View {
             Button("Check Test Address") {
                 guard let (host, port) = PathCheck.testAddress(typed) else { refused = true; return }
                 start {
-                    let check = await ProsperTransport(host: host, port: port).checkPath()
+                    let check = await ProsperTransport(host: host, port: port, mac: .unsaved).checkPath()
                     if !Task.isCancelled { results.append(("Test address", "\(host):\(port)", check)) }
                 }
             }

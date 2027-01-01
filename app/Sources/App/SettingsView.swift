@@ -467,7 +467,7 @@ struct SettingsView: View {
         syncing = true
         defer { syncing = false }
         do {
-            let hit = try await connectFirstTransport(m.addresses)
+            let hit = try await connectFirstTransport(m)
             try await MacLibrary.sync(m, over: hit.transport, force: true)
             library = MacLibrary.sharedRoot().flatMap(MacLibrary.load)
             error = nil

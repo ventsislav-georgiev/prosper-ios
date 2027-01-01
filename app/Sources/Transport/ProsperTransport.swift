@@ -11,8 +11,11 @@ import OSLog
 /// address and re-checks the peer is on the tailnet, and `connect` refuses what does not
 /// go through Tailscale: a Mac's LAN address does not work (#2944).
 final class ProsperTransport: SessionTransport {
-    private let host: String
+    let host: String
     private let port: UInt16
+    /// #2945: the same frames inside TLS, for a Mac whose key is known.
+    private let securePort: UInt16
+    private let mac: KeyOwner
     /// #761: how long a 0x2d reply may take. Settable for tests.
     var sidekickDeadline: TimeInterval = 5
     /// #775: how long the watch stream may say nothing before it is dead; the Mac sends at least
@@ -24,9 +27,23 @@ final class ProsperTransport: SessionTransport {
     /// #3275: this device's addresses, read when a connection fails. Settable for tests.
     var interfaces: () -> TailnetPath.Interfaces = TailnetPath.interfaces
 
-    init(host: String, port: UInt16 = 8771) {
+    init(host: String, port: UInt16 = 8771, securePort: UInt16 = 8772, mac: KeyOwner) {
         self.host = host
         self.port = port
+        self.securePort = securePort
+        self.mac = mac
+    }
+
+    /// #2945: this one for what no person asked for: it sends nothing to a Mac whose key was forgotten.
+    var byItself: ProsperTransport {
+        guard case .mac(let id, _) = mac else { return self }
+        let t = ProsperTransport(host: host, port: port, securePort: securePort, mac: .mac(id, byItself: true))
+        t.sidekickDeadline = sidekickDeadline
+        t.watchSilence = watchSilence
+        t.replyDeadline = replyDeadline
+        t.interfaces = interfaces
+        t.tellTimes = tellTimes
+        return t
     }
 
     // Mirror of the server's DchFrame type bytes.
@@ -64,12 +81,19 @@ final class ProsperTransport: SessionTransport {
     /// server's `default: break` and never answers, so we return `nil` rather than
     /// block the connect path. wakeId may be absent (wake feature off / not configured).
     func machineInfo(timeout: TimeInterval = 2) async throws -> MachineInfo? {
-        let conn = try await connect()
-        defer { conn.cancel() }
+        let link = try await link()
+        defer { link.conn.cancel() }
+        return await hello(link, timeout: timeout)
+    }
+
+    /// #2945: the handshake on `link`, which stays open unless nothing answers. The reply says what was proved (`MachineInfo.key`).
+    func hello(_ link: MacLink, timeout: TimeInterval = 2) async -> MachineInfo? {
+        let conn = link.conn
         conn.send(content: FrameCodec.encode(F.machineInfo, Self.machineInfoRequest), completion: .contentProcessed { _ in })
         // Race the read against a timeout; legacy Macs simply never reply.
         let reply: (UInt8, Data)? = try? await withThrowingTaskGroup(of: (UInt8, Data)?.self) { group in
-            group.addTask { try await FrameCodec.readOne(from: conn) }
+            // Cancellable: the group waits for this read too, and one that is never answered would hold it for good.
+            group.addTask { try await withTaskCancellationHandler { try await FrameCodec.readOne(from: conn) } onCancel: { conn.cancel() } }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 return nil
@@ -79,7 +103,16 @@ final class ProsperTransport: SessionTransport {
             return first
         }
         guard let (type, payload) = reply, type == F.machineInfoResp else { return nil }
-        return Self.decodeMachineInfo(payload)
+        var info = Self.decodeMachineInfo(payload)
+        info?.key = link.key
+        return info
+    }
+
+    /// #2945: whether port 8772 here answers a handshake under the key with this hash. Only a whole answer counts.
+    func proves(_ hash: String, timeout: TimeInterval = 5) async -> Bool {
+        guard let conn = try? await open(hash, timeout: timeout) else { return false }
+        defer { conn.cancel() }
+        return await hello(MacLink(conn: conn, key: MacKey(hash: hash, state: .seen))) != nil
     }
 
     /// #779: the phone's protocol, so a server can refuse a newer client (Q1); Prosper ignores it.
@@ -98,7 +131,8 @@ final class ProsperTransport: SessionTransport {
                            hostname: text("hostname"),
                            wakeId: o["wakeId"] as? String,
                            ops: SessionVerb.offered(o["ops"]),
-                           server: text("server"), os: text("os"), name: text("name"), proto: proto)
+                           server: text("server"), os: text("os"), name: text("name"), proto: proto,
+                           tls: MacKey.hash(o["tls"]))
     }
 
     func listSessions() async throws -> [DchSession] {
@@ -789,11 +823,35 @@ final class ProsperTransport: SessionTransport {
         return tcp
     }
 
-    /// #2944: every connection to a Mac. One that does not go through Tailscale is closed here, before
-    /// any caller can send on it.
-    func connect(timeout: TimeInterval = 6) async throws -> NWConnection {
+    /// #2945: a connection and what it proved: nil for port 8771, else port 8772 with the key it showed (`hash`)
+    /// and whether a person confirmed that key (`state`). Its `ops` are `hello`'s.
+    struct MacLink {
         let conn: NWConnection
-        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout) } catch {
+        let key: MacKey?
+    }
+
+    func connect(timeout: TimeInterval = 6) async throws -> NWConnection { try await link(timeout: timeout).conn }
+
+    /// #2945: every connection to a Mac. The key is looked up now, not when this transport was made: an open
+    /// session keeps its transport for hours. A Mac with a key is never dialed on 8771.
+    func link(timeout: TimeInterval = 6) async throws -> MacLink {
+        let end = Date().addingTimeInterval(timeout)
+        var key = try mac.key()
+        while true {
+            let conn = try await open(key?.hash, timeout: max(0.05, end.timeIntervalSinceNow))
+            // Learned, forgotten or removed while it was dialed: this connection is not the right one any more.
+            let now: MacKey?
+            do { now = try mac.key() } catch { conn.cancel(); throw error }
+            if now?.hash == key?.hash { return MacLink(conn: conn, key: now) }
+            conn.cancel()
+            key = now
+        }
+    }
+
+    /// #2944: one that does not go through Tailscale is closed here, before any caller can send on it.
+    private func open(_ hash: String?, timeout: TimeInterval) async throws -> NWConnection {
+        let conn: NWConnection
+        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout, hash: hash) } catch {
             throw TailnetPath.unreached(error, host: host, interfaces: interfaces)
         }
         guard let refusal = Self.refusal(TailnetPath(conn)) else { return conn }
@@ -818,10 +876,12 @@ final class ProsperTransport: SessionTransport {
 
     /// #2944: without the Tailscale rule. For the Sign-in Trial's check alone, which shows what the rule says
     /// of a connection; anything else calls `connect`. `onWaiting` is told why it is not ready yet.
-    func connectUnguardedForSignInTrial(timeout: TimeInterval, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
+    /// #2945: with a `hash`, port 8772 under that key.
+    func connectUnguardedForSignInTrial(timeout: TimeInterval, hash: String? = nil, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
+        let check = hash.map(KeyCheck.init)
         let conn = NWConnection(host: NWEndpoint.Host(host),
-                                port: NWEndpoint.Port(rawValue: port)!,
-                                using: NWParameters(tls: nil, tcp: Self.tcpOptions()))
+                                port: NWEndpoint.Port(rawValue: check == nil ? port : securePort)!,
+                                using: NWParameters(tls: check?.options(), tcp: Self.tcpOptions()))
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let lock = NSLock()
             var resumed = false
@@ -838,6 +898,15 @@ final class ProsperTransport: SessionTransport {
                 return true
             }
             conn.stateUpdateHandler = { [weak conn] state in
+                // #2945: a refusal comes as `.waiting`, which for TLS no wait resolves.
+                switch state {
+                case .waiting(let e), .failed(let e):
+                    guard let why = check?.failure(e, at: self.host) else { break }
+                    if finish(.failure(why)) { Self.log.error("\(self.host, privacy: .public): port 8772: \(e, privacy: .public)") }
+                    conn?.cancel()
+                    return
+                default: break
+                }
                 switch state {
                 case .ready:         finish(.success(()))
                 case .failed(let e): finish(.failure(TransportError.hostUnreachable("\(e)")))
@@ -898,7 +967,7 @@ final class ProsperTransport: SessionTransport {
 
     /// A reset, or an EOF before the reply frame was whole.
     static func droppedBeforeReply(_ error: Error) -> Bool {
-        if case .posix(.ECONNRESET)? = error as? NWError { return true }
+        if let e = error as? NWError, e == .posix(.ECONNRESET) || KeyCheck.isClosed(e) { return true }
         if case .protocolError(let m)? = error as? TransportError { return m == FrameCodec.closedEarly }
         return false
     }
@@ -909,6 +978,58 @@ final class ProsperTransport: SessionTransport {
         let conn = try await connect()
         conn.send(content: FrameCodec.encode(type, payload), completion: .contentProcessed { _ in })
         return ProsperStream(conn: conn)
+    }
+}
+
+/// #2945: the key check of one connection to port 8772: TLS 1.3 alone, and the key's hash in place of name, dates and
+/// issuer. TLS itself proves that the other side holds the key. Nothing is sent before `.ready`.
+final class KeyCheck: @unchecked Sendable {
+    enum Verdict { case none, right, wrong }
+    private let hash: String
+    private let lock = NSLock()
+    private var said = Verdict.none
+    var verdict: Verdict { lock.withLock { said } }
+
+    init(hash: String) { self.hash = hash }
+
+    func options() -> NWProtocolTLS.Options {
+        let options = NWProtocolTLS.Options(), sec = options.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv13)
+        sec_protocol_options_set_max_tls_protocol_version(sec, .TLSv13)
+        // A resumed connection shows no certificate, so there would be nothing to check. No early data either, which
+        // needs a resumed one.
+        sec_protocol_options_set_tls_resumption_enabled(sec, false)
+        sec_protocol_options_set_tls_tickets_enabled(sec, false)
+        sec_protocol_options_set_peer_authentication_required(sec, true)
+        sec_protocol_options_set_verify_block(sec, { [self] _, trust, done in
+            let leaf = (SecTrustCopyCertificateChain(sec_trust_copy_ref(trust).takeRetainedValue()) as? [SecCertificate])?.first
+            let right = judge(leaf.flatMap(SecCertificateCopyKey))
+            done(right)
+        }, DispatchQueue(label: "prosper.key"))
+        return options
+    }
+
+    func judge(_ key: SecKey?) -> Bool {
+        let right = key.flatMap(MacKey.hash(of:)) == hash
+        lock.withLock { said = right ? .right : .wrong }
+        return right
+    }
+
+    /// What an attempt that stopped with `e` means; nil: it may still get there, as on 8771.
+    func failure(_ e: NWError, at address: String) -> TransportError? {
+        let verdict = verdict
+        if verdict == .wrong { return .wrongKey(address) }
+        if e == .posix(.ECONNREFUSED) { return .noSecureAnswer }
+        // The Mac turns a device away before the handshake, and a link can drop in it: as on 8771, no answer.
+        if e == .posix(.ECONNRESET) || Self.isClosed(e) { return .hostUnreachable("closed in the TLS handshake") }
+        guard case .tls = e else { return nil }
+        // The right certificate without its key is somebody else's, too.
+        return verdict == .right ? .wrongKey(address) : .noSecureAnswer
+    }
+
+    static func isClosed(_ e: NWError) -> Bool {
+        guard case .tls(let status) = e else { return false }
+        return [errSSLClosedGraceful, errSSLClosedAbort, errSSLClosedNoNotify].contains(status)
     }
 }
 
@@ -1193,7 +1314,11 @@ struct TailnetPath {
     /// #3275: what to throw for `error`, which an attempt to reach `host` ended with. With Tailscale off every
     /// address says nothing, as a Mac asleep does, so `hostUnreachable` is then `notTailscale`.
     static func unreached(_ error: Error, host: String, interfaces: () -> Interfaces) -> Error {
-        guard case TransportError.hostUnreachable = error else { return error }
+        // #2945: with Tailscale off a Tailscale address is anyone's, so what answered there says nothing of the Mac.
+        switch error {
+        case TransportError.hostUnreachable, TransportError.noSecureAnswer, TransportError.wrongKey: break
+        default: return error
+        }
         #if targetEnvironment(simulator)
         if ProsperTransport.allowsLoopback, ["127.0.0.1", "::1", "localhost"].contains(host) { return error }
         #endif

@@ -1,6 +1,8 @@
+import CryptoKit
 import Combine   // MachineStore's @Published; no SwiftUI, so the keyboards don't link it (#735)
 import Foundation
 import OSLog
+import Security
 
 /// Identity reported by a Mac over the `0x08`/`0x18` handshake (PLAN §2a). Non-secret:
 /// `wakeId` is only *actionable* with the owner's session (the server re-derives the
@@ -16,6 +18,10 @@ struct MachineInfo {
     var os: String? = nil       // "macOS 27.0", "Linux 6.8"
     var name: String? = nil     // the host's display name
     var proto: String? = nil    // "<major>.<minor>"; nil is 1.0
+    var tls: String? = nil      // #2945: the hash of the key it offers on port 8772; only a claim until `proves`
+    /// #2945: the key proved by the connection this reply came on, with its state; nil: it came on port 8771.
+    /// `ops` are that connection's: a word a Mac lists on 8772 alone is here only with a key.
+    var key: MacKey? = nil
 
     /// #779: the newest protocol major this app speaks; a host on a newer one is refused.
     static let protoMajor = 1
@@ -60,6 +66,9 @@ struct Machine: Codable, Identifiable, Equatable {
     var os: String?
     var hostName: String?   // the host's `name`, else its `hostname`
     var proto: String?
+    /// #2945: the key it proves itself with; nil before one, or from an older Prosper.
+    var keys: MacKeys?
+    var key: MacKey? { keys?.key }
 
     /// #779: what the Machines screen and the session list call it: the name the user gave it
     /// (#628), or the host's own name when they gave none (blank, or an address: migrated ones).
@@ -88,7 +97,7 @@ struct Machine: Codable, Identifiable, Equatable {
 final class MachineStore: ObservableObject {
     @Published var machines: [Machine] { didSet { persist() } }
 
-    private let key = "machines.v1"
+    private let key = SavedMacs.appKey
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -129,6 +138,111 @@ final class MachineStore: ObservableObject {
         guard let i = machines.firstIndex(where: { $0.id == id }) else { return }
         body(&machines[i])
     }
+
+    /// #2945: the key a Mac without one offered in `info`, kept once a connection to port 8772 of the same address
+    /// showed that very key. True: kept now. A closed or blocked port changes nothing.
+    func learn(_ info: MachineInfo, over t: ProsperTransport, for id: UUID) async -> Bool {
+        // Asked again after the wait: the addresses may have been edited, or another learning was first.
+        func due() -> Bool {
+            machines.contains { $0.id == id && $0.key == nil && ($0.addresses.isEmpty ? [$0.name] : $0.addresses).contains(t.host) }
+        }
+        guard let hash = info.tls, due(), await t.proves(hash), due() else { return false }
+        update(id) { $0.learned(hash) }
+        return true
+    }
+}
+
+/// #2945: the public key a Mac proves itself with on port 8772, kept as its hash. No secret.
+struct MacKey: Codable, Equatable {
+    /// `seen`: learned by itself. `confirmed`: a person compared it at the Mac.
+    enum State: String, Codable {
+        case seen, confirmed
+        /// An unknown state is the weaker one: failing here would lose the whole list of Macs.
+        init(from decoder: Decoder) throws {
+            self = (try? decoder.singleValueContainer().decode(String.self)).flatMap(State.init(rawValue:)) ?? .seen
+        }
+    }
+    var hash: String
+    var state: State
+
+    /// `tls` of a 0x18: 43 characters of base64url; anything else is missing.
+    static func hash(_ sent: Any?) -> String? {
+        guard let s = sent as? String, s.utf8.count == 43, s.utf8.allSatisfy({ c in
+            (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c) || c == 45 || c == 95
+        }) else { return nil }
+        return s
+    }
+
+    /// SHA-256 over the 65 bytes of the uncompressed P-256 point, base64url without "="; nil for any other key.
+    static func hash(of key: SecKey) -> String? {
+        guard let point = SecKeyCopyExternalRepresentation(key, nil) as Data?, point.count == 65, point.first == 4 else { return nil }
+        return Data(SHA256.hash(data: point)).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// #2945: a Mac's key and what became of the last one.
+struct MacKeys: Codable, Equatable {
+    var key: MacKey?
+    /// The key a person forgot: coming back it gets its old state, for it is proven.
+    var forgotten: MacKey?
+    /// Since Forget: nothing goes to it by itself until a key is seen again or the person turns it on.
+    var held: Bool?
+    /// Another key came after Forget; until the person has read so.
+    var isNew: Bool?
+}
+
+extension Machine {
+    mutating func learned(_ hash: String) {
+        guard key == nil else { return }
+        let old = keys?.forgotten
+        keys = old?.hash == hash ? MacKeys(key: old) : MacKeys(key: MacKey(hash: hash, state: .seen), isNew: old == nil ? nil : true)
+    }
+
+    mutating func forgetKey() {
+        guard let key else { return }
+        keys = MacKeys(forgotten: key, held: true)
+    }
+
+    /// An edited copy in place of this one: the key may have been learned while it was edited.
+    mutating func edit(_ draft: Machine) {
+        let keys = keys
+        self = draft
+        self.keys = keys
+    }
+}
+
+/// #2945: the saved Macs as this program sees them, read at each connect: the app its own list, an extension the
+/// App Group's copy of it (`ShareInbox.save`).
+enum SavedMacs {
+    static let appKey = "machines.v1", sharedKey = "share.machines", group = "group.eu.illegible.prosperios"
+
+    static func data(inExtension: Bool, app: UserDefaults? = .standard, shared: UserDefaults? = UserDefaults(suiteName: group)) -> Data? {
+        inExtension ? shared?.data(forKey: sharedKey) : app?.data(forKey: appKey)
+    }
+
+    /// Settable for tests.
+    static var read: () -> Data? = { data(inExtension: Bundle.main.bundlePath.hasSuffix(".appex")) }
+
+    static func find(_ id: UUID) -> Machine? {
+        read().flatMap { try? JSONDecoder().decode([Machine].self, from: $0) }?.first { $0.id == id }
+    }
+}
+
+/// #2945: whose key a transport asks for at each connect. No default: a caller that forgot its Mac would stay plain.
+enum KeyOwner {
+    /// Not a saved Mac: port 8771, as before.
+    case unsaved
+    /// `byItself`: no person asked for it (a sync, a keyboard), so a Mac whose key was forgotten gets nothing.
+    case mac(UUID, byItself: Bool = false)
+
+    /// nil: port 8771.
+    func key() throws -> MacKey? {
+        guard case .mac(let id, let byItself) = self else { return nil }
+        guard let m = SavedMacs.find(id) else { throw TransportError.macRemoved }
+        if m.key == nil, byItself, m.keys?.held == true { throw TransportError.keyForgotten }
+        return m.key
+    }
 }
 
 /// Per-address deadline when walking a machine's addresses. A Mac that is asleep, off
@@ -161,7 +275,7 @@ func isCancellation(_ error: Error) -> Bool {
 /// Try `addresses` in priority order, each with its own `timeout`; the first to answer
 /// wins (PLAN §3). `onTry` fires with each address as it is dialed, so the caller can
 /// show which one is being attempted. Throws the last error when every address fails,
-/// but `notTailscale` over a later `hostUnreachable`.
+/// but `notTailscale` and `noSecureAnswer` over a later `hostUnreachable`, and `wrongKey` over all three.
 ///
 /// `probe` decides what "connected" means and is what the tests substitute; the shipping
 /// callers use `connectFirstTransport`, which probes with a real round-trip.
@@ -187,6 +301,9 @@ func connectFirst<T>(_ addresses: [String], timeout: TimeInterval = addressAttem
                 .error("\(addr, privacy: .public) failed: \(error, privacy: .public)")   // #801: the UI shows only the label
             // #2944: a later address that says nothing does not hide that Tailscale is off.
             if case TransportError.notTailscale = lastError, case TransportError.hostUnreachable = error { continue }
+            // #2945: nor that something answered which is not the Mac, or not with its key.
+            if case TransportError.wrongKey = lastError, (error as? TransportError)?.isDown == true { continue }
+            if case TransportError.noSecureAnswer = lastError, case TransportError.hostUnreachable = error { continue }
             lastError = error
         }
     }
@@ -196,11 +313,11 @@ func connectFirst<T>(_ addresses: [String], timeout: TimeInterval = addressAttem
 /// Walk a machine's addresses and return the transport that answered, the address it
 /// answered on, and the session list that proved it — a full round-trip, so nothing
 /// downstream has to re-prove reachability.
-func connectFirstTransport(_ addresses: [String], timeout: TimeInterval = addressAttemptTimeout,
+func connectFirstTransport(_ mac: Machine, timeout: TimeInterval = addressAttemptTimeout,
                            onTry: @escaping @MainActor (String) -> Void = { _ in })
     async throws -> (transport: ProsperTransport, address: String, sessions: [DchSession]) {
-    let ((t, sessions), addr) = try await connectFirst(addresses, timeout: timeout, onTry: onTry) { addr in
-        let t = ProsperTransport(host: addr)
+    let ((t, sessions), addr) = try await connectFirst(mac.addresses, timeout: timeout, onTry: onTry) { addr in
+        let t = ProsperTransport(host: addr, mac: .mac(mac.id))
         return (t, try await t.listSessions())
     }
     return (t, addr, sessions)

@@ -727,7 +727,7 @@ final class SuggestionBar: UIView {
     /// don't set one. Its tile shows with a Mac in it, its list fetched or not, and Full Access.
     var commandStore: CommandStore?
     /// How the panel and a run reach the cached Mac's addresses (#735); the tests' never dial one.
-    var reach: ([String]) -> () async throws -> (SessionTransport, [MacCommand]) = CommandsSession.reach
+    var reach: (Machine) -> () async throws -> (SessionTransport, [MacCommand]) = CommandsSession.reach
     /// The panel over the keys while open: the history's (`showClips`), the snippets' or the
     /// quicklinks'.
     private(set) var panel: KeysPanel?
@@ -1199,7 +1199,7 @@ final class SuggestionBar: UIView {
         let store = on && suggestions.pasteboard() != nil ? commandStore : nil
         let list = store.flatMap { s in
             s.load().map { cached -> CommandPanel in
-                let session = CommandsSession(cached: cached, store: s, reach: reach(cached.machine.addresses))
+                let session = CommandsSession(cached: cached, store: s, reach: reach(cached.machine))
                 session.refresh()
                 return CommandPanel(session: session, recent: s.recent)
             }

@@ -560,6 +560,14 @@ enum TransportError: Error, LocalizedError {
     case hostUnreachable(String)
     /// #2944: something answered, but not through Tailscale. It was sent nothing.
     case notTailscale(TailnetPath.Refusal)
+    /// #2945: what answered at this address on port 8772 could not prove the saved key. It was sent nothing.
+    case wrongKey(String)
+    /// #2945: the address answers, but not on port 8772, or not in TLS 1.3.
+    case noSecureAnswer
+    /// #2945: the Mac is not in the saved list any more: nothing is sent.
+    case macRemoved
+    /// #2945: the Mac's key was forgotten, and no person asked for this: nothing is sent.
+    case keyForgotten
     case rejected(String)
     case protocolError(String)
     /// #590: the server's error 0x13 message, written to be shown as is.
@@ -579,7 +587,7 @@ enum TransportError: Error, LocalizedError {
     /// #2944: the host was not reached; the next address or a later try may reach it.
     var isDown: Bool {
         switch self {
-        case .hostUnreachable, .notTailscale: return true
+        case .hostUnreachable, .notTailscale, .wrongKey, .noSecureAnswer: return true
         default: return false
         }
     }
@@ -589,6 +597,8 @@ enum TransportError: Error, LocalizedError {
         case .notConnected:            return "Not connected."
         case .hostUnreachable:         return Self.unreachable("this host")
         case .notTailscale(let why):   return Self.notTailscale(why, "this host")
+        case .wrongKey, .noSecureAnswer: return Self.message(self, host: "this Mac")
+        case .macRemoved, .keyForgotten: return keyLine
         case .rejected(let r):         return "Connection rejected: \(r)"
         case .protocolError(let m):    return "Protocol error: \(m)"
         case .server(let m):           return m
@@ -621,6 +631,33 @@ enum TransportError: Error, LocalizedError {
     static func message(_ error: Error, host label: String) -> String {
         if case TransportError.hostUnreachable = error { return unreachable(label) }
         if case TransportError.notTailscale(let why) = error { return notTailscale(why, label) }
+        if let card = keyCard(error, host: label) { return ([card.title + "."] + card.text).joined(separator: " ") }
         return error.localizedDescription
+    }
+
+    /// #2945: the session list's card for a Mac that did not prove its key, a paragraph each.
+    static func keyCard(_ error: Error, host label: String) -> (title: String, text: [String])? {
+        switch error {
+        case TransportError.wrongKey(let address):
+            return ("This is not the Mac you paired",
+                    ["Something answered at \(address), but it could not prove that it is “\(label)”. Nothing was sent to it.",
+                     "Most likely the Mac was erased or replaced, or this address now belongs to another machine. It could also be someone posing as your Mac.",
+                     "Check in the Tailscale app which machine has this address."])
+        case TransportError.noSecureAnswer:
+            return ("“\(label)” did not answer securely",
+                    ["Prosper may not be running there, only dch, or it is an older version. This iPhone no longer connects to it without its key."])
+        default: return nil
+        }
+    }
+
+    /// #2945: one short line for the keyboards, the share sheet and a session's status; nil for every other error.
+    var keyLine: String? {
+        switch self {
+        case .wrongKey:       return "This Mac's key doesn't match."
+        case .noSecureAnswer: return "This Mac did not answer securely."
+        case .macRemoved:     return "This Mac is no longer saved in Prosper."
+        case .keyForgotten:   return "This Mac's key was forgotten."
+        default:              return nil
+        }
     }
 }

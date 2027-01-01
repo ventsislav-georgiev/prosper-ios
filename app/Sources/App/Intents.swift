@@ -22,7 +22,7 @@ struct SessionEntity: AppEntity {
 
 struct SessionQuery: EntityQuery {
     /// Settable for tests: the live list, as the app's session list dials it.
-    static var list: (Machine) async throws -> [DchSession] = { try await connectFirstTransport($0.addresses).sessions }
+    static var list: (Machine) async throws -> [DchSession] = { try await connectFirstTransport($0).sessions }
 
     /// From the ids alone, no dialing: a shortcut runs with the Mac asleep too.
     func entities(for identifiers: [String]) async throws -> [SessionEntity] {

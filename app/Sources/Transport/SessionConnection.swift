@@ -509,6 +509,7 @@ final class SessionConnection: ObservableObject {
     /// user closes or the policy is exhausted.
     private func runLoop() async {
         var attempt = 0
+        var why: String?   // #2945: the last attempt's, when it was the Mac's key
         while !userClosed {
             if paused { await withCheckedContinuation { unpause = $0 }; continue }
             do {
@@ -562,6 +563,7 @@ final class SessionConnection: ObservableObject {
                 if userClosed { return }
                 if detached { continue }
             } catch {
+                why = (error as? TransportError)?.keyLine
                 stream = nil
                 live = false
                 if userClosed { return }
@@ -570,7 +572,7 @@ final class SessionConnection: ObservableObject {
             // Reconnect path.
             attempt += 1
             if attempt > backoff.maxAttempts {
-                state = .failed("Couldn't reconnect to \(session.title).")
+                state = .failed("Couldn't reconnect to \(session.title)." + (why.map { " " + $0 } ?? ""))
                 clearOutbox()
                 clearNotice(force: true)
                 return

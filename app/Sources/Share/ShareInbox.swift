@@ -28,7 +28,7 @@ enum ShareInbox {
     static var defaults: () -> UserDefaults? = { UserDefaults(suiteName: group) }
     static var dir: () -> URL? = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) }
 
-    private static let machinesKey = "share.machines", lastKey = "share.last", file = "share.plist"
+    private static let machinesKey = SavedMacs.sharedKey, lastKey = "share.last", file = "share.plist"
 
     /// The app's saved Macs, mirrored for the extension: `MachineStore` keeps them in the
     /// app's own defaults. A removed Mac's sessions are no longer suggested.

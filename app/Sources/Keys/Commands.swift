@@ -183,8 +183,9 @@ extension CommandsSession {
     /// #735: the keyboard's way to the cached Mac: its addresses in order, each 5 s to answer the
     /// list (0x28, the probe, as `connectFirstTransport`'s is the session list, which the keyboard
     /// never asks for). None answering is "Mac not reachable"; a refusal ("commands are off") as said.
-    nonisolated static func reach(_ addresses: [String]) -> () async throws -> (SessionTransport, [MacCommand]) {
-        reach(addresses) { ProsperTransport(host: $0) }
+    /// #2945: its key is looked up by its id, never taken from the cache.
+    nonisolated static func reach(_ mac: Machine) -> () async throws -> (SessionTransport, [MacCommand]) {
+        reach(mac.addresses) { ProsperTransport(host: $0, mac: .mac(mac.id, byItself: true)) }
     }
 
     /// #827: `dial` makes each address's transport; the tests' is a loopback port.
@@ -200,6 +201,8 @@ extension CommandsSession {
                 throw TransportError.server("Mac not reachable")
             } catch TransportError.notTailscale(let why) {   // #2944
                 throw TransportError.server(why.short)
+            } catch let e as TransportError {   // #2945
+                throw e.keyLine.map { TransportError.server($0 + " Open Prosper.") } ?? e
             }
         }
     }
@@ -227,13 +230,20 @@ final class CommandStore {
 
     func load() -> Cache? { try? JSONDecoder().decode(Cache.self, from: Data(contentsOf: cacheURL)) }
 
-    func save(_ cache: Cache) { write(cache, to: cacheURL) }
+    /// #2945: without the Mac's key: a copy here could be out of date.
+    func save(_ cache: Cache) {
+        var cache = cache
+        cache.machine.keys = nil
+        write(cache, to: cacheURL)
+    }
 
     /// The app on a Mac (`SessionListView.handshake`): its list kept for the same Mac, none for another,
     /// so the menu's tile shows from the first connect and the panel fetches the list.
     func connected(_ machine: Machine) {
         let old = load()
-        guard old?.machine != machine else { return }
+        var bare = machine
+        bare.keys = nil
+        guard old?.machine != bare else { return }
         save(.init(machine: machine, commands: old?.machine.id == machine.id ? old?.commands ?? [] : []))
     }
 

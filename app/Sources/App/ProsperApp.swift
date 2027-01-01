@@ -208,10 +208,11 @@ struct HomeView: View {
                 // @State — its transport (so the new machine's row dialed the OLD Mac), its
                 // half-finished `trying` address, and its leftover error text. A new tap is
                 // a fresh list too, so its session opens even if an earlier tap opened it.
-                SessionListView(transport: ProsperTransport(host: m.addresses.first ?? m.name),
+                SessionListView(transport: ProsperTransport(host: m.addresses.first ?? m.name, mac: .mac(m.id)),
                                 title: m.label, machine: m, store: store, account: account,
                                 onChangeMachine: { path.append(Route.connect) }, openSession: open)
                     .id(Route.sessions(ref, open: open, tap: tap))
+                    .modifier(NewKeyAlert(store: store, id: id))   // #2945
             } else {
                 ConnectScreen(store: store) { r in go(.sessions(r)) }
             }
@@ -303,6 +304,7 @@ struct MachineEditor: View {
     @State var draft: Machine
     @Environment(\.dismiss) private var dismiss
     @State private var editMode: EditMode = .active   // keep .onMove handles visible
+    @State private var forgetting = false
 
     private var isNew: Bool { !store.machines.contains { $0.id == draft.id } }
 
@@ -325,7 +327,9 @@ struct MachineEditor: View {
                     Button { draft.addresses.append("") } label: { Label("Add address", systemImage: "plus") }
                 } header: { Text("Addresses (drag to set priority)") }
                 footer: { Text("Tried top-to-bottom; the first that connects wins.") }
+                if !isNew { KeySection(store: store, id: draft.id) { forgetting = true } }   // #2945
             }
+            .navigationDestination(isPresented: $forgetting) { ForgetKeyPage(store: store, id: draft.id) }
             .environment(\.editMode, $editMode)
             .navigationTitle(isNew ? "Add machine" : "Edit machine")
             .navigationBarTitleDisplayMode(.inline)
@@ -346,7 +350,7 @@ struct MachineEditor: View {
         var m = draft
         m.name = m.name.trimmingCharacters(in: .whitespaces)
         m.addresses = m.addresses.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if isNew { store.add(m) } else { store.update(m.id) { $0 = m } }
+        if isNew { store.add(m) } else { store.update(m.id) { $0.edit(m) } }
         dismiss()
     }
 }
@@ -401,6 +405,7 @@ struct SessionListView: View {
     }
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.dismiss) private var dismiss
 
     // Live store snapshot so the badge tracks cachedWake after handshake (the `machine`
     // prop is a stale value-type copy captured at navigation time).
@@ -472,7 +477,9 @@ struct SessionListView: View {
                 }
             }
             // Host unreachable + a real machine → the Wake gating/waking card.
-            if let e = unreachable, let m = machine, Self.offersWake(e, server: liveMachine?.server) {
+            if let e = unreachable, let card = TransportError.keyCard(e, host: title) {
+                keyCard(e, card)
+            } else if let e = unreachable, let m = machine, Self.offersWake(e, server: liveMachine?.server) {
                 Section {
                     WakeFailedView(machine: m, message: TransportError.message(e, host: title), account: account, machines: store) { t, _ in
                         transport = t
@@ -612,6 +619,13 @@ struct SessionListView: View {
             let groups = ops.contains(.createGroup) ? DchSession.groups(groupsData, sidekick: sidekickPattern) : nil
             NewSessionForm(host: title, transport: transport, sessions: sessions.map(\.name), groups: groups,
                            group: groups == nil ? nil : NewSessionForm.preselected(grouped, tab: chosenTab)) { created = $0 }
+        }
+    }
+
+    /// #2945: in the sessions' place when the Mac did not prove its key.
+    private func keyCard(_ e: TransportError, _ card: (title: String, text: [String])) -> some View {
+        KeyCard(card: card, close: { dismiss() }) {
+            if case .noSecureAnswer = e { Button("Try Again") { Task { await refresh() } } }
         }
     }
 
@@ -946,10 +960,10 @@ struct SessionListView: View {
     /// screen was built with: that one is a snapshot, so a single-address machine kept
     /// talking to whatever host the snapshot named after the addresses were edited.
     private func listWalkingAddresses() async throws -> [DchSession] {
-        guard let addresses = (liveMachine ?? machine)?.addresses, !addresses.isEmpty else {
+        guard let mac = liveMachine ?? machine, !mac.addresses.isEmpty else {
             return try await transport.listSessions()      // the demo has no addresses
         }
-        let hit = try await connectFirstTransport(addresses) { trying = $0 }
+        let hit = try await connectFirstTransport(mac) { trying = $0 }
         transport = hit.transport
         return hit.sessions
     }
@@ -965,6 +979,27 @@ struct SessionListView: View {
         // #779: a newer protocol: nothing more goes to this host, the syncs below included.
         guard MachineInfo.supports(info.proto) else { return refuse() }
         ops = info.ops
+        offerSyncs(info, over: t)
+        // #2945: its key, if it offers one and none is known. Its own task: a blocked port never holds the list. What
+        // waited for a key goes now.
+        let held = liveMachine?.keys?.held == true
+        Task { if await store.learn(info, over: t, for: m.id), held { offerSyncs(info, over: t) } }
+        if let session = account.session, let wakeId = info.wakeId {
+            let meta = await WakeClient(session: session).meta(wakeId: wakeId)
+            store.update(m.id) { mm in
+                switch meta {
+                case .enabled(let batt, _): mm.cachedWake = WakeInfo(enabled: true, intervalAC: nil, intervalBatt: batt)
+                case .disabled:          mm.cachedWake = WakeInfo(enabled: false, intervalAC: nil, intervalBatt: nil)
+                case .unknown:           break
+                }
+            }
+        }
+    }
+
+    /// What goes by itself once a Mac answered. #2945: `byItself`, so nothing goes while its key is forgotten.
+    private func offerSyncs(_ info: MachineInfo, over live: ProsperTransport) {
+        guard let m = machine else { return }
+        let t = live.byItself
         // #614: the Mac's snippets and quicklinks, for the keyboards and the terminal bar; not
         // on the Mac, which has them already. Its own task: a slow reply never holds the list.
         #if !targetEnvironment(macCatalyst)
@@ -977,16 +1012,6 @@ struct SessionListView: View {
         SnippetPush.offer(info.ops, over: t, machine: m.id.uuidString)   // #730: the phone's snippets, if it lists snippets_put
         #endif
         SidekickSync.offer(info.ops, over: t)   // #761: the sidekick pattern, if it lists sidekick
-        if let session = account.session, let wakeId = info.wakeId {
-            let meta = await WakeClient(session: session).meta(wakeId: wakeId)
-            store.update(m.id) { mm in
-                switch meta {
-                case .enabled(let batt, _): mm.cachedWake = WakeInfo(enabled: true, intervalAC: nil, intervalBatt: batt)
-                case .disabled:          mm.cachedWake = WakeInfo(enabled: false, intervalAC: nil, intervalBatt: nil)
-                case .unknown:           break
-                }
-            }
-        }
     }
 }
 

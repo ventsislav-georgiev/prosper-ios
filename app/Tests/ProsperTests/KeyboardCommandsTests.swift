@@ -351,7 +351,7 @@ final class KeyboardCommandsTests: XCTestCase {
     /// An unreachable Mac, and the Mac's refusals, in red under the row; neither goes into Recent.
     func testErrorsShowInline() async throws {
         do {
-            _ = try await CommandsSession.reach([])()   // no address: nothing dialed
+            _ = try await CommandsSession.reach(Machine(name: "Studio", addresses: []))()   // no address: nothing dialed
             XCTFail("reached nothing")
         } catch {
             XCTAssertEqual(error.localizedDescription, "Mac not reachable")

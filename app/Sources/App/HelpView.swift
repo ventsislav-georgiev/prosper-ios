@@ -27,6 +27,15 @@ struct HelpView: View {
                           "Sessions keep running on the host. Lose signal and it silently reconnects right where you left off.")
                 } header: { Text("How it works") }
 
+                Section {   // #2945
+                    label("key", "A Mac proves who it is",
+                          "Prosper on a Mac has a key of its own. This device learns it on the first connection, and from then on talks to that Mac only when it proves the same key, encrypted on top of Tailscale. dch serve has no key.")
+                    label("exclamationmark.shield", "“This is not the Mac you paired”",
+                          "Something else answered at the Mac's address, or the Mac has another key: it was erased or replaced, or someone made a new key on it. Nothing was sent. Check in the Tailscale app which machine has the address.")
+                    label("arrow.counterclockwise", "Forget This Mac's Key",
+                          "On the Machines screen, tap Edit on the Mac, then Forget This Mac's Key. Do it only when you know why the key changed. The Mac's next key is then learned anew.")
+                } header: { Text("The Mac's key") }
+
                 Section {
                     step(1, "Install Prosper on your Mac and enable Remote Terminal, or run dch serve on a Mac or Linux machine.")
                     step(2, "Install Tailscale on both the host and this device, signed into the same account.")

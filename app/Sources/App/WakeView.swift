@@ -249,11 +249,11 @@ struct WakeFailedView: View {
     /// even after timeout UI shows (a late wake is still a win).
     private func startWaiting() {
         waitTask?.cancel()
-        let addresses = machine.addresses
+        let machine = machine
         let dl = deadline
         waitTask = Task {
             while !Task.isCancelled, let dl {
-                if let hit = try? await connectFirstTransport(addresses) {
+                if let hit = try? await connectFirstTransport(machine) {
                     onConnected(hit.transport, hit.address)
                     return
                 }

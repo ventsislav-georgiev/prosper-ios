@@ -32,7 +32,7 @@ final class IntentsTests: XCTestCase {
         ShareInbox.dir = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ShareInbox.group) }
         ShareInbox.defaults = { UserDefaults(suiteName: ShareInbox.group) }
         SessionsSnapshot.dir = { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SessionsSnapshot.group) }
-        SessionQuery.list = { try await connectFirstTransport($0.addresses).sessions }
+        SessionQuery.list = { try await connectFirstTransport($0).sessions }
         ShareInbox.pending = nil
         IntentLink.open = { IntentLink.shared.url = $0 }
         super.tearDown()

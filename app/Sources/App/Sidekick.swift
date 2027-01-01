@@ -272,7 +272,7 @@ enum SidekickSync {
     static func offer(_ ops: Set<SessionVerb>, over t: SessionTransport) {
         grouped = ops.contains(.groups)
         if !grouped { defaults.removeObject(forKey: groupsKey) }
-        mac = grouped || ops.contains(.sidekick) ? t : nil
+        mac = grouped || ops.contains(.sidekick) ? (t as? ProsperTransport)?.byItself ?? t : nil   // #2945
         watched = ops.contains(.watch)
         _ = foreground
         if !streamed { kick() }

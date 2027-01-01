@@ -73,9 +73,11 @@ enum ClipboardPush {
         return ClipboardUpload(id: clip.id, date: clip.date, data: data, mime: mime, live: live)
     }
 
-    /// The upload to the first of `addresses` that takes it. Settable for tests.
-    static var send: ([String], ClipboardUpload) async throws -> ClipboardSent = { addresses, item in
-        try await connectFirst(addresses) { try await ProsperTransport(host: $0).clipboardUpload(item) }.0
+    /// The upload to the first of the Mac's addresses that takes it. #2945: its key is looked up by its id, and a Mac
+    /// removed from the list gets nothing. Settable for tests.
+    static var send: (Mac, ClipboardUpload) async throws -> ClipboardSent = { mac, item in
+        guard let id = UUID(uuidString: mac.id) else { throw TransportError.macRemoved }
+        return try await connectFirst(mac.addresses) { try await ProsperTransport(host: $0, mac: .mac(id, byItself: true)).clipboardUpload(item) }.0
     }
 
     /// The keyboard kept `clip` (`ClipboardHistory.kept`): up to the Mac, if every gate is open.
@@ -86,7 +88,7 @@ enum ClipboardPush {
               !state(mac.id, defaults).sent.contains(clip.id),
               let item = upload(clip, history: history, live: now.timeIntervalSince(clip.date) <= liveAge) else { return }
         do {
-            let ids = done(try await send(mac.addresses, item))
+            let ids = done(try await send(mac, item))
             guard !ids.isEmpty else { return }
             var s = state(mac.id, defaults)
             s.sent += ids

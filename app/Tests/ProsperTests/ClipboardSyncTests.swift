@@ -365,8 +365,8 @@ final class ClipboardSyncTests: XCTestCase {
     private func keyboardMac(_ fake: ClipFake) -> () -> Void {
         defaults.set(try? JSONEncoder().encode(ClipboardPush.Mac(id: machine, addresses: ["127.0.0.1:18771"])), forKey: ClipboardPush.macKey)
         let saved = ClipboardPush.send
-        ClipboardPush.send = { addresses, item in
-            XCTAssertEqual(addresses, ["127.0.0.1:18771"])
+        ClipboardPush.send = { mac, item in
+            XCTAssertEqual(mac.addresses, ["127.0.0.1:18771"])
             return try await fake.clipboardUpload(item)
         }
         return { ClipboardPush.send = saved }
