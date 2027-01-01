@@ -20,7 +20,7 @@ final class SignInMemoryRecord: SignInRecordBox {
 }
 
 /// #3586: a made-up world: Macs that answer when the test says so, a clock that only the test moves, and an iOS that counts.
-@MainActor private final class World: SignInAsking {
+@MainActor final class SignInWorld: SignInAsking {
     final class Call {
         let word: String, mac: UUID?, fields: [String: Any]
         private var reply: CheckedContinuation<(type: UInt8, payload: Data), any Error>?
@@ -44,9 +44,9 @@ final class SignInMemoryRecord: SignInRecordBox {
         func state(_ state: String, n: Int, _ more: [String: Any] = [:]) { say(["id": fields["id"] as? String ?? "", "n": n, "state": state].merging(more) { $1 }) }
     }
     final class Link: SignInLink {
-        unowned let world: World
+        unowned let world: SignInWorld
         let mac: String
-        init(_ world: World, _ mac: String) { (self.world, self.mac) = (world, mac) }
+        init(_ world: SignInWorld, _ mac: String) { (self.world, self.mac) = (world, mac) }
         var key: SignInMacKey { .confirmed(mac) }
         func send(_ request: SignInRequest) async throws -> (type: UInt8, payload: Data) { try await world.call(request, nil) }
         func close() {}
@@ -57,6 +57,7 @@ final class SignInMemoryRecord: SignInRecordBox {
     let center = NotificationCenter(), box = HandoverMemoryBox(), own = SignInMemoryRecord()
     let studio = UUID(), attic = UUID()
     let store: MachineStore, live: LiveStatus
+    let targets = SignInTargetStore(file: URL.temporaryDirectory.appendingPathComponent("sign-in-targets-\(UUID().uuidString).json"))
     private(set) var model: SignInModel!
 
     var calls: [Call] = [], opened: [URL] = []
@@ -84,7 +85,7 @@ final class SignInMemoryRecord: SignInRecordBox {
         calls = []
         let shared = HandoverStore(box: box, now: { [unowned self] in now }, date: { [unowned self] in date })
         model = SignInModel(store: store, parts: SignInParts(
-            macs: self, handover: shared, records: SignInRecordStore(box: own), target: { [unowned self] in try target($0) },
+            macs: self, handover: shared, records: SignInRecordStore(box: own), check: shared, marks: defaults, targets: targets, target: { [unowned self] in try target($0) },
             openSafari: { [unowned self] in opened.append($0) }, isBehind: { [unowned self] in isBehind },
             begin: { [unowned self] in (began, expire) = (began + 1, $0); return UIBackgroundTaskIdentifier(rawValue: began) },
             end: { [unowned self] in ended.append($0.rawValue) },
@@ -147,6 +148,8 @@ final class SignInMemoryRecord: SignInRecordBox {
     }
     func row(_ id: UUID) -> SignInModel.Mac? { model.macs.first { $0.id == id } }
 }
+
+private typealias World = SignInWorld
 
 /// #3586: the sign-in as the app runs it, without screens. Made-up sites, Macs and keys.
 @MainActor final class SignInModelTests: XCTestCase {
@@ -864,6 +867,16 @@ final class SignInMemoryRecord: SignInRecordBox {
         let end = Date().addingTimeInterval(5)
         while LiveStatus.shared.tappedSignIn != nil, Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertNil(LiveStatus.shared.tappedSignIn)
+        // #3636: the app under the tests has a Home too and hears the same push. What came is swiped away, or it lies over the tests after this one.
+        func sheets() -> [UIViewController] { scene.windows.compactMap { $0.rootViewController?.presentedViewController as? UIHostingController<SignInCardSheet> } }
+        var came = false
+        for _ in 0..<50 where !came || !sheets().isEmpty {
+            came = came || !sheets().isEmpty
+            sheets().filter { !$0.isBeingPresented && !$0.isBeingDismissed }.forEach { $0.dismiss(animated: false) }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(came, "its card")
+        XCTAssertEqual(sheets(), [])
     }
 
     // MARK: all the real parts together
@@ -933,6 +946,32 @@ final class SignInMemoryRecord: SignInRecordBox {
         XCTAssertEqual(port.said.first { $0["do"] as? String == "end" }?["login"] as? String, "lo-7")
         XCTAssertEqual(world.began, world.ended.count)
         XCTAssertEqual(plain.accepted.v, 0, "never on the plain port")
+    }
+
+    /// #3636: closed while it waits: the question brings it back, once. Closed on the question: a tap alone.
+    func testAClosedCardComesBackForTheQuestionOnce() async throws {
+        let (world, request) = try await listed()
+        world.model.open(request, of: world.studio)
+        await world.turns()
+        world.model.closed()
+        XCTAssertTrue(world.model.isAway)
+        try world.open("open").state("page", n: 2)
+        await world.turns()
+        XCTAssertTrue(world.model.isAway, "no question yet")
+        try world.open("wait").state("question", n: 3, ["question": S.question()])
+        await world.turns()
+        XCTAssertFalse(world.model.isAway)
+        XCTAssertEqual(world.model.shown?.step, .question)
+        XCTAssertEqual(world.opened, [])
+        XCTAssertEqual(Set(world.words()), ["list", "open", "wait"], "nothing was signed or refused")
+        world.model.closed()
+        XCTAssertTrue(world.model.isAway)
+        try world.open("wait").state("question", n: 4, ["question": S.question(["q": "q-00000000-0000-4000-8000-000000000002"])])
+        await world.turns()
+        XCTAssertEqual(world.model.question?.q, "q-00000000-0000-4000-8000-000000000002")
+        XCTAssertTrue(world.model.isAway, "the person saw the question and closed it")
+        world.model.comeBack()
+        XCTAssertFalse(world.model.isAway)
     }
 
     func testABrokenOffListThatEndsLate() async throws {

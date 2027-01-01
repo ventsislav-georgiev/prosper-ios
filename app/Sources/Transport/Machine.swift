@@ -218,12 +218,8 @@ extension Machine {
         keys = MacKeys(forgotten: key, held: true)
     }
 
-    /// An edited copy in place of this one: the key may have been learned while it was edited.
-    mutating func edit(_ draft: Machine) {
-        let keys = keys
-        self = draft
-        self.keys = keys
-    }
+    /// What the editor can change, and no more: the key may have been learned, and the Mac have said who it is (#3636), while it was edited.
+    mutating func edit(_ draft: Machine) { (name, addresses) = (draft.name, draft.addresses) }
 }
 
 /// #2945: the saved Macs as this program sees them, read at each connect: the app its own list, an extension the

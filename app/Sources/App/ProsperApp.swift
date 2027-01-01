@@ -87,11 +87,11 @@ struct HomeView: View {
     @State private var showHelp = false
     @State private var notificationsDenied = false   // Turn On met an earlier "Don't Allow"
 
-    /// `store`, `route`: the tests'.
-    init(store: MachineStore? = nil, route: Route? = nil) {
+    /// `store`, `route`, `signIn`: the tests'.
+    init(store: MachineStore? = nil, route: Route? = nil, signIn: SignInModel? = nil) {
         let saved = OneStore(store)
         _store = StateObject(wrappedValue: saved.store)
-        _signIn = StateObject(wrappedValue: SignInModel(store: saved.store))
+        _signIn = StateObject(wrappedValue: signIn ?? SignInModel(store: saved.store))
         var p = NavigationPath()
         if let route { p.append(route) }
         switch uiScreen {                        // screenshot deep-links (env-gated)
@@ -108,6 +108,7 @@ struct HomeView: View {
                 #if !targetEnvironment(macCatalyst)
                 if account.isSignedIn && !live.asked && !live.enabled { notificationsCard }
                 #endif
+                SignInHomeRow(model: signIn)   // #3636
                 NavigationLink(value: store.machines.first.map { Route.sessions(.machine($0.id)) } ?? Route.connect) {
                     Label("Remote Terminal", systemImage: "terminal")
                 }
@@ -139,13 +140,14 @@ struct HomeView: View {
                 case .sessions(let ref, let open, let tap):
                     sessionList(for: ref, open: open, tap: tap)
                 case .settings:
-                    SettingsView(account: account, machines: store)
+                    SettingsView(account: account, machines: store, signIn: signIn)
                 case .channel(let macId, let tap):
                     ChannelScreen(macId: macId).id(Route.channel(macId: macId, tap: tap))
                 }
             }
         }
         .task { signIn.start(live) }
+        .background { SignInPlace(model: signIn).accessibilityHidden(true) }   // #3636
         .onOpenURL { open($0) }
         // Shortcuts, the controls and the Action Button (#611): their link, taken once. On
         // the next turn: cleared inside the publish, the link would be stored back after.
@@ -390,7 +392,12 @@ struct MachineEditor: View {
         var m = draft
         m.name = m.name.trimmingCharacters(in: .whitespaces)
         m.addresses = m.addresses.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if isNew { store.add(m) } else { store.update(m.id) { $0.edit(m) } }
+        if isNew {
+            store.add(m)
+            Task { await store.greet(m.id) }   // #3636: scanned
+        } else {
+            store.update(m.id) { $0.edit(m) }
+        }
         dismiss()
     }
 }

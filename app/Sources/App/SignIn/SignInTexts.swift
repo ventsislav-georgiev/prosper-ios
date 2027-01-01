@@ -93,9 +93,49 @@ struct SignInCard: Equatable, Sendable, PasskeyPrivate {
              note: "Safari opens for a moment, and iOS asks for Face ID.")
     }
 
-    static func signedIn(_ names: SignInNames) -> Self {
-        Self(title: "Signed in", lines: [line("\(names.target) on \(names.mac).")], choices: [Choice("Done", .done), Choice("End Sign-in", .end)])
+    /// `hasEnd`: the phone knows which login it is.
+    static func signedIn(_ names: SignInNames, hasEnd: Bool = true) -> Self {
+        Self(title: "Signed in", lines: [line("\(names.target) on \(names.mac).")], choices: [Choice("Done", .done)] + (hasEnd ? [Choice("End Sign-in", .end)] : []))
     }
+
+    // MARK: #3636, what the app itself has to say
+
+    static func asking(_ names: SignInNames) -> Self { says("Asking \(names.mac) about the sign-in…") }
+
+    /// A push of a Mac whose key no person has confirmed here. Which one it is nobody knows.
+    static let unknownMac = says("This sign-in is from a Mac whose key you have not confirmed on this iPhone. Scan the code on that Mac first. Settings, General, Remote Terminal, Pair iPhone.",
+                                 PairText.scans ? [Choice("Scan Code", .scanCode), Choice("Done", .done)] : [Choice("Done", .done)])
+
+    static let inSafari = says("Use your passkey in Safari, then come back.", [Choice("Stop", .stop)])
+
+    /// The phone has the target, and the rules have grown.
+    static func targetRefused(_ refusal: SignInTarget.Refusal) -> Self {
+        says(refusal == .never ? refusal.text : "Prosper does not take this target any more. Check its hosts.", [Choice("Edit", .editTarget), Choice("Refuse", .refuse(.short))])
+    }
+
+    static func targetsNotRead(_ failure: SignInTargetStore.Failure) -> Self {
+        says("Your targets could not be read. Nothing in them was changed." + (failure == .damaged ? " In Prosper: Settings, Sign-ins, Targets." : ""),
+             [Choice("Try Again", .tryAgain), Choice("Refuse", .refuse(.short))])
+    }
+
+    static func says(_ problem: SignInModel.Problem, _ names: SignInNames) -> Self {
+        switch problem {
+        case .text(let text): says(text, names)
+        case .trouble(let trouble): says(trouble, names)
+        case .way(let text): says(text, [Choice("Try Again", .tryAgain), Choice("Done", .done)])
+        }
+    }
+
+    /// Before iOS 26.2 no button leads to the right page, so the way there stands on the card.
+    static func extensionDidNotRun(_ names: SignInNames, canOpenSettings: Bool) -> Self {
+        var card = says(.extensionDidNotRun, names)
+        guard !canOpenSettings else { return card }
+        card.lines.append(line(SignInsScreen.settingsPath))
+        return card.with(card.choices.filter { $0.action != .openSettings })
+    }
+
+    /// The same words over other buttons.
+    func with(_ choices: [Choice]) -> Self { Self(title: title, host: host, lines: lines, choices: choices, note: note) }
 
     /// After the person refused.
     static func refused(_ quiet: SignInRequest.Quiet, _ names: SignInNames) -> Self {

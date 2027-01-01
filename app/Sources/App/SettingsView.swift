@@ -79,6 +79,7 @@ enum AgentCommand {
 struct SettingsView: View {
     @ObservedObject var account: AccountStore
     @ObservedObject var machines: MachineStore
+    @ObservedObject var signIn: SignInModel
     @ObservedObject private var live = LiveStatus.shared
     @State private var showLogin = false
     @State private var confirmDelete = false
@@ -437,6 +438,11 @@ struct SettingsView: View {
             }
 
             if VoiceMode.offered { VoiceModeSettings() }   // #3470
+
+            // #3636: the passkey of this iPhone for a page on the Mac.
+            Section {
+                NavigationLink("Sign-ins") { SignInsPage(model: signIn) }
+            } footer: { Text(verbatim: signIn.settingsNote) }
 
             // #2936: does a sign-in's localhost redirect reach this app, and does Tailscale alone reach the Mac?
             Section {

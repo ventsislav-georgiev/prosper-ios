@@ -29,8 +29,9 @@ struct HandoverItem: Codable, PasskeyPrivate {
     enum Kind: String {
         /// From the app: the question, "the Mac has the answer", and the app's Check.
         case question, sent, check
-        /// From the extension: it took the question, it used up the one call without a tap, Safari gave an error, and the answer.
-        case ran, called, failed, answer
+        /// From the extension: it took the question, it used up the one call without a tap, Safari gave an error, and the answer. `checked`: it
+        /// ran on the page of Check (#3636).
+        case ran, called, failed, answer, checked
     }
 
     let q, host: String
@@ -52,7 +53,7 @@ struct HandoverStore {
     var date: () -> Date = { Date() }
 
     static func key(_ kind: HandoverItem.Kind, _ q: String) -> String { "\(kind.rawValue)-\(q)" }
-    static let check = HandoverItem.Kind.check.rawValue
+    static let check = HandoverItem.Kind.check.rawValue, checked = HandoverItem.Kind.checked.rawValue
 
     /// #3586: the one the app asks now. Its `q` stands in the key: whoever erases an old one that is over never takes away the new one that the
     /// app wrote meanwhile.
@@ -102,7 +103,15 @@ struct HandoverStore {
     /// For "Check": the page of this host, opened within three minutes, says that the extension runs there.
     func allowCheck(of host: String) -> Bool {
         _ = box.remove(Self.check)
+        _ = box.remove(Self.checked)
         return add(Self.check, HandoverItem(q: Self.check, host: host, end: .init(end: .init(until: nil, arrived: now()), arrived: date())))
+    }
+
+    /// #3636: whether the extension ran on that page since. Once.
+    func tookCheck(of host: String) -> Bool {
+        guard case .found(let items) = live(), items[Self.checked]?.host == host else { return false }
+        _ = box.remove(Self.checked)
+        return true
     }
 }
 
@@ -130,7 +139,9 @@ struct HandoverHandler {
             return q.flatMap { items[HandoverStore.key(.sent, $0)] }?.page == page ? ["sent": true] : [:]
         }
         guard let item = HandoverStore.question(in: items), item.page == page, let question = item.question else {
-            return kind == "ask" && items[HandoverStore.check]?.page == page ? ["check": true] : [:]
+            guard kind == "ask", let check = items[HandoverStore.check], check.page == page else { return [:] }
+            _ = store.add(HandoverStore.checked, HandoverItem(q: check.q, host: check.host, end: check.end))   // there already after a reload
+            return ["check": true]
         }
         guard items[HandoverStore.key(.answer, item.q)] == nil, kind == "ask" || q == item.q else { return [:] }
         func add(_ kind: HandoverItem.Kind, answer: [String: String]? = nil) -> Bool {

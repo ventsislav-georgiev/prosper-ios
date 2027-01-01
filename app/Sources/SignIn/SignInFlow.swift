@@ -83,6 +83,9 @@ struct SignInShown: Equatable, Sendable, PasskeyPrivate {
     /// #3586: the sign-in that goes on, by the hash of its Mac and its id.
     var underWay: (mac: String, id: String)? { run.flatMap { $0.isOver ? nil : ($0.mac, $0.id) } }
 
+    /// #3636: the question that is open now, for card 2.
+    var ask: PasskeyAsk? { run?.question?.ask }
+
     // MARK: what the person and iOS do
 
     /// "Open" on card 1. `mac`: the hash of its key that the person confirmed. False: another sign-in comes first.

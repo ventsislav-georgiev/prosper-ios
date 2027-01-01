@@ -17,8 +17,12 @@ extension SavedSignInMacs: SignInAsking {}
     var macs: any SignInAsking
     var handover: any SignInHandover = HandoverStore()
     var records: any SignInRecords = SignInRecordStore()
-    /// nil: this phone has none of that name. An error is never that.
-    var target: (String) throws -> SignInTarget? = { try SignInTargetStore().target($0) }
+    var check = HandoverStore()
+    /// #3636: that Check worked is kept here.
+    var marks = UserDefaults.standard
+    var targets = SignInTargetStore()
+    /// nil: as `targets` has it. It gives nil when this phone has none of that name. An error is never that.
+    var target: ((String) throws -> SignInTarget?)?
     var openSafari: @MainActor (URL) -> Void = { UIApplication.shared.open($0) }
     var isBehind: @MainActor () -> Bool = { UIApplication.shared.applicationState == .background }
     var begin: @MainActor (@escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier = { ends in
@@ -112,11 +116,21 @@ enum SignInNote {
     @Published private(set) var macs: [Mac] = []
     /// The login that the last sign-in became. nil: the Mac's list does not show one for sure, and the card has no End.
     @Published private(set) var signedIn: Login?
+    /// #3636: why "End Sign-in" on its card did not end it.
+    @Published private(set) var endProblem: Problem?
+    /// #3636: the person closed the card of the sign-in under way, which goes on. A tap brings it back.
+    @Published private(set) var isAway = false
+    /// #3636: closed before the question was there, so that one brings it back, once: it is open for three minutes only.
+    private var comesBack = false
+    /// #3636: the page of Check said that the extension runs there.
+    @Published private(set) var isChecked: Bool
 
     /// Between two lists of one Mac that only the coming to the front asks for.
     static let floor: Duration = .seconds(30)
 
-    private let store: MachineStore, parts: SignInParts, flow: SignInFlow
+    let store: MachineStore
+    var targets: SignInTargetStore { parts.targets }
+    private let parts: SignInParts, flow: SignInFlow
     private var watches: Set<AnyCancellable> = []
     /// The list that is asked of each Mac now, when the last one was, and how often something changed there by our hand.
     private var asks: [UUID: Task<Read, Never>] = [:], askedAt: [UUID: ContinuousClock.Instant] = [:], changes: [UUID: Int] = [:]
@@ -124,6 +138,8 @@ enum SignInNote {
     private var out: Set<String> = []
     private enum Read { case list, failed, brokenOff }
     private var tap: SignInPush?, taps = 0
+    /// #3636: the request that was chosen last, for "Try Again". nil after a push: then its list is asked again.
+    private var chosen: (request: SignInList.Request, mac: UUID)?
     /// The request of this run's sign-in, as the list had it.
     private var current: (mac: UUID, request: SignInList.Request)?
     /// The hash of its Mac, also after iOS ended the app in the middle. `isUnread`: it came to its end while the app was behind.
@@ -134,6 +150,7 @@ enum SignInNote {
     init(store: MachineStore, parts: SignInParts? = nil) {
         let parts = parts ?? SignInParts(macs: SavedSignInMacs(store: store))
         (self.store, self.parts) = (store, parts)
+        isChecked = parts.marks.bool(forKey: Self.checkedKey)
         flow = SignInFlow(macs: parts.macs, handover: parts.handover, records: parts.records, openSafari: parts.openSafari,
                           now: parts.now, date: parts.date, nap: parts.nap, known: parts.known)
     }
@@ -148,10 +165,15 @@ enum SignInNote {
             parts.center.publisher(for: name).sink { [weak self] _ in MainActor.assumeIsolated { self.map(act) } }.store(in: &watches)
         }
         on(UIApplication.didBecomeActiveNotification) { $0.returned() }
-        on(UIApplication.protectedDataDidBecomeAvailableNotification) { $0.flow.returned() }
+        on(UIApplication.protectedDataDidBecomeAvailableNotification) { $0.flowReturned() }
         on(UIApplication.didEnterBackgroundNotification) { $0.leaves() }
         // On the next turn: what is set inside the publish would be stored back after.
-        store.$machines.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.sort() }.store(in: &watches)
+        store.$machines.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self else { return }
+            sort()
+            // #3636: paired from its card, or meanwhile.
+            if card?.what == .unknownMac, let tap, mac(of: tap) != nil { tapped(tap) }
+        }.store(in: &watches)
         live.$tappedSignIn.compactMap { $0 }.receive(on: DispatchQueue.main).sink { [weak self, weak live] push in
             live?.tappedSignIn = nil
             self?.tapped(push)
@@ -164,10 +186,10 @@ enum SignInNote {
     }
 
     private func returned() {
-        guard !parts.isBehind() else { return flow.returned() }
+        guard !parts.isBehind() else { return flowReturned() }
         (isSpent, hasTold) = (false, false)
         takeBack()
-        flow.returned()
+        flowReturned()
         hold()
         sort()
         if isUnread {
@@ -177,6 +199,15 @@ enum SignInNote {
         for mac in macs where askedAt[mac.id].map({ parts.now() - $0 >= Self.floor }) ?? true { Task { await ask(mac.id) } }
         if case .request(let asked)? = card?.what { choose(asked.request, of: asked.mac) }   // the phone was locked, or the target was made meanwhile
         if card?.what == .asking, let tap { tapped(tap) }
+    }
+
+    /// #3636: the mark of Check first: the flow erases what lies there when nothing is under way.
+    private func flowReturned() {
+        if !isChecked, parts.check.tookCheck(of: Self.checkHost) {
+            isChecked = true
+            parts.marks.set(true, forKey: Self.checkedKey)
+        }
+        flow.returned()
     }
 
     /// A list nobody sees. Its connection would be dead after the sleep.
@@ -192,13 +223,25 @@ enum SignInNote {
         let old = shown?.step
         shown = new
         // `.question` with this text is a new question alone.
-        if new?.step == .question, new?.text == .of(.question), parts.isBehind() { tell() }
+        if new?.step == .question, new?.text == .of(.question) {
+            if comesBack { isAway = false }
+            if parts.isBehind() { tell() }
+        }
         if new?.step != .question { takeBack() }
         hold()
         if let way = flow.underWay { key = way.mac }
         guard let new, new.step != old, new.step == .signedIn || new.step == .over else { return }
+        if let (mac, request) = current { change(mac) { $0.requests.removeAll { $0.id == request.id } } }   // #3636: it waits no more, also until the list is read
+        if isAway { Task { leftAway() } }   // not inside the publish
         isUnread = parts.isBehind()
         if !isUnread { Task { await ended() } }
+    }
+
+    /// #3636: nobody looks at its card, so nothing of it stays. What is signed in stands in Settings.
+    private func leftAway() {
+        guard isAway, !isUnderWay else { return }
+        flow.done()
+        (isAway, signedIn) = (false, nil)
     }
 
     /// iOS lets the app run on for about 30 s behind Safari. Once it took that away, there is none before the person is back.
@@ -330,14 +373,14 @@ enum SignInNote {
     /// Nothing of it is believed: the Mac is asked, and its list alone says what there is.
     private func tapped(_ push: SignInPush) {
         taps += 1
-        tap = push
+        (tap, chosen) = (push, nil)
         sort()
         guard let mac = self.mac(of: push) else {
             card = Card(mac: nil, what: .unknownMac)
             return
         }
         guard !isUnderWay(push.id, mac.id) else {
-            card = nil
+            (card, isAway) = (nil, false)
             return
         }
         card = Card(mac: mac.id, what: .asking)
@@ -368,25 +411,31 @@ enum SignInNote {
         return macs.first { $0.id == id }
     }
 
-    private func isUnderWay(_ request: String, _ mac: UUID) -> Bool { flow.underWay.map { $0.id == request && $0.mac == hash(mac) } ?? false }
+    /// #3636
+    var isUnderWay: Bool { flow.underWay != nil }
+    /// #3636: of card 2. Checked, and the one that `signIn` takes to Safari.
+    var question: PasskeyAsk? { flow.ask }
+
+    func isUnderWay(_ request: String, _ mac: UUID) -> Bool { flow.underWay.map { $0.id == request && $0.mac == hash(mac) } ?? false }
 
     // MARK: what the screens call
 
     /// A row of `requests`, and again after the form of a target. It asks nothing of the Mac.
     func choose(_ request: SignInList.Request, of mac: UUID) {
         taps += 1
+        chosen = (request, mac)
         card = Card(mac: mac, what: .request(Asked(mac: mac, request: request, target: target(request.target))))
     }
 
     private func target(_ name: String) -> Target {
-        do { return try parts.target(name).map { .found($0) } ?? .missing } catch let refusal as SignInTarget.Refusal { return .refused(refusal) } catch {
+        do { return try (parts.target ?? parts.targets.target)(name).map { .found($0) } ?? .missing } catch let refusal as SignInTarget.Refusal { return .refused(refusal) } catch {
             return .notRead(error as? SignInTargetStore.Failure ?? .unreadable)
         }
     }
 
     /// "Open". The target is read at this moment. While another sign-in goes on, `card` says so (SignInText.busy).
     func open(_ request: SignInList.Request, of mac: UUID) {
-        guard !isUnderWay(request.id, mac) else { return card = nil }   // a second tap
+        guard !isUnderWay(request.id, mac) else { return (card, isAway) = (nil, false) }   // a second tap
         guard !out.contains("refuse \(mac) \(request.id)") else { return }
         guard let hash = hash(mac), let name = store.machines.first(where: { $0.id == mac })?.label else {
             return card = Card(mac: mac, what: .problem(.trouble(.keyOnlySeen)))
@@ -399,7 +448,7 @@ enum SignInNote {
             (current, signedIn) = before
             return card = Card(mac: mac, what: .problem(.text(.busy)))
         }
-        card = nil
+        (card, isAway, endProblem) = (nil, false, nil)
     }
 
     /// "Refuse" on card 1. Of the sign-in under way it is `refuse(_:)`.
@@ -424,27 +473,64 @@ enum SignInNote {
     /// "I Have No Passkey Here". For a foreign site the flow itself says `not_a_site`.
     func cannot() { flow.hasNoPasskey() }
 
-    /// "Try Again" on a card of a push that was tapped.
+    /// "Try Again" on a card that is not of a question: card 1 again, or the list for a push that was tapped.
     func tryAgain() {
-        if let tap { tapped(tap) }
+        if let chosen { choose(chosen.request, of: chosen.mac) } else if let tap { tapped(tap) } else { done() }
     }
 
-    /// "Done" on a card, or its sheet went away. A sign-in under way goes on.
+    /// "Done" on a card. A sign-in under way goes on, and its own card is there again when this one lay over it.
     func done() {
+        let isOver = card != nil && isUnderWay
         taps += 1
         (card, tap) = (nil, nil)
+        guard !isOver else { return }
         flow.done()
-        if flow.shown == nil { signedIn = nil }
+        isAway = isUnderWay
+        comesBack = isAway && shown?.step != .question
+        if flow.shown == nil { (signedIn, endProblem) = (nil, nil) }
+    }
+
+    /// #3636: the sheet went away, by a swipe or by Close.
+    func closed() {
+        card = nil
+        done()
+    }
+
+    /// #3636: the row in Home.
+    func comeBack() { isAway = false }
+
+    static let checkHost = SignInTargetDraft.google.signin, checkedKey = "signIn.checked"
+
+    /// #3636: "Check": the page of the extension without a question. A sign-in under way has its question for that page, so it comes first.
+    func check() {
+        guard !isUnderWay else { return comeBack() }
+        guard parts.check.allowCheck(of: Self.checkHost), let page = URL(string: "https://\(Self.checkHost)/robots.txt") else {
+            return card = Card(mac: nil, what: .problem(.trouble(.notStored)))
+        }
+        parts.openSafari(page)
     }
 
     /// The person wants to see the rows now.
     func refresh(_ mac: UUID) { Task { await ask(mac) } }
 
+    /// #3636: as long as a request stands in Home: one that is over, or that was answered elsewhere, goes away by itself.
+    func watch(_ mac: UUID) async {
+        while !Task.isCancelled {
+            await parts.nap(Self.floor)
+            if !Task.isCancelled, !parts.isBehind() { refresh(mac) }
+        }
+    }
+
     /// "End" on a row. `login`: the id of that very row.
     func end(_ login: String, of mac: UUID) {
+        let isOfCard = signedIn == Login(mac: mac, id: login)
         send(.end(login: login), to: mac, as: "end \(mac) \(login)", { try SignInWire.ended($0, $1) }) { [self] result in
             take(result, login, mac)
-            if case .success(let ended) = result, ended.left == 0, signedIn == Login(mac: mac, id: login) { done() }
+            guard isOfCard, signedIn == Login(mac: mac, id: login) else { return }
+            switch result {
+            case .success(let ended): if ended.left == 0 { done() } else { endProblem = .text(.endFailed) }
+            case .failure(let error): endProblem = problem(error, macs.first { $0.id == mac }?.name ?? "")
+            }
         }
     }
 

@@ -199,6 +199,17 @@ extension MachineStore {
         return info
     }
 
+    /// #3636: a handshake of its own right after a person confirmed a key, so that the Mac knows this iPhone before the first sign-in, and the
+    /// phone knows which Mac a push is from. Nobody waits for it; a Mac that is off hears it with the next handshake.
+    func greet(_ id: UUID) async {
+        guard let mac = machines.first(where: { $0.id == id }), mac.key?.state == .confirmed else { return }
+        let found = try? await connectFirst(mac.addresses.isEmpty ? [mac.name] : mac.addresses) { @MainActor address in
+            guard let info = try await self.machineInfo(over: SavedSignInMacs.transport(address, id)) else { throw TransportError.hostUnreachable("no handshake") }
+            return info
+        }
+        if let info = found?.0, machines.first(where: { $0.id == id })?.key == mac.key { update(id) { $0.adopt(info) } }
+    }
+
     /// Kept with the key before the first `confirmed` goes, and not taken back by a later handshake: the Mac may still have the word.
     func listsSignIn(_ hash: String) {
         for mac in machines where mac.key?.hash == hash && mac.keys?.signIn != true { update(mac.id) { $0.keys?.signIn = true } }

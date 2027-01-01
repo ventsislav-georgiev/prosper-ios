@@ -46,7 +46,7 @@ private final class Screen {
 }
 
 @MainActor
-private final class FakeCodes: CodeSource {
+final class FakeCodes: CodeSource {
     let preview = UIView()
     var onStatus: ((String?) -> Void)?
     var onCode: ((String) -> Void)?
@@ -63,19 +63,20 @@ final class MacPairingTests: XCTestCase {
     private var store: MachineStore!
     private var ports: [Port] = []
     private let id = UUID()
-    private let savedRead = SavedMacs.read, savedAccess = CodeScanner.access, savedAsk = CodeScanner.ask, savedMake = CodeScanner.make
+    private let savedRead = SavedMacs.read, savedAccess = CodeScanner.access, savedAsk = CodeScanner.ask, savedMake = CodeScanner.make, savedTransport = SavedSignInMacs.transport
 
     override func setUp() async throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         store = MachineStore(defaults: defaults)
         let defaults = defaults!
         SavedMacs.read = { SavedMacs.data(inExtension: false, app: defaults) }
+        SavedSignInMacs.transport = { ProsperTransport(host: "127.0.0.1", port: 1, securePort: 1, mac: .mac($1)) }   // #3636: nothing listens there
     }
 
     override func tearDown() async throws {
         ports.forEach { $0.listener.cancel() }
         ports = []
-        SavedMacs.read = savedRead
+        (SavedMacs.read, SavedSignInMacs.transport) = (savedRead, savedTransport)
         (CodeScanner.access, CodeScanner.ask, CodeScanner.make) = (savedAccess, savedAsk, savedMake)
         defaults.removePersistentDomain(forName: suite)
     }

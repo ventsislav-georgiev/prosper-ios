@@ -225,6 +225,7 @@ final class PairModel: ObservableObject {
         }
         let before = mac.key, listed = store.mayBeListed(before)
         store.update(id) { $0.confirmed(hash, at: code?.address) }
+        Task { await store.greet(id) }   // #3636
         isListedBefore = listed && !store.machines.contains { $0.key == before }   // the same key, or another entry has it
         step = .done(mac.label)
         paired(code?.address)

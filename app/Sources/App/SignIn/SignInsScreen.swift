@@ -43,8 +43,14 @@ struct SignInsScreen: View {
         var isDone: Bool { hasScanned && isOnAtMac && isAllowed }
     }
     enum Action: Equatable { case scanCode, openSettings, check }
+    /// #3636: why a Mac has no list, or what went wrong with the last thing asked of it. `isAll`: there is nothing to end there.
+    struct Note: Equatable { let text: String, isAll: Bool }
 
     let setup: Setup, store: SignInTargetStore, macs: [SignInMac]
+    var notes: [SignInMac.ID: Note] = [:]
+    /// #3636: requests nobody has opened yet, of every Mac.
+    var waiting: [SignInModel.Waiting] = []
+    var choose: (SignInModel.Waiting) -> Void = { _ in }
     var time = Date.FormatStyle.dateTime.hour().minute()
     let act: (Action) -> Void
     /// Only `end`, `endAll` and `switchOff`.
@@ -53,6 +59,9 @@ struct SignInsScreen: View {
 
     var body: some View {
         List {
+            if !waiting.isEmpty {
+                Section("Waiting") { ForEach(waiting) { one in SignInRow(title: "A Sign-in Waits", names: one.names) { choose(one) } } }
+            }
             if !setup.isDone {
                 Section("First use") {
                     step("1. Scan the code on your Mac.", setup.hasScanned)
@@ -67,8 +76,11 @@ struct SignInsScreen: View {
             }
             SignInTargetSection(store: store)
             ForEach(macs) { mac in
+                let note = notes[mac.id]
                 Section {
-                    if let logins = mac.logins {
+                    if let note, note.isAll {
+                        Text(verbatim: note.text)
+                    } else if let logins = mac.logins {
                         if logins.isEmpty { Text("Nothing is signed in.").foregroundStyle(.secondary) }
                         ForEach(logins) { row($0, mac) }
                         if !logins.isEmpty { endAll(mac) }
@@ -79,10 +91,11 @@ struct SignInsScreen: View {
                         Button("Turn Off Sign-ins from This iPhone", role: .destructive) { send(mac.id, .switchOff) }
                             .accessibilityLabel(Text(verbatim: "Turn off sign-ins from this iPhone on \(mac.name)"))
                     }
+                    if let note, !note.isAll { Text(verbatim: note.text).font(.footnote).foregroundStyle(.red) }
                 } header: {
                     Text(verbatim: "Signed in now on \(mac.name)")
                 } footer: {
-                    if mac.logins != [] {
+                    if mac.logins != [], note?.isAll != true {
                         Text("End closes the page on the Mac. It does not sign you out at the site. Use the site's own list of devices for that.")
                     }
                 }
@@ -135,7 +148,7 @@ struct SignInsScreen: View {
         return "since \(at(login.since))" + (login.until.map { " · ends \(at($0)) if not used" } ?? "")
     }
 
-    private static var settingsPath: String {
+    static var settingsPath: String {
         if #available(iOS 18, *) { "Settings › Apps › Safari › Extensions" } else { "Settings › Safari › Extensions" }
     }
 }

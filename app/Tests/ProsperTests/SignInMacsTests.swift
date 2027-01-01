@@ -419,6 +419,65 @@ import XCTest
         XCTAssertEqual(secure.types.last, 0x08)
     }
 
+    /// #3636: a code is confirmed, typed or scanned, and the Mac has the hash: no list, no refresh, no restart. The phone knows then which
+    /// Mac a push is from, also when Edit was open all the time.
+    func testTheMacHearsItRightAfterTheCode() async throws {
+        let short = try XCTUnwrap(MacKey.short(key.hash))
+        for isTyped in [true, false] {
+            save(.seen)
+            let before = secure.keys.count, draft = store.machines[0], m = PairModel(store: store, id: id, start: isTyped ? .type : .scan)
+            if isTyped {
+                m.typed = short
+                m.submit()
+            } else {
+                m.scanned("PROSPER-MAC:1:\(key.hash):100.64.0.7:Studio")
+            }
+            XCTAssertEqual(m.step, .done("Studio"), "nobody waits for it")
+            try await until("the hash") { secure.keys.count > before }
+            XCTAssertEqual(secure.keys.last, key.hash)
+            try await until("who it is") { store.machines[0].serverDeviceId == "d1" }
+            XCTAssertEqual(store.machines[0].keys?.signIn, true)
+            store.update(id) { $0.edit(draft) }   // Save in Edit
+            XCTAssertEqual(store.machines[0].serverDeviceId, "d1")
+        }
+        XCTAssertEqual(plain.accepted.v, 0)
+    }
+
+    /// The same for a new Mac, once it is saved.
+    func testTheMacHearsItWhenANewOneIsSaved() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+        let new = Machine(name: "Desk", addresses: ["127.0.0.1"], keys: MacKeys(key: MacKey(hash: key.hash, state: .confirmed)))
+        store.machines = []
+        let window = try window(MachineEditor(store: store, draft: new))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("Save") { button("Save", window) != nil }
+        _ = button("Save", window)?.accessibilityActivate()
+        try await until("the hash") { secure.keys == [key.hash] }
+        try await until("who it is") { store.machines.first?.serverDeviceId == "d1" }
+    }
+
+    /// A Mac that is off, and a key that went while it was asked: nothing is kept of it, and nothing is said without a confirmed key.
+    func testGreetOfAMacThatIsNotThere() async throws {
+        save(.seen)
+        await store.greet(id)
+        XCTAssertEqual(secure.accepted.v, 0)
+        save(.confirmed)
+        at["127.0.0.1"] = 1
+        await store.greet(id)
+        XCTAssertNil(store.machines[0].serverDeviceId)
+        at = [:]
+        let list = SavedMacs.read(), other = MacKey.text(Data(repeating: 9, count: 32))
+        SavedSignInMacs.transport = { [unowned self] address, id in
+            SavedMacs.read = { list }   // the connection still has the old key
+            store.update(id) { $0.confirmed(other) }
+            return transport(address, id)
+        }
+        await store.greet(id)
+        XCTAssertEqual(secure.types.first, 0x08)
+        XCTAssertNil(store.machines[0].serverDeviceId, "it was of the key before")
+    }
+
     /// The session list, and no other way of the app past it.
     func testTheSessionListSaysIt() async throws {
         let dir = SessionsSnapshot.dir

@@ -447,6 +447,24 @@ final class HandoverTests: XCTestCase {
         guard case .refused = box.all() else { return XCTFail() }
     }
 
+    /// #3636: the mark says it once, for its host, and not for a Check before this one.
+    func testTheMarkOfCheck() {
+        let box = HandoverMemoryBox(), store = HandoverStore(box: box), handler = HandoverHandler(store: store)
+        func opens(_ host: String) -> Int { handler.reply(to: ["kind": "ask", "page": "https://\(host)/robots.txt"]).count }
+        XCTAssertTrue(store.allowCheck(of: "accounts.google.com"))
+        XCTAssertFalse(store.tookCheck(of: "accounts.google.com"))
+        XCTAssertEqual(opens("webauthn.io"), 0)
+        XCTAssertFalse(store.tookCheck(of: "accounts.google.com"))
+        XCTAssertEqual(opens("accounts.google.com"), 1)
+        XCTAssertEqual(opens("accounts.google.com"), 1, "a reload")
+        XCTAssertFalse(store.tookCheck(of: "webauthn.io"))
+        XCTAssertTrue(store.tookCheck(of: "accounts.google.com"))
+        XCTAssertFalse(store.tookCheck(of: "accounts.google.com"))
+        XCTAssertEqual(opens("accounts.google.com"), 1)
+        XCTAssertTrue(store.allowCheck(of: "accounts.google.com"))
+        XCTAssertFalse(store.tookCheck(of: "accounts.google.com"), "of the Check before")
+    }
+
     /// The app's own group first: the account is saved without naming one, and must not land in the shared one.
     func testTheKeychainGroups() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
