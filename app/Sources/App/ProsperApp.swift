@@ -342,7 +342,7 @@ struct MachineEditor: View {
                 if !isNew {   // #2945
                     KeySection(store: store, id: draft.id, pair: { pairing = $0 }) { forgetting = true }
                 } else if draft.key != nil {   // #3598: scanned
-                    Section { Text(KeySection.line(draft)) }
+                    Section { Text(KeySection.line(draft)) } footer: { Text(PairText.ownScreen) }
                 }
             }
             .sheet(item: $pairing) { start in

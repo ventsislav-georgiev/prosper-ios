@@ -139,7 +139,8 @@ final class PairModel: ObservableObject {
             added(Machine(name: code.name, addresses: [code.address], keys: MacKeys(key: MacKey(hash: code.hash, state: .confirmed))))
             return step = .closed
         }
-        if mac.key?.hash == code.hash || mac.key == nil && id != nil && (Self.has(code.address, mac) || Self.same(code.name, mac.label)) {
+        // Not by the name alone: a code from elsewhere with a guessed name would bring its key and its address.
+        if mac.key?.hash == code.hash || mac.key == nil && id != nil && Self.has(code.address, mac) {
             keep(mac.id, code.hash, code, old: mac.key?.hash)
         } else {
             step = .ask(Self.question(mac, code, found: id == nil))
@@ -159,7 +160,9 @@ final class PairModel: ObservableObject {
     /// `found`: the person did not choose this Mac.
     static func question(_ mac: Machine, _ code: PairingCode, found: Bool) -> Question {
         let from = "The code is from “\(code.name)” at \(code.address)."
-        var text = mac.key == nil ? ["\(from) \(found ? "“\(mac.label)” is already saved." : "That is neither the name nor the address saved here.")"]
+        let known = found ? "“\(mac.label)” is already saved."
+            : same(code.name, mac.label) ? "The name is the one saved here, the address is not." : "That is neither the name nor the address saved here."
+        var text = mac.key == nil ? ["\(from) \(known)"]
             : ["\(from) Its key is not the one Prosper saved for “\(mac.label)”. One of the two was not your Mac, or someone made a new key on it."]
         text.append(PairText.ownScreen)
         if found, !has(code.address, mac) { text.append("If this is a second Mac, tap Cancel and give the saved one another name first.") }

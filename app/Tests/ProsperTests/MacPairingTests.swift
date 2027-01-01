@@ -221,13 +221,18 @@ final class MacPairingTests: XCTestCase {
     }
 
     func testAMacWithoutAKey() throws {
-        for (address, name, asks) in [("100.64.0.7", "Else", false), ("100.64.0.9", "studio", false), ("100.64.0.9", "Else", true)] {
+        for (address, name, asks) in [("100.64.0.7", "Else", nil), ("100.64.0.9", "studio", "The name is the one saved here, the address is not."),
+                                      ("100.64.0.9", "Else", "That is neither the name nor the address saved here.")] as [(String, String, String?)] {
             save(nil)
             store.update(id) { $0.keys = MacKeys(forgotten: MacKey(hash: a, state: .seen), held: true) }
             let m = PairModel(store: store, id: id, start: .scan)
             m.scanned(qr(b, address, name))
-            XCTAssertEqual(question(m) != nil, asks, name)
-            if asks { XCTAssertNil(key); m.use() }
+            XCTAssertEqual(question(m)?.text.first?.hasSuffix(asks ?? "?"), asks.map { _ in true }, name)
+            if asks != nil {
+                XCTAssertNil(key)
+                XCTAssertEqual(store.machines[0].addresses, ["100.64.0.7"])
+                m.use()
+            }
             XCTAssertEqual(store.machines[0].keys, MacKeys(key: MacKey(hash: b, state: .confirmed)), "nothing is held back any more")
         }
     }
@@ -494,7 +499,7 @@ final class MacPairingTests: XCTestCase {
         try await until("the camera") { camera.starts == 1 }
         XCTAssertNil(s.button("Type Code Instead"), "no Mac yet to ask")
         camera.onCode?(qr(a, "100.64.0.9", "Desk"))
-        try await until("the editor") { s.has("Key: confirmed") && s.button("Save") != nil }
+        try await until("the editor") { s.has("Key: confirmed") && s.has(PairText.ownScreen) && s.button("Save") != nil }
         XCTAssertTrue(store.machines.isEmpty)
         s.tap("Save")
         try await until("saved") { store.machines.count == 1 }
