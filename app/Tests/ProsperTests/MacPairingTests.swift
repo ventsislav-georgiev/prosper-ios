@@ -567,6 +567,75 @@ final class MacPairingTests: XCTestCase {
         XCTAssertEqual(key, MacKey(hash: a, state: .seen))
     }
 
+    /// #3646: a note goes with the first change of the text, whatever it said. Not by the same text set again.
+    func testANoteGoesWithTheFirstChange() async throws {
+        let mac = try FakeKey(), plain = try await port(), secure = try await port(mac.options()), code = characters(mac.hash)
+        save(nil, ["127.0.0.1"])
+        let m = typing(plain.number, secure.number)
+        try await submit(m, wrong(code))
+        XCTAssertEqual(m.note, PairText.wrong)
+        m.typed = wrong(code)
+        XCTAssertEqual(m.note, PairText.wrong, "nothing was changed")
+        m.typed.removeLast()
+        XCTAssertNil(m.note, "the first change")
+        store.machines = []
+        m.typed = code
+        m.submit()
+        XCTAssertEqual(m.note, PairText.changed)
+        m.typed += " "
+        XCTAssertNil(m.note, "another reason")
+    }
+
+    /// Changed while the Mac is asked: what was asked is answered.
+    func testAChangeOfTheTextWhileTheMacIsAsked() async throws {
+        let mac = try FakeKey(), plain = try await port(), secure = try await port(mac.options()), code = characters(mac.hash)
+        secure.answers.v = false
+        save(nil, ["127.0.0.1"])
+        let m = typing(plain.number, secure.number)
+        m.typed = code
+        m.submit()
+        try await until("asked") { secure.types.count == 1 }
+        m.typed.removeLast()
+        XCTAssertTrue(m.busy)
+        secure.open.v?.send(content: FrameCodec.encode(0x18, Data(#"{"device_id":"d1"}"#.utf8)), completion: .idempotent)
+        try await until("ends") { !m.busy }
+        XCTAssertEqual(key, MacKey(hash: mac.hash, state: .confirmed))
+        XCTAssertEqual(m.step, .done("Studio"))
+    }
+
+    /// #3646: the whole code can be read back at the largest text, on the narrowest phone too; Return still pairs.
+    func testTheWholeCodeIsSeen() async throws {
+        let store = store!, id = id
+        for (width, text) in [(402, .large), (402, SignInStage.largest), (375, SignInStage.largest), (320, SignInStage.largest)] as [(CGFloat, UIContentSizeCategory)] {
+            save(MacKey(hash: a, state: .seen))
+            let s = try Screen(PairSheet(PairModel(store: store, id: id, start: .type)), height: 874), name = "\(Int(width)) \(text.rawValue)"
+            defer { s.close() }
+            s.window.frame.size.width = width
+            s.window.traitOverrides.preferredContentSizeCategory = text
+            try await until("the field") { !s.fields.isEmpty }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            let field = try XCTUnwrap(s.fields.first)
+            field.becomeFirstResponder()
+            field.insertText("WWWW-WWWW-WWWW-WWWW")
+            try await Task.sleep(nanoseconds: 300_000_000)
+            let first = field.caretRect(for: field.beginningOfDocument), last = field.caretRect(for: field.endOfDocument)
+            XCTAssertGreaterThanOrEqual(first.minX, -0.5, "\(name): its first character")
+            XCTAssertLessThanOrEqual(last.maxX, field.bounds.width + 0.5, "\(name): its last one")
+            if let dir = ProcessInfo.processInfo.environment["VOICE_SHOTS"] {
+                let image = UIGraphicsImageRenderer(bounds: s.window.bounds).image { _ in s.window.drawHierarchy(in: s.window.bounds, afterScreenUpdates: true) }
+                try image.pngData()?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("type-\(Int(width))-\(text == .large ? "normal" : "largest").png"))
+            }
+            field.selectAll(nil)
+            field.insertText(characters(a))
+            XCTAssertEqual(field.accessibilityLabel, "Code", name)
+            XCTAssertEqual(field.autocorrectionType, .no, name)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            _ = field.delegate?.textFieldShouldReturn?(field)
+            field.sendActions(for: .editingDidEndOnExit)
+            try await until("Return pairs, \(name)") { key?.state == .confirmed }
+        }
+    }
+
     /// The camera refused, then the field: Pair is off until 16 characters are there.
     func testTypedInTheSheet() async throws {
         CodeScanner.access = { .denied }

@@ -470,6 +470,86 @@ final class VoiceCardTests: XCTestCase {
         XCTAssertLessThan(tv.contentOffset.y, tv.bounds.height, "near the oldest, not at the live screen")
     }
 
+    /// #3646: the text size in the Edit sheet, which closes: the same text is the lowest, and back at the old size the same row.
+    private func textSize(_ vc: TerminalHostVC, _ size: CGFloat) async throws {
+        TerminalPrefs.fontSize = size
+        vc.reloadShortcuts()
+        try await Task.sleep(nanoseconds: 20_000_000)   // SwiftTerm tells of the new grid a turn of the main queue later
+    }
+    private func keepTextSize() {
+        let old = UserDefaults.standard.object(forKey: TerminalPrefs.sizeKey)
+        UserDefaults.standard.removeObject(forKey: TerminalPrefs.sizeKey)
+        addTeardownBlock { UserDefaults.standard.set(old, forKey: TerminalPrefs.sizeKey) }
+    }
+    private func checkPlace(_ tv: TerminalView, _ before: (text: Int, end: Int), _ name: String, line: UInt = #line) {
+        let now = lowest(tv)
+        XCTAssertEqual(now.text, before.text, name, line: line)
+        XCTAssertGreaterThanOrEqual(now.end, before.end, name, line: line)
+        XCTAssertLessThan(now.end - before.end, tv.getTerminal().cols, name, line: line)
+        XCTAssertEqual(tv.contentOffset.y, CGFloat(tv.getTerminal().buffer.yDisp) * tv.caretFrame.height, accuracy: 0.5, "\(name): drawn there", line: line)
+    }
+
+    func testTheReadingPlaceOverATextSize() async throws {
+        keepTextSize()
+        for keys in [false, true] {
+            TerminalPrefs.fontSize = 11.7
+            let (vc, tv, _, write) = try bare(upright)
+            if keys { post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land() }
+            write(long(1...90) + "\r\nend")
+            for up in [7, 1, 30, 60] {
+                tv.scrollUp(lines: up); tv.layoutIfNeeded()
+                let before = lowest(tv), name = "\(keys ? "keyboard, " : "")\(up) up, text \(before)"
+                for size in [11.2, 8.2, 13.2] as [CGFloat] {
+                    try await textSize(vc, size)
+                    checkPlace(tv, before, "\(name): \(size)")
+                    write("\r\nmore"); try await Task.sleep(nanoseconds: 20_000_000)
+                    checkPlace(tv, before, "\(name): \(size), output")
+                    try await textSize(vc, 11.7)
+                    XCTAssertEqual("\(lowest(tv))", "\(before)", "\(name): back from \(size)")
+                }
+            }
+        }
+    }
+
+    /// Every step down and up again, on the side too.
+    func testTheReadingPlaceOverEveryTextSize() async throws {
+        keepTextSize()
+        for (shape, size) in [("upright", upright), ("side", side)] {
+            TerminalPrefs.fontSize = 20
+            let (vc, tv, _, write) = try bare(size)
+            write(long(1...90) + "\r\nend")
+            tv.scrollUp(lines: 40); tv.layoutIfNeeded()
+            let before = lowest(tv), sizes = Array(stride(from: CGFloat(19.5), through: 8, by: -0.5))
+            for s in sizes + sizes.reversed() {
+                try await textSize(vc, s)
+                checkPlace(tv, before, "\(shape) \(s)")
+            }
+        }
+    }
+
+    /// At the live screen it stays there; a full-screen program has no lines further up.
+    func testATextSizeAtTheLiveScreen() async throws {
+        keepTextSize()
+        let (vc, tv, _, write) = try bare(upright)
+        func checkLive(_ name: String, line: UInt = #line) {
+            XCTAssertEqual(tv.contentOffset.y, tv.contentSize.height - tv.bounds.height, accuracy: tv.caretFrame.height, name, line: line)
+            XCTAssertNil(tv.getTerminal().getScrollInvariantLine(row: tv.getTerminal().buffer.totalLinesTrimmed + tv.getTerminal().buffer.yDisp + tv.getTerminal().rows), name, line: line)
+        }
+        write(long(1...90) + "\r\nend")
+        for size in [11.2, 8.2, 13.2, 11.7] as [CGFloat] {
+            try await textSize(vc, size)
+            checkLive("\(size)")
+            write("\r\nmore"); checkLive("\(size), output")
+        }
+        write("\u{1b}[?1049h\u{1b}[Hfull")
+        for size in [11.2, 13.2, 11.7] as [CGFloat] {
+            try await textSize(vc, size)
+            XCTAssertEqual(tv.contentOffset.y, 0, accuracy: 0.5, "full screen \(size)")
+            XCTAssertEqual(tv.getTerminal().getLine(row: 0)?.translateToString(trimRight: true), "full", "\(size)")
+        }
+        write("\u{1b}[?1049l"); checkLive("back from it")
+    }
+
     /// The lowest row shown over the bar is whole, and no more than the cut one is hidden.
     private func checkFoot(_ vc: TerminalHostVC, _ tv: TerminalView, _ bar: CGFloat, _ name: String, line: UInt = #line) {
         vc.view.layoutIfNeeded()

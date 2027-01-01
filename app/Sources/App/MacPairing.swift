@@ -100,7 +100,8 @@ final class PairModel: ObservableObject {
     @Published private(set) var busy = false
     /// The Mac of the key that went may still list this iPhone.
     @Published private(set) var isListedBefore = false
-    @Published var typed = ""
+    /// Another text: what was said of the one before goes.
+    @Published var typed = "" { didSet { if typed != oldValue { note = nil } } }
     let id: UUID?
     private let store: MachineStore
     /// The Mac of a code that is not saved yet, to look at and save.
@@ -283,6 +284,7 @@ struct PairSheet: View {
         Section {
             TextField("ABCD-EFGH-JKMN-PQRS", text: $model.typed)
                 .font(.body.monospaced())
+                .minimumScaleFactor(0.4)   // the largest text: all 19 characters on the narrowest phone
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()
                 .submitLabel(.done)

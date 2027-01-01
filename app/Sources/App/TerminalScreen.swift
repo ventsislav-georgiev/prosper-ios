@@ -2584,7 +2584,9 @@ private final class DchTerminalView: TerminalView {
         while let l = t.getScrollInvariantLine(row: row), l !== line { row += 1 }
         guard t.getScrollInvariantLine(row: row) != nil else { place = nil; return }   // no longer kept: where SwiftTerm is
         for _ in 0..<(end / t.cols) where t.getScrollInvariantLine(row: row + 1)?.isWrapped == true { row += 1 }
-        scrollTo(row: row + 1 - t.rows - first)
+        // Twice (#3646): a new text size rewraps before the scroll view has the new height. The first call sets it, and a
+        // shorter one takes the view to the live screen.
+        for _ in 0..<2 { scrollTo(row: row + 1 - t.rows - first) }
         place?.row = lowestRow
     }
 
