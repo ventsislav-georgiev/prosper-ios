@@ -14,6 +14,7 @@
     "content_scripts": [
         {
             "matches": [
+                "https://accounts.google.com/robots.txt",
                 "https://webauthn.io/robots.txt"
             ],
             "js": ["content.js"],

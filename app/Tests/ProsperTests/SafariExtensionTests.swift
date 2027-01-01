@@ -23,11 +23,8 @@ final class SafariExtensionTests: XCTestCase {
         XCTAssertEqual(script["js"] as? [String], ["content.js"])
         XCTAssertEqual(script["all_frames"] as? Bool, false)
 
-        // Google is missing ON PURPOSE: the operator allows it only after the security reader has passed the code (#3582). Then its
-        // line goes into the manifest, and this list becomes empty.
-        let notYet = ["accounts.google.com"]
-        let hosts = PasskeyAsk.passkeyHosts.keys.filter { !notYet.contains($0) }.sorted()
-        XCTAssertEqual(hosts, ["webauthn.io"])
+        let hosts = PasskeyAsk.passkeyHosts.keys.sorted()
+        XCTAssertEqual(hosts, ["accounts.google.com", "webauthn.io"])
         XCTAssertEqual(script["matches"] as? [String], hosts.map { "https://\($0)/robots.txt" })
 
         // App Store Connect refuses the upload without these two.
@@ -226,7 +223,7 @@ final class SafariExtensionTests: XCTestCase {
         let js = try page(run: "background.js")
         for sender in ["{ frameId: 1, url: 'https://webauthn.io/robots.txt' }", "{ frameId: 0, url: 'https://webauthn.io/' }", "{ frameId: 0 }",
                        "{ frameId: 0, url: 'https://webauthn.io.other.test/robots.txt' }", "{ frameId: 0, url: 'http://webauthn.io/robots.txt' }",
-                       "{ frameId: 0, url: 'https://accounts.google.com/robots.txt' }"] {
+                       "{ frameId: 0, url: 'https://accounts.google.com.other.test/robots.txt' }"] {
             XCTAssertEqual(value(js, "String(browser.heard({ kind: 'ask' }, \(sender))) + native.length"), "undefined0", sender)
         }
         js.evaluateScript("browser.heard({ kind: 'ask', page: 'https://other.test/robots.txt' }, { frameId: 0, url: 'https://webauthn.io/robots.txt?x' })")
