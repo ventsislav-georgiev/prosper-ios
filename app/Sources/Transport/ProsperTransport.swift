@@ -141,7 +141,8 @@ final class ProsperTransport: SessionTransport {
                            wakeId: o["wakeId"] as? String,
                            ops: SessionVerb.offered(o["ops"]),
                            server: text("server"), os: text("os"), name: text("name"), proto: proto,
-                           tls: MacKey.hash(o["tls"]))
+                           tls: MacKey.hash(o["tls"]),
+                           pages: Set((o["ops"] as? [String] ?? []).compactMap(MachineInfo.PageWord.init)))
     }
 
     func listSessions() async throws -> [DchSession] {

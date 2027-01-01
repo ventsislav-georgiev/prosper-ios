@@ -22,6 +22,9 @@ struct MachineInfo {
     /// #2945: the key proved by the connection this reply came on, with its state; nil: it came on port 8771.
     /// `ops` are that connection's: a word a Mac lists on 8772 alone is here only with a key.
     var key: MacKey? = nil
+    /// #3517: what `ops` lists of frame 0x39. No SessionVerb: no row of the app is for it.
+    var pages: Set<PageWord> = []
+    enum PageWord: String { case blocks = "web_blocks", carry = "web_carry" }
 
     /// #779: the newest protocol major this app speaks; a host on a newer one is refused.
     static let protoMajor = 1
