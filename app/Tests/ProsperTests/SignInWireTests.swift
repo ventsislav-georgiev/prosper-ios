@@ -72,6 +72,11 @@ final class SignInWireTests: XCTestCase {
         XCTAssertEqual(SignInConfirmation(.notConfirmed)?.key, "")
         XCTAssertEqual(SignInConfirmation(.confirmed(Self.hash))?.key, Self.hash)
         XCTAssertNil(SignInConfirmation(.unreadable))
+        XCTAssertNil(SignInConfirmation(.noRecord))
+        // The last character holds two bits that count for nothing: a second way to write the same 32 bytes.
+        let other = String(repeating: "A", count: 42)
+        XCTAssertEqual(PasskeyAsk.bytes(other + "B"), PasskeyAsk.bytes(other + "A"))
+        XCTAssertNil(SignInConfirmation(.confirmed(other + "B")))
         for wrong in ["", " ", String(Self.hash.dropLast()), Self.hash + "A", String(Self.hash.dropLast()) + "=", String(Self.hash.dropLast()) + "+", String(repeating: "\u{e9}", count: 21) + "a"] {
             XCTAssertNil(SignInConfirmation(.confirmed(wrong)), wrong)
         }
@@ -143,6 +148,9 @@ final class SignInWireTests: XCTestCase {
         XCTAssertEqual(refusal { try list([with(request, "kind", nil)], [Any]()) }?.code, .unreadable)
         XCTAssertEqual(refusal { try list([with(request, "asked", nil)], [Any]()) }?.code, .unreadable)
         XCTAssertEqual(refusal { try list([Any](), [with(login, "since", nil)]) }?.code, .unreadable)
+        XCTAssertEqual(refusal { try list([request, with(request, "target", "other")], [Any]()) }?.code, .unreadable, "the same id twice")
+        XCTAssertEqual(refusal { try list([Any](), [login, with(login, "target", "other")]) }?.code, .unreadable, "the same id twice")
+        XCTAssertNoThrow(try list([request], [with(login, "id", "si-1")]), "a request and a login may share one")
         for wrong in [(nil, [Any]()), ([Any](), nil), ([1], [Any]())] as [(Any?, Any?)] { XCTAssertEqual(refusal { try list(wrong.0, wrong.1) }?.code, .unreadable) }
         let name = "a\u{202E}pi\n\u{2028}\u{200B}" + String(repeating: "x", count: 100)
         XCTAssertEqual(try list([with(request, "session", name)], [Any]()).requests.first?.session, "api" + String(repeating: "x", count: 61))

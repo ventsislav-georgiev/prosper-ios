@@ -109,13 +109,13 @@ extension PasskeyAnswer.Refusal {
     var text: SignInText { self == .late ? .timedOut : .answerDoesNotFit }
 }
 
-/// #3581: what this phone knows of the key of a Mac. Three cases, as "could not be read" must never pass for "not confirmed".
+/// #3581: what this phone knows of the key of a Mac. "No record" and "could not be read" must never pass for "not confirmed".
 enum SignInMacKey: Sendable, PasskeyPrivate {
     /// The hash the person confirmed: the `tls` of the 0x18.
     case confirmed(String)
-    /// Known: the person has not confirmed this Mac, or took it back.
+    /// A record was read, and it says that the person has not confirmed this Mac, or took it back.
     case notConfirmed
-    case unreadable
+    case noRecord, unreadable
 
     var sizes: KeyValuePairs<String, Int> { if case .confirmed(let hash) = self { ["hash": hash.utf8.count] } else { ["hash": 0] } }
 }
@@ -129,11 +129,11 @@ struct SignInConfirmation: Equatable, Sendable, PasskeyPrivate {
     init?(_ known: SignInMacKey) {
         switch known {
         case .confirmed(let hash):
-            // 43 characters: SHA-256 as base64url without padding.
-            guard hash.utf8.count == 43, PasskeyAsk.bytes(hash)?.count == 32 else { return nil }
+            // SHA-256 as base64url without padding, in the one way to write it.
+            guard let bytes = PasskeyAsk.bytes(hash), bytes.count == 32, PasskeyAsk.text(bytes) == hash else { return nil }
             key = hash
         case .notConfirmed: key = ""
-        case .unreadable: return nil
+        case .noRecord, .unreadable: return nil
         }
     }
 }
@@ -265,8 +265,8 @@ enum SignInWire {
                             question: state == .question ? fields["question"].map(PasskeyAsk.Sent.init) : nil)
     }
 
-    /// One row that cannot be read makes the whole list unreadable: a login that is there must not be missing without a word. A request
-    /// of another `kind` is for a later version and is left out.
+    /// One row that cannot be read, or an id that stands twice, makes the whole list unreadable: a login that is there must not be
+    /// missing without a word. A request of another `kind` is for a later version and is left out.
     static func list(_ type: UInt8, _ payload: Data) throws(SignInRefusal) -> SignInList {
         let fields = try fields(type, payload)
         guard let requests = fields["requests"] as? [[String: Any]], let logins = fields["logins"] as? [[String: Any]] else { throw SignInRefusal(.unreadable) }
@@ -281,6 +281,7 @@ enum SignInWire {
             guard let (id, target, session, state) = names(row), let since = PasskeyAsk.whole(row["since"]) else { throw SignInRefusal(.unreadable) }
             list.logins.append(.init(id: id, target: target, session: session, state: state, since: since, until: PasskeyAsk.whole(row["until"])))
         }
+        guard Set(list.requests.map(\.id)).count == list.requests.count, Set(list.logins.map(\.id)).count == list.logins.count else { throw SignInRefusal(.unreadable) }
         return SignInList(requests: list.requests, logins: list.logins)
     }
 
