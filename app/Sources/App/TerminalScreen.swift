@@ -634,6 +634,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// On the key bar and over the terminal's bottom rows: the grid stays. With the numpad in the bar's place it
     /// lies on the keys.
     private func showVoice(_ voice: VoiceMode?) {
+        let had = voiceCard != nil
         voiceCard?.removeFromSuperview()
         voiceCard = nil
         guard let voice, let bar = shortcutBar else {
@@ -641,6 +642,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
                 voiceLoweredKeyboard = false
                 _ = tv.becomeFirstResponder()
             }
+            if had { animateKeyboard(nil, offset: lift) }   // after the keys: theirs counts
             return
         }
         lowerKeysForVoice()
@@ -655,7 +657,14 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             card.bottomAnchor.constraint(equalTo: bar.topAnchor),
         ])
+        if let thumb = scrollThumb {   // what can be seen ends at the card
+            let end = thumb.bottomAnchor.constraint(equalTo: card.topAnchor)
+            end.priority = .required - 1   // over the bar's
+            end.isActive = true
+        }
+        view.layoutIfNeeded()   // #3499: in its place at once, with its height: only the terminal slides
         voiceCard = card
+        animateKeyboard(nil, offset: lift)
     }
 
     /// Too little room over the keys (landscape): they go for the card's time, as for a panel.
@@ -1338,10 +1347,12 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         // A multiplier, so rotation and iPad resizing carry it along (#736).
         let share = thumb.widthAnchor.constraint(equalTo: tv.widthAnchor, multiplier: ScrollThumb.widthShare)
         share.priority = .required - 1
+        let end = thumb.bottomAnchor.constraint(equalTo: shortcutBar?.topAnchor ?? view.bottomAnchor)
+        end.priority = .init(1)   // #3499: the voice card's top goes first, and this must not pull that down
         NSLayoutConstraint.activate([
             thumb.rightAnchor.constraint(equalTo: view.rightAnchor),
             thumb.topAnchor.constraint(equalTo: tv.topAnchor),
-            thumb.bottomAnchor.constraint(equalTo: shortcutBar?.topAnchor ?? view.bottomAnchor),
+            end,
             thumb.widthAnchor.constraint(greaterThanOrEqualToConstant: ScrollThumb.minWidth),
             share,
         ])
@@ -1641,7 +1652,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         kbConstraint.constant = -overlap   // glue the shortcut bar to the keyboard top
         handle.keyboardShown = shown
         kbOverlap = shown ? overlap : 0
-        animateKeyboard(n, offset: shown ? caretLiftOffset(overlap: overlap) : 0)
+        animateKeyboard(n, offset: lift)
     }
 
     /// How far a keyboard at `end` (screen coordinates) reaches above the safe bottom, less
@@ -1687,6 +1698,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             voiceFitSize = view.bounds.size
             DispatchQueue.main.async { [weak self] in self?.fitVoice() }   // not from inside a layout
         }
+        if voiceCard != nil { relift() }   // #3499: it grows with its text, at once, and the terminal with it
         guard kbOverlap > 0, let f = kbFrame else { return }
         let overlap = keyboardOverlap(f)
         guard overlap > 0, overlap != kbOverlap else { return }
@@ -1702,7 +1714,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         shortcutBar?.isHidden = false   // and if the numpad left just before
         kbConstraint.constant = 0
         handle.keyboardShown = false
-        animateKeyboard(n, offset: 0)
+        animateKeyboard(n, offset: lift)
     }
 
     /// #2100: the top of the view shows whole rows only. Once rows have scrolled off, SwiftTerm
@@ -1739,13 +1751,25 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         CATransaction.commit()
     }
 
+    /// #3499: how much of the terminal's foot is covered: the keyboard's part, and the voice card on the bar.
+    private var covered: CGFloat { kbOverlap + (voiceCard?.bounds.height ?? 0) }
+
+    /// The lift over that. Once rows have scrolled off, the last one ends at the view's foot, under a row lower
+    /// (`clipPartialRow`). `caretLiftOffset` doesn't count that, and the card cut the last row. Not read from the
+    /// offset: that comes after the output.
+    private var lift: CGFloat {
+        let lift = caretLiftOffset(overlap: covered), term = tv.getTerminal()
+        guard voiceCard != nil, lift > 0, term.buffer.yDisp > 0 else { return lift }
+        return min(lift + max(0, tv.bounds.height - CGFloat(term.rows) * tv.caretFrame.height), covered)
+    }
+
     /// Re-run the lift as content streams in (output fills the screen, the caret
     /// drops to the bottom) while the keyboard is already up — so the bottom row
     /// keeps tracking just above the keyboard. Instant (no animation) to follow
     /// output smoothly; a no-op when the offset hasn't changed.
     private func relift() {
-        guard kbOverlap > 0 else { return }
-        let offset = caretLiftOffset(overlap: kbOverlap)
+        guard covered > 0 else { return }
+        let offset = lift
         let t = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
         if tv.transform != t { tv.transform = t; if !kbAnimating { clipPartialRow() } }
     }
@@ -2010,7 +2034,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private func handleCell(at p: CGPoint) -> (row: Int, col: Int) {
         let term = tv.getTerminal()
         let top = tv.convert(CGPoint(x: 0, y: view.safeAreaInsets.top), from: view).y
-        let bottom = tv.convert(CGPoint(x: 0, y: shortcutBar?.frame.minY ?? view.bounds.maxY), from: view).y
+        let bottom = tv.convert(CGPoint(x: 0, y: voiceCard?.frame.minY ?? shortcutBar?.frame.minY ?? view.bounds.maxY), from: view).y
         if !isRemoteScroll(term) {
             if p.y < top { tv.scrollUp(lines: 1) } else if p.y > bottom { tv.scrollDown(lines: 1) }
         }

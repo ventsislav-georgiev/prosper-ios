@@ -1,4 +1,5 @@
 @testable import Prosper
+import SwiftTerm
 import SwiftUI
 import XCTest
 
@@ -14,8 +15,8 @@ final class VoiceCardTests: XCTestCase {
         windows = []
     }
 
-    private func terminal(_ r: VoiceModeRig, _ size: CGSize, transport: SpyTransport = SpyTransport(), pastesImages: Bool = true, handle: TermHandle? = nil) throws -> TerminalHostVC {
-        let vc = TerminalHostVC(conn: SessionConnection(transport: transport, session: r.voice.session, pastesImages: pastesImages), handle: handle ?? TermHandle(voice: r.voice))
+    private func terminal(_ r: VoiceModeRig, _ size: CGSize, transport: SpyTransport = SpyTransport(), pastesImages: Bool = true, handle: TermHandle? = nil, conn: SessionConnection? = nil) throws -> TerminalHostVC {
+        let vc = TerminalHostVC(conn: conn ?? SessionConnection(transport: transport, session: r.voice.session, pastesImages: pastesImages), handle: handle ?? TermHandle(voice: r.voice))
         let w = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
         w.frame = CGRect(origin: .zero, size: size)
         if size.width > size.height { w.traitOverrides.verticalSizeClass = .compact }
@@ -105,6 +106,182 @@ final class VoiceCardTests: XCTestCase {
             vc.view.layoutIfNeeded()
             XCTAssertEqual(bar.frame, barFrame, "\(name): after it too")
         }
+    }
+
+    // MARK: #3499: the terminal over the card
+
+    /// The last drawn row's foot, and where the first whole row starts, in the host's view.
+    private func rows(_ vc: TerminalHostVC) throws -> (tv: TerminalView, first: CGFloat, last: CGFloat, cell: CGFloat) {
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView), t = tv.getTerminal()
+        let cell = tv.caretFrame.height
+        let row = (0..<t.rows).last { t.getLine(row: $0)?.hasAnyContent() == true } ?? 0
+        func foot(_ row: Int) -> CGFloat { tv.convert(CGPoint(x: 0, y: CGFloat(t.buffer.yDisp + row) * cell), to: vc.view).y }
+        return (tv, (0...t.rows).map(foot).first { $0 >= vc.view.safeAreaInsets.top - 0.5 } ?? .infinity, foot(row + 1), cell)
+    }
+    private func text(_ lines: Int) -> String { (1...lines).map { "line \($0) of what the agent types" }.joined(separator: "\r\n") }
+
+    /// A full terminal: the last row ends at the card, and a whole row shows.
+    private func checkLift(_ vc: TerminalHostVC, _ name: String, line: UInt = #line) throws {
+        vc.view.layoutIfNeeded()
+        let card = try XCTUnwrap(vc.voiceCard, name, line: line), r = try rows(vc)
+        print("LIFT \(name): card \(card.frame.minY) last \(r.last) first \(r.first) cell \(r.cell) height \(r.tv.bounds.height) ty \(r.tv.transform.ty)")
+        XCTAssertEqual(r.last, card.frame.minY, accuracy: 0.5, "\(name): the last row ends at the card", line: line)
+        if card.frame.minY - vc.view.safeAreaInsets.top >= r.cell { XCTAssertLessThanOrEqual(r.first + r.cell, card.frame.minY + 0.5, "\(name): a whole row shows", line: line) }
+        let strip = try XCTUnwrap(vc.view.subviews.first { "\(type(of: $0))" == "ScrollThumb" })
+        XCTAssertEqual(strip.frame.maxY, card.frame.minY, accuracy: 0.5, "\(name): the scroll strip ends there", line: line)
+    }
+
+    func testTheTerminalMovesUpOverTheCard() async throws {
+        let long = "look why the login test fails on the second run only, fix it, and tell me which of the two builds it came from before you push anything"
+        for (name, size, category) in [("upright", CGSize(width: 402, height: 700), UIContentSizeCategory.large), ("upright-4", CGSize(width: 402, height: 704), .large),
+                                       ("upright-8", CGSize(width: 402, height: 708), .large), ("upright-12", CGSize(width: 402, height: 712), .large),
+                                       ("narrow", CGSize(width: 320, height: 480), .large), ("largest-text", CGSize(width: 402, height: 700), .accessibilityExtraExtraExtraLarge),
+                                       ("side", CGSize(width: 874, height: 300), .large), ("side-largest", CGSize(width: 874, height: 300), .accessibilityExtraExtraExtraLarge)] {
+            let r = VoiceModeRig(DchSession(name: "s", alias: "login tests", state: "working", agent: "claude")), spy = SpyTransport()
+            let vc = try terminal(r, size, transport: spy)
+            windows.last?.traitOverrides.preferredContentSizeCategory = category
+            try await Task.sleep(nanoseconds: 300_000_000); vc.view.layoutIfNeeded()
+            let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView), grid = "\(vc.terminalSize)", bounds = tv.bounds.size
+            tv.feed(text: text(120)); vc.view.layoutIfNeeded()
+            XCTAssertEqual(tv.transform, .identity, name)
+            let before = try rows(vc).last
+            shot("lift-\(name)-before", vc.view)
+            r.voice.press()
+            XCTAssertNil(vc.view.layer.mask, "\(name): it slides, no half-row mask meanwhile")
+            XCTAssertNotNil(tv.layer.animationKeys(), name)
+            XCTAssertNil(vc.voiceCard?.layer.animationKeys(), "\(name): the card is in its place at once")
+            try checkLift(vc, "\(name) open")
+            await r.settle(); r.voice.showsHint = false; await r.settle()
+            try checkLift(vc, "\(name) small")
+            let small = try XCTUnwrap(vc.voiceCard).frame.minY
+            await r.settle(); r.hear(long); await r.settle()
+            try checkLift(vc, "\(name) grown")
+            if size.height > size.width { XCTAssertLessThan(try XCTUnwrap(vc.voiceCard).frame.minY, small - 10, "\(name): it grew") }
+            try await Task.sleep(nanoseconds: 400_000_000)
+            shot("lift-\(name)-open", vc.view)
+            r.voice.release(); await r.end(long); await r.told(); r.voice.showsHint = false; await r.settle()
+            try checkLift(vc, "\(name) shrunk")
+            r.voice.close()
+            XCTAssertEqual(tv.transform, .identity, "\(name): back")
+            XCTAssertEqual(try rows(vc).last, before, accuracy: 0.5, name)
+            XCTAssertEqual("\(vc.terminalSize)", grid, name)
+            XCTAssertEqual(tv.bounds.size, bounds, name)
+        }
+    }
+
+    private func post(_ name: Notification.Name, _ vc: TerminalHostVC, _ height: CGFloat) {
+        let v = vc.view.convert(vc.view.bounds, to: nil)
+        NotificationCenter.default.post(name: name, object: nil, userInfo: [
+            UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: v.maxY - height, width: v.width, height: height)),
+            UIResponder.keyboardAnimationDurationUserInfoKey: 0.2])
+    }
+
+    /// A terminal with text and the card with few words, its keyboard as the test posts it.
+    private func lifted(_ lines: String) async throws -> (r: VoiceModeRig, vc: TerminalHostVC, tv: TerminalView, feed: (String) -> Void) {
+        let r = VoiceModeRig(), conn = SessionConnection(transport: SpyTransport(), session: r.voice.session)
+        let vc = try terminal(r, CGSize(width: 402, height: 708), conn: conn)
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView)
+        tv.feed(text: lines); vc.view.layoutIfNeeded()
+        r.voice.toggle(); await r.settle(); r.voice.showsHint = false; await r.settle()
+        return (r, vc, tv, { conn.onBytes?(ArraySlice($0.utf8)) })
+    }
+    private func land() async throws { try await Task.sleep(nanoseconds: 400_000_000) }
+
+    func testTheLiftWithTheKeyboardAndTheCard() async throws {
+        let (r, vc, tv, _) = try await lifted(text(120))
+        let card = try XCTUnwrap(vc.voiceCard), bar = try XCTUnwrap(vc.view.subviews.first { $0 is ShortcutBar }), rest = bar.frame.minY
+        for _ in 0..<2 {
+            post(UIResponder.keyboardWillChangeFrameNotification, vc, 250)
+            XCTAssertEqual(bar.frame.minY, rest - 250 + vc.view.safeAreaInsets.bottom, accuracy: 0.5)
+            try checkLift(vc, "keyboard up"); try await land(); try checkLift(vc, "keyboard up, landed")
+            post(UIResponder.keyboardWillChangeFrameNotification, vc, 250)
+            XCTAssertNotNil(vc.view.layer.mask, "the same frame again moves nothing")
+            shot("lift-keyboard", vc.view)
+            // Its words come with the keyboard up: no room for all of them.
+            r.hear(String(repeating: "look why the login test fails ", count: 8)); await r.settle()
+            try checkLift(vc, "keyboard up, grown")
+            post(UIResponder.keyboardWillHideNotification, vc, 0)
+            XCTAssertEqual(bar.frame.minY, rest, accuracy: 0.5)
+            try checkLift(vc, "keyboard down"); try await land(); try checkLift(vc, "keyboard down, landed")
+            XCTAssertNotNil(vc.view.layer.mask, "the half row is hidden again")
+            post(UIResponder.keyboardWillHideNotification, vc, 0)
+            XCTAssertNotNil(vc.view.layer.mask, "nor does a second hide")
+            r.hear("look"); await r.settle()
+        }
+        // Closed over the keyboard: the keyboard's own lift is left, and closed while it goes: none.
+        post(UIResponder.keyboardWillChangeFrameNotification, vc, 250); try await land()
+        r.voice.close()
+        let strip = tv.bounds.height.truncatingRemainder(dividingBy: tv.caretFrame.height)
+        let covered = 250 - vc.view.safeAreaInsets.bottom   // never lifted by more; the strip's height is the phone's
+        XCTAssertEqual(tv.transform.ty, -min(covered - strip + 8, covered), accuracy: 0.5, "as before the card")
+        XCTAssertNil(card.superview)
+        r.voice.toggle(); await r.settle(); try checkLift(vc, "opened over the keyboard")
+        post(UIResponder.keyboardWillHideNotification, vc, 0)
+        r.voice.close(); try await land()
+        XCTAssertEqual(tv.transform, .identity)
+        XCTAssertNotNil(vc.view.layer.mask)
+    }
+
+    /// As the keyboard's: output moves it, the person's own scrolling doesn't.
+    func testTheLiftFollowsTheOutput() async throws {
+        let (r, vc, tv, feed) = try await lifted("one\r\ntwo")
+        XCTAssertEqual(tv.transform, .identity, "what is at the top stays there")
+        var near: [CGFloat] = []
+        for n in 1...60 {
+            feed("\r\nmore \(n)")
+            let last = try rows(vc).last, card = try XCTUnwrap(vc.voiceCard).frame.minY
+            XCTAssertLessThanOrEqual(last, card + 0.5, "row \(n)")
+            if tv.transform != .identity, last < card - 0.5 { near.append(card - last) }
+        }
+        XCTAssertGreaterThan(near.count, 3)
+        // The grid's last row has only the strip under it, whose height is the phone's.
+        let strip = tv.bounds.height.truncatingRemainder(dividingBy: tv.caretFrame.height)
+        for gap in near.dropLast() { XCTAssertEqual(gap, 8, accuracy: 0.5, "no more than it needs") }
+        XCTAssertEqual(try XCTUnwrap(near.last), min(8, strip), accuracy: 0.5, "the last row")
+        vc.view.layoutIfNeeded(); try checkLift(vc, "filled")
+        feed("\u{1b}[2J\u{1b}[Htop")
+        XCTAssertEqual(tv.transform, .identity, "cleared: back at the top")
+        feed((1...60).map { $0 % 4 == 0 ? "\r\n" : "\r\nline \($0)" }.joined() + "\r\nend")
+        vc.view.layoutIfNeeded()
+        let ty = tv.transform.ty
+        for n in 1...9 {
+            tv.scrollUp(lines: 1); tv.layoutIfNeeded()
+            XCTAssertEqual(tv.transform.ty, ty, accuracy: 0.5, "scrolled \(n)")
+        }
+        r.voice.close()
+        XCTAssertEqual(tv.transform, .identity)
+    }
+
+    func testASelectionUnderTheLift() async throws {
+        let (r, vc, tv, _) = try await lifted(text(120))
+        let cell = tv.caretFrame.size
+        func at(_ row: Int, _ col: CGFloat) -> CGPoint { CGPoint(x: col * cell.width, y: (CGFloat(row) + 0.5) * cell.height) }
+        // The last line, pressed where it shows, is the line that is selected.
+        let last = try rows(vc).last, line = tv.getTerminal().buffer.yDisp + tv.getTerminal().rows - 1
+        let p = vc.view.convert(CGPoint(x: 2.5 * cell.width, y: last - cell.height / 2), to: tv)
+        vc.selectWord(at: p)
+        XCTAssertEqual(vc.selection?.start.row, line)
+        // A handle dragged onto the card stays on the rows that show.
+        vc.selectWord(at: at(line - 6, 2.5))
+        let end = at(line - 6, 4)
+        vc.touchDown = end
+        _ = vc.dragHandle(.began, at: end)
+        r.hear(String(repeating: "look why the login test fails ", count: 8)); await r.settle()
+        tv.scrollUp(lines: 20); tv.layoutIfNeeded()
+        let card = try XCTUnwrap(vc.voiceCard)
+        _ = vc.dragHandle(.changed, at: vc.view.convert(CGPoint(x: 100, y: card.frame.minY + 1), to: tv))
+        _ = vc.dragHandle(.ended, at: vc.view.convert(CGPoint(x: 100, y: card.frame.minY + 1), to: tv))
+        let s = try XCTUnwrap(vc.selection), dragged = min(s.start.row, s.end.row)
+        XCTAssertLessThanOrEqual(tv.convert(CGPoint(x: 0, y: CGFloat(dragged + 1) * cell.height), to: vc.view).y, card.frame.minY + cell.height)
+        XCTAssertEqual(tv.getTerminal().buffer.yDisp, line - tv.getTerminal().rows + 1 - 19, "over the card's edge it scrolls on")
+    }
+
+    /// With no card to close nothing moves: the terminal is not laid out before it has its size.
+    func testNoCardNoLayout() throws {
+        let r = VoiceModeRig()
+        let vc = TerminalHostVC(conn: SessionConnection(transport: SpyTransport(), session: r.voice.session), handle: TermHandle(voice: r.voice))
+        vc.loadViewIfNeeded()
+        XCTAssertEqual(vc.view.subviews.first { $0 is TerminalView }?.bounds.size, .zero)
     }
 
     /// #3333: the Interrupt button, its text and what "?" says about it.
@@ -236,6 +413,7 @@ final class VoiceCardTests: XCTestCase {
         try await Task.sleep(nanoseconds: 800_000_000)
         let keys = try XCTUnwrap(vc.keyboardInputView as? TerminalKeyboard)
         r.voice.toggle(); r.hear("which port is it")
+        try rows(vc).tv.feed(text: text(120))
         let grid = vc.terminalSize, bar = try XCTUnwrap(vc.view.subviews.first { $0 is ShortcutBar })
         for hides in [false, true] {   // Hide Toolbar on the Numpad
             keys.showNumpad(false, animated: false)
@@ -244,7 +422,7 @@ final class VoiceCardTests: XCTestCase {
             try await Task.sleep(nanoseconds: 800_000_000)
             vc.view.layoutIfNeeded()
             let card = try XCTUnwrap(vc.voiceCard)
-            check(card, "numpad")
+            check(card, "numpad"); try checkLift(vc, "numpad \(hides)")
             XCTAssertNotNil(keys.window)
             XCTAssertEqual(bar.isHidden, hides)
             let top = keys.convert(keys.bounds, to: vc.view).minY
@@ -445,6 +623,7 @@ final class VoiceCardTests: XCTestCase {
         bare.vc.viewWillDisappear(false)
         let t = try turn()
         try await t.turn(upright: false); try await t.keys()
+        try rows(t.vc).tv.feed(text: text(120))
         XCTAssertLessThan(t.vc.clipsRoom(), TerminalHostVC.voiceMinRoom)
         try await t.card()
         XCTAssertFalse(t.handle.keyboardShown)
@@ -464,6 +643,7 @@ final class VoiceCardTests: XCTestCase {
                 XCTAssertEqual(bar.frame.maxY, keys.convert(keys.bounds, to: t.vc.view).minY, accuracy: 1, "on the keys")
             }
             XCTAssertEqual(t.grids, plain[upright], "the grid, once, as without a card")
+            try checkLift(t.vc, "turned, upright \(upright)")
         }
         XCTAssertEqual(t.r.voice.phase, .listening, "and the mic stays on")
         XCTAssertFalse(t.r.log.contains("mic cancel"))
