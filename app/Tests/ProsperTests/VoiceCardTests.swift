@@ -351,7 +351,7 @@ final class VoiceCardTests: XCTestCase {
         let vc = try terminal(VoiceModeRig(), CGSize(width: 402, height: 709), conn: conn)
         let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView), rows = tv.getTerminal().rows
         func write(_ text: String) { conn.onBytes?(ArraySlice(text.utf8)); vc.view.layoutIfNeeded() }
-        let erase = "\u{1b}[\(rows - 9);1H\u{1b}[J", draw = "\u{1b}[\(rows - 9);1H" + (0..<10).map { "menu \($0)" }.joined(separator: "\r\n")
+        let erase = "\u{1b}[?25l\u{1b}[\(rows - 9);1H\u{1b}[J", draw = "\u{1b}[\(rows - 9);1H" + (0..<10).map { "menu \($0)" }.joined(separator: "\r\n")
         write(text(120))   // with the keyboard down: what shows then counts once it is up
         post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land()
         let full = tv.transform.ty, cell = tv.caretFrame.height
@@ -383,6 +383,149 @@ final class VoiceCardTests: XCTestCase {
             tv.scrollDown(lines: up); tv.layoutIfNeeded()
             XCTAssertEqual(tv.transform.ty, full, accuracy: 0.1, "back after \(up), filled")
         }
+    }
+
+    // MARK: #3612: reading further up
+
+    private func bare(_ size: CGSize) throws -> (vc: TerminalHostVC, tv: TerminalView, bar: UIView, write: (String) -> Void) {
+        let conn = SessionConnection(transport: SpyTransport(), session: VoiceModeRig().voice.session)
+        let vc = try terminal(VoiceModeRig(), size, conn: conn)
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView), bar = try XCTUnwrap(vc.view.subviews.first { $0 is ShortcutBar })
+        return (vc, tv, bar, { conn.onBytes?(ArraySlice($0.utf8)); vc.view.layoutIfNeeded() })
+    }
+
+    private func resize(_ vc: TerminalHostVC, _ size: CGSize) {
+        vc.view.window?.frame.size = size
+        vc.view.frame.size = size
+        vc.view.layoutIfNeeded()
+    }
+
+    /// The lowest row: its text's number, and how far into that text the row ends.
+    private func lowest(_ tv: TerminalView) -> (text: Int, end: Int) {
+        let t = tv.getTerminal(), last = t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows - 1
+        var row = last
+        while t.getScrollInvariantLine(row: row)?.isWrapped == true { row -= 1 }
+        let text = (row...last).compactMap { t.getScrollInvariantLine(row: $0)?.translateToString(trimRight: $0 == last) }.joined()
+        return (Int(text.prefix(4)) ?? -1, text.count)
+    }
+
+    /// From half a row to a few of them on the side, more upright.
+    private func long(_ texts: ClosedRange<Int>) -> String {
+        texts.map { String(format: "%04d ", $0) + String(repeating: "abcdefghi ", count: [1, 9, 3, 31][$0 % 4]) }.joined(separator: "\r\n")
+    }
+    private let upright = CGSize(width: 402, height: 700), side = CGSize(width: 874, height: 340)
+
+    /// Turned to the side and back, and again: the same text is the lowest, whatever the session draws meanwhile.
+    func testTheReadingPlaceOverATurn() async throws {
+        for keys in [false, true] {
+            let (vc, tv, _, write) = try bare(upright)
+            if keys { post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land() }
+            write(long(1...90) + "\r\nend")
+            for up in [7, 1, 1, 1, 30, 60] {
+                tv.scrollUp(lines: up); tv.layoutIfNeeded()
+                let before = lowest(tv), name = "\(keys ? "keyboard, " : "")\(up) up, text \(before)"
+                for n in 1...3 {
+                    resize(vc, side)
+                    if keys { post(UIResponder.keyboardWillChangeFrameNotification, vc, 170); try await land() }
+                    write("\r\nmore"); try await Task.sleep(nanoseconds: 20_000_000)
+                    let wide = lowest(tv)
+                    XCTAssertEqual(wide.text, before.text, "\(name): on the side, turn \(n)")
+                    XCTAssertGreaterThanOrEqual(wide.end, before.end, "\(name): on the side, turn \(n)")
+                    XCTAssertLessThan(wide.end - before.end, tv.getTerminal().cols, "\(name): on the side, turn \(n)")
+                    resize(vc, upright)
+                    if keys { post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land() }
+                    write("\r\nmore"); try await Task.sleep(nanoseconds: 20_000_000)
+                    XCTAssertEqual("\(lowest(tv))", "\(before)", "\(name): back, turn \(n)")
+                }
+            }
+        }
+    }
+
+    /// Scrolled on the side, then upright: the place is the one read last.
+    func testTheReadingPlaceIsTheNewest() throws {
+        let (vc, tv, _, write) = try bare(upright)
+        write(long(1...90) + "\r\nend")
+        tv.scrollUp(lines: 40); tv.layoutIfNeeded()
+        resize(vc, side)
+        tv.scrollUp(lines: 20); tv.layoutIfNeeded()
+        let wide = lowest(tv)
+        resize(vc, upright)
+        XCTAssertEqual(lowest(tv).text, wide.text)
+        // At the live screen it stays there, output in the same frame as the turn included.
+        resize(vc, side)
+        tv.scroll(toPosition: 1); tv.layoutIfNeeded()
+        tv.feed(text: "\r\n" + text(90)); resize(vc, upright)
+        XCTAssertEqual(tv.contentOffset.y, tv.contentSize.height - tv.bounds.height, accuracy: 0.5, "live")
+    }
+
+    /// Upright the same text takes more rows: the oldest are dropped, the ones read among them.
+    func testAReadingPlaceThatIsDropped() throws {
+        let (vc, tv, _, write) = try bare(side)
+        write(long(1...900) + "\r\nend")
+        tv.scroll(toPosition: 0); tv.layoutIfNeeded()
+        let before = lowest(tv).text, t = tv.getTerminal()
+        resize(vc, upright)
+        let texts = (0..<t.rows).compactMap { t.getLine(row: $0)?.translateToString(trimRight: true) }.compactMap { Int($0.prefix(4)) }
+        XCTAssertGreaterThan(try XCTUnwrap(texts.first), before, "the text read was dropped")
+        XCTAssertLessThan(tv.contentOffset.y, tv.bounds.height, "near the oldest, not at the live screen")
+    }
+
+    /// The lowest row shown over the bar is whole, and no more than the cut one is hidden.
+    private func checkFoot(_ vc: TerminalHostVC, _ tv: TerminalView, _ bar: CGFloat, _ name: String, line: UInt = #line) {
+        vc.view.layoutIfNeeded()
+        let cell = tv.caretFrame.height, mask = tv.layer.mask?.frame
+        let foot = min(bar, mask.map { tv.convert(CGPoint(x: 0, y: $0.maxY), to: vc.view).y } ?? .infinity)
+        let rows = vc.view.convert(CGPoint(x: 0, y: foot), to: tv).y / cell
+        XCTAssertEqual(rows, rows.rounded(), accuracy: 0.05, "\(name): the lowest row is whole", line: line)
+        XCTAssertLessThan(bar - foot, cell - 0.5, "\(name): only the cut row is hidden", line: line)
+        if let mask { XCTAssertEqual(mask.minY, tv.contentOffset.y, accuracy: 0.5, "\(name): nothing hidden at the top", line: line) }
+    }
+
+    func testTheLowestRowIsWholeFurtherUp() async throws {
+        for (name, size, keys) in [("upright", upright, CGFloat(300)), ("side", side, 170)] {
+            let plain = try bare(size).tv, cell = plain.caretFrame.height
+            let pixel = (2 * cell - 1 / 3 - plain.bounds.height.truncatingRemainder(dividingBy: cell)).truncatingRemainder(dividingBy: cell)   // the lowest row a pixel short: not cut
+            for more in Array(stride(from: CGFloat(0), to: 18, by: 3)) + [pixel] {
+                let (vc, tv, bar, write) = try bare(CGSize(width: size.width, height: size.height + more)), name = "\(name)-\(Int(more))"
+                write(text(120))
+                for up in [1, 5, 200] {
+                    tv.scrollUp(lines: up); tv.layoutIfNeeded()
+                    checkFoot(vc, tv, bar.frame.minY, "\(name) \(up) up")
+                    write("\r\nmore"); checkFoot(vc, tv, bar.frame.minY, "\(name) \(up) up, output")
+                }
+                post(UIResponder.keyboardWillChangeFrameNotification, vc, keys)
+                XCTAssertNil(tv.layer.mask, "\(name): none while it slides")
+                try await land()
+                checkFoot(vc, tv, bar.frame.minY, "\(name) keyboard")
+                // Short live text: the lift is less than what the keyboard covers.
+                tv.scroll(toPosition: 1); tv.layoutIfNeeded()
+                XCTAssertNil(tv.layer.mask, "\(name): none at the live screen")
+                write("\u{1b}[2J\u{1b}[H" + Array(repeating: "short", count: tv.getTerminal().rows - 4).joined(separator: "\r\n"))
+                tv.scrollUp(lines: 30); tv.layoutIfNeeded()
+                XCTAssertLessThan(tv.transform.ty, 0, name)
+                checkFoot(vc, tv, bar.frame.minY, "\(name) keyboard, short")
+            }
+        }
+    }
+
+    /// The cursor on an empty row under the text: that row is over the bar too. A hidden cursor doesn't count.
+    func testTheCursorsRowOverTheKeyboard() async throws {
+        let (vc, tv, bar, write) = try bare(CGSize(width: 402, height: 709))
+        let rows = tv.getTerminal().rows, cell = tv.caretFrame.height
+        /// The foot of the screen's row `row`, from 0.
+        func foot(_ row: Int) -> CGFloat { tv.convert(CGPoint(x: 0, y: CGFloat(tv.getTerminal().buffer.yDisp + row + 1) * cell), to: vc.view).y }
+        write(text(120))
+        post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land()
+        for under in [0, 1, 3] {
+            write("\u{1b}[\(rows - 9);1H\u{1b}[J\u{1b}[\(rows - 9 + under);1H")   // the last text is on the row above
+            XCTAssertEqual(foot(rows - 10 + under), bar.frame.minY - 8, accuracy: 0.5, "the cursor \(under + 1) under the text")
+            write("\u{1b}[?25l")
+            XCTAssertEqual(foot(rows - 11), bar.frame.minY - 8, accuracy: 0.5, "hidden: the text alone")
+            write("\u{1b}[?25h")
+            XCTAssertEqual(foot(rows - 10 + under), bar.frame.minY - 8, accuracy: 0.5, "shown again")
+        }
+        write("\u{1b}[5;1H")
+        XCTAssertEqual(foot(rows - 11), bar.frame.minY - 8, accuracy: 0.5, "the cursor up in the text")
     }
 
     func testTheLastRowOverTheNumpad() async throws {

@@ -1735,6 +1735,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// The mask returns once, in the animation's completion, unless a newer animation began.
     /// Animating the mask along with the content was tried and failed QA: do not.
     func clipPartialRow() {
+        clipFoot()
         let cell = tv.caretFrame.height
         guard cell > 0, tv.bounds.height >= cell else { view.layer.mask = nil; return }
         var m = (tv.frame.minY - tv.contentOffset.y).truncatingRemainder(dividingBy: cell)
@@ -1750,6 +1751,20 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         mask.backgroundColor = UIColor.black.cgColor
         mask.frame = frame
         view.layer.mask = mask
+        CATransaction.commit()
+    }
+
+    /// #3612: further up SwiftTerm starts the view with a whole row, which cuts one at the foot: hidden there, as at the top.
+    private func clipFoot() {
+        let cell = tv.caretFrame.height, top = tv.contentOffset.y
+        guard cell > 0, tv.readsUp else { tv.layer.mask = nil; return }
+        let foot = top + tv.bounds.height - covered - tv.transform.ty   // where the bar or the card begins
+        let mask = tv.layer.mask ?? CALayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.backgroundColor = UIColor.black.cgColor
+        mask.frame = CGRect(x: 0, y: top, width: tv.bounds.width, height: ((foot + 0.5) / cell).rounded(.down) * cell - top)
+        tv.layer.mask = mask
         CATransaction.commit()
     }
 
@@ -1811,7 +1826,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         let gen = kbAnimGen
         // A move in flight counts: a numpad swap during it must not bring the mask back early.
         let moves = !joins && (kbAnimating || abs(target.ty - tv.transform.ty) >= 0.5)
-        if moves { kbAnimating = true; view.layer.mask = nil }
+        if moves { kbAnimating = true; view.layer.mask = nil; tv.layer.mask = nil }
         UIView.animate(withDuration: dur, animations: {
             self.tv.transform = target
             if !moves && !self.kbAnimating { self.clipPartialRow() }
@@ -2535,15 +2550,46 @@ private final class DchTerminalView: TerminalView {
     }
 
     override func layoutSubviews() {
-        super.layoutSubviews()
+        super.layoutSubviews()   // a new size rewraps the lines in here
         let t = getTerminal()
         if t.cols != lastCols || t.rows != lastRows {
             lastCols = t.cols
             lastRows = t.rows
+            showPlace()
             onResize?(t.cols, t.rows)
         }
+        if !readsUp { place = nil } else if place?.row != lowestRow { takePlace() }
         laidOut?()
     }
+
+    /// #3612: the lowest row shown while the person reads further up, as its text's first line and the cell in it where the
+    /// row ends: a rewrap keeps that line object, not its number. Taken after a layout pass, for a later one's new size, and
+    /// again only once another row (`row`) is the lowest: turned there and back it is the same one.
+    private var place: (line: BufferLine, end: Int, row: Int)?
+    private var lowestRow: Int { let t = getTerminal(); return t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows - 1 }
+
+    private func takePlace() {
+        let t = getTerminal()
+        var row = lowestRow, end = t.cols - 1
+        while t.getScrollInvariantLine(row: row)?.isWrapped == true { row -= 1; end += t.cols }
+        place = t.getScrollInvariantLine(row: row).map { ($0, end, lowestRow) }
+    }
+
+    /// The row with that text is the lowest again. SwiftTerm doesn't count the lines a rewrap adds or takes above it, and
+    /// goes to the live screen when the text gets shorter than the offset.
+    private func showPlace() {
+        guard let (line, end, _) = place else { return }
+        let t = getTerminal(), first = t.buffer.totalLinesTrimmed
+        var row = first
+        while let l = t.getScrollInvariantLine(row: row), l !== line { row += 1 }
+        guard t.getScrollInvariantLine(row: row) != nil else { place = nil; return }   // no longer kept: where SwiftTerm is
+        for _ in 0..<(end / t.cols) where t.getScrollInvariantLine(row: row + 1)?.isWrapped == true { row += 1 }
+        scrollTo(row: row + 1 - t.rows - first)
+        place?.row = lowestRow
+    }
+
+    /// The person reads further up: there are rows under the ones shown.
+    var readsUp: Bool { getTerminal().getScrollInvariantLine(row: lowestRow + 1) != nil }
 
     /// #2831: dropping the scrollback (ESC[3J, what `clear` sends) shortens the buffer without
     /// SwiftTerm telling the scroll view, which stayed scrolled past the end: a blank screen.
@@ -2559,11 +2605,18 @@ private final class DchTerminalView: TerminalView {
         setNeedsDisplay()   // an offset already right moves nothing, yet the rows under it changed
     }
 
-    /// The rows under the lowest non-empty one. nil while the person reads further up, where the live screen doesn't show.
+    /// SwiftTerm keeps it to itself. Full-screen programs and agents' menus hide the cursor and leave it anywhere.
+    private var cursorHidden = false
+    override func showCursor(source: Terminal) { super.showCursor(source: source); cursorHidden = false }
+    override func hideCursor(source: Terminal) { super.hideCursor(source: source); cursorHidden = true }
+
+    /// The rows under the lowest non-empty one, the cursor's own counted as text (#3612). nil while the person reads
+    /// further up, where the live screen doesn't show.
     func emptyRows() -> Int? {
         let t = getTerminal()
-        guard t.getScrollInvariantLine(row: t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows) == nil else { return nil }
-        return (0..<t.rows).first { t.getLine(row: t.rows - 1 - $0)?.hasAnyContent() == true } ?? max(0, t.rows - 1)
+        guard !readsUp else { return nil }
+        let cursor = cursorHidden ? -1 : t.getCursorLocation().y
+        return (0..<t.rows).first { t.rows - 1 - $0 == cursor || t.getLine(row: t.rows - 1 - $0)?.hasAnyContent() == true } ?? max(0, t.rows - 1)
     }
 
     /// Y (tv-local, pre-transform) of the bottom edge of the lowest non-empty row.
