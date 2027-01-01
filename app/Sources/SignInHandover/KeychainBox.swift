@@ -65,6 +65,8 @@ struct KeychainBox: HandoverBox {
     var service = "eu.illegible.prosperios.sign-in"
     var prefix: () -> String? = { KeychainPrefix.shared.value }
     var copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
+    var put: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
+    var change: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate
 
     /// The app and the extension, nobody else: not the App Group, which the keyboards have too.
     static let shared = KeychainBox(suffix: "eu.illegible.prosperios.passkey-trial")
@@ -80,7 +82,18 @@ struct KeychainBox: HandoverBox {
 
     func add(_ key: String, _ data: Data) -> Bool {
         query(key, [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly])
-            .map { SecItemAdd($0, nil) == errSecSuccess } ?? false
+            .map { put($0, nil) == errSecSuccess } ?? false
+    }
+
+    /// #3586: in place of what is there, in one step: at no moment is there neither.
+    func replace(_ key: String, _ data: Data) -> Bool {
+        guard let item = query(key) else { return false }
+        let new: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        switch change(item, new as CFDictionary) {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return add(key, data)
+        default: return false
+        }
     }
 
     func read(_ key: String) -> HandoverRead<Data> { read(query(key, [kSecReturnData: true])) { $0 as? Data } }

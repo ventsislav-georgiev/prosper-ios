@@ -7,12 +7,17 @@ final class HandoverMemoryBox: HandoverBox {
     var isLocked = false, refusesRead = false, refusesRemove = false, refusesAdd = false, trialErased = 0
     /// The one item that cannot be removed.
     var stuck: String?
+    /// The other program writes between the read and what comes after it.
+    var afterRead: () -> Void = {}
     func add(_ key: String, _ data: Data) -> Bool {
         guard !isLocked, !refusesAdd, items[key] == nil else { return false }
         items[key] = data
         return true
     }
-    func all() -> HandoverRead<[String: Data]> { isLocked || refusesRead ? .refused : items.isEmpty ? .nothing : .found(items) }
+    func all() -> HandoverRead<[String: Data]> {
+        defer { afterRead() }
+        return isLocked || refusesRead ? .refused : items.isEmpty ? .nothing : .found(items)
+    }
     func remove(_ key: String?) -> Bool {
         guard !refusesRemove, key == nil || key != stuck else { return false }
         if let key { items[key] = nil } else { items = [:] }
@@ -298,11 +303,32 @@ final class HandoverTests: XCTestCase {
         XCTAssertTrue(reply("state").isEmpty)
     }
 
+    /// #3586: the same cleaning as on the cards, marks too.
     func testTheNameOfTheMacIsOneShortLine() throws {
-        for (name, want) in [(" My\n\u{202E}Mac\u{0} ", "My Mac"), ("a\u{2028}b\u{200F}c", "a b c"), (String(repeating: "x", count: 90), String(repeating: "x", count: 40)), ("Büro 2", "Büro 2")] {
+        let marks = String(repeating: "\u{301}", count: 500)
+        for (name, want) in [(" My\n\u{202E}Mac\u{0} ", "My Mac"), ("a\u{2028}b\u{200F}c", "a bc"), (String(repeating: "x", count: 90), String(repeating: "x", count: 64)),
+                             ("Büro 2", "Büro 2"), ("x" + marks + "y", "x\u{301}\u{301}y")] {
             try write(mac: name)
-            XCTAssertEqual(reply("ask")["mac"] as? String, want)
+            let got = try XCTUnwrap(reply("ask")["mac"] as? String)
+            XCTAssertEqual(Array(got.unicodeScalars), Array(want.unicodeScalars))
+            XCTAssertEqual(got, SignInNames(mac: name).mac)
         }
+    }
+
+    /// #3586, N2 of #3582: the extension reads an old question that is over, and the app writes the new one before the old one is erased.
+    func testAnOldQuestionThatIsErasedLeavesTheNewOne() throws {
+        try write()
+        later = 180
+        let new = "q-00000000-0000-4000-8000-000000000002", app = store
+        let fresh = HandoverEnd(end: PasskeyEnd(until: nil, arrived: S.arrived + .seconds(180)), arrived: date + 180)
+        let ask = try S.ask(["q": new])
+        box.afterRead = { [box] in
+            box.afterRead = {}
+            XCTAssertTrue(app.write(ask, end: fresh, mac: "Studio"))
+        }
+        XCTAssertTrue(reply("ask").isEmpty, "it has read the old one")
+        XCTAssertEqual(reply("ask")["q"] as? String, new)
+        XCTAssertEqual(left(), "ran")
     }
 
     func testPrintingShowsSizesOnly() throws {

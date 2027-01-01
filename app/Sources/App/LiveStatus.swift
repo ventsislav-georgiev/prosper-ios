@@ -235,6 +235,15 @@ extension LiveTarget {
     }
 }
 
+/// #3586: what a push is for. One that calls itself a sign-in and is not a good one leads nowhere.
+enum LivePush: Equatable {
+    case signIn(SignInPush?), session(LiveTarget)
+
+    init(userInfo: [AnyHashable: Any]) {
+        self = userInfo["kind"] as? String == SignInPush.kind ? .signIn(SignInPush(userInfo: userInfo)) : .session(LiveTarget(userInfo: userInfo))
+    }
+}
+
 extension Data {
     var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
@@ -270,6 +279,29 @@ final class LiveStatus: ObservableObject {
     /// #2773: a channel alert that arrived with Prosper in front, so an open channel
     /// screen for that Mac refreshes its feed.
     @Published private(set) var channelPing: LiveTarget?
+
+    /// #3586: a push of a sign-in that was tapped, or that came with Prosper in front, until the model has taken it.
+    @Published var tappedSignIn: SignInPush?
+    @Published var arrivedSignIn: SignInPush?
+
+    func tapped(_ push: LivePush) {
+        switch push {
+        case .signIn(let push): if let push { tappedSignIn = push }
+        case .session(let to): target = to
+        }
+    }
+
+    /// Whether it banners with Prosper in front. Not a sign-in that says nothing good, nor our own "Your Mac waits": the person is here.
+    func presented(_ push: LivePush) -> Bool {
+        switch push {
+        case .signIn(let push):
+            if let push { arrivedSignIn = push }
+            return push != nil
+        case .session(let to):
+            presented(to)
+            return to.banners(over: attached)
+        }
+    }
 
     /// An alert shown in the foreground: a channel one pings the channel screen.
     func presented(_ target: LiveTarget) {
@@ -574,17 +606,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async
         -> UNNotificationPresentationOptions {
-        let target = LiveTarget(userInfo: notification.request.content.userInfo)
-        let onScreen = await MainActor.run {
-            LiveStatus.shared.presented(target)
-            return LiveStatus.shared.attached
-        }
-        return target.banners(over: onScreen) ? [.banner, .list, .sound] : []
+        let push = LivePush(userInfo: notification.request.content.userInfo)
+        return await MainActor.run { LiveStatus.shared.presented(push) } ? [.banner, .list, .sound] : []
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse) async {
-        let target = LiveTarget(userInfo: response.notification.request.content.userInfo)
-        await MainActor.run { LiveStatus.shared.target = target }
+        let push = LivePush(userInfo: response.notification.request.content.userInfo)
+        await MainActor.run { LiveStatus.shared.tapped(push) }
     }
 }

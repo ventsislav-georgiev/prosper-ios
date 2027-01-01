@@ -52,7 +52,13 @@ struct HandoverStore {
     var date: () -> Date = { Date() }
 
     static func key(_ kind: HandoverItem.Kind, _ q: String) -> String { "\(kind.rawValue)-\(q)" }
-    static let question = HandoverItem.Kind.question.rawValue, check = HandoverItem.Kind.check.rawValue
+    static let check = HandoverItem.Kind.check.rawValue
+
+    /// #3586: the one the app asks now. Its `q` stands in the key: whoever erases an old one that is over never takes away the new one that the
+    /// app wrote meanwhile.
+    static func question(in items: [String: HandoverItem]) -> HandoverItem? {
+        items.first { $0.key == key(.question, $0.value.q) }?.value
+    }
 
     /// What still counts. Erases what is over, or is none of ours: nobody else does, and the items stay when the app is removed.
     func live() -> HandoverRead<[String: HandoverItem]> {
@@ -87,7 +93,7 @@ struct HandoverStore {
                 guard box.remove(key) else { return false }
             }
         }
-        return add(Self.question, item)
+        return add(Self.key(.question, item.q), item)
     }
 
     /// After the answer was read, after Refuse, and when it is over.
@@ -123,7 +129,7 @@ struct HandoverHandler {
         if kind == "state" {
             return q.flatMap { items[HandoverStore.key(.sent, $0)] }?.page == page ? ["sent": true] : [:]
         }
-        guard let item = items[HandoverStore.question], item.page == page, let question = item.question else {
+        guard let item = HandoverStore.question(in: items), item.page == page, let question = item.question else {
             return kind == "ask" && items[HandoverStore.check]?.page == page ? ["check": true] : [:]
         }
         guard items[HandoverStore.key(.answer, item.q)] == nil, kind == "ask" || q == item.q else { return [:] }

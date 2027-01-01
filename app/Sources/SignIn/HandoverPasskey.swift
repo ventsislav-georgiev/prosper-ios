@@ -16,7 +16,7 @@ extension HandoverStore {
     /// In place of whatever is there. `mac`: its name, for the panel. False: nothing was stored, so do not open Safari.
     func write(_ ask: PasskeyAsk, end: HandoverEnd, mac: String) -> Bool {
         write(HandoverItem(q: ask.q, host: ask.host, end: end, question: .init(
-            rpId: ask.rpId, challenge: PasskeyAsk.text(ask.challenge), keyIds: ask.keyIds.map(PasskeyAsk.text), mac: Self.line(mac))))
+            rpId: ask.rpId, challenge: PasskeyAsk.text(ask.challenge), keyIds: ask.keyIds.map(PasskeyAsk.text), mac: SignInNames(mac: mac).mac)))
     }
 
     /// `.nothing`: no sign of the extension, or the question is over.
@@ -27,7 +27,7 @@ extension HandoverStore {
         case .nothing: return .nothing
         case .found(let found): items = found
         }
-        guard let q = items[Self.question]?.q else { return .nothing }
+        guard let q = Self.question(in: items)?.q else { return .nothing }
         if let answer = items[Self.key(.answer, q)]?.answer {
             func bytes(_ key: String) -> Data { PasskeyAsk.bytes(answer[key]) ?? Data() }   // PasskeyAnswer refuses an empty one
             return .found(.answer(q: q, .init(keyId: bytes("keyId"), clientDataJSON: bytes("clientDataJSON"),
@@ -50,14 +50,4 @@ extension HandoverStore {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in _ = store.live() }
     }
 
-    /// A name that the Mac wrote, as one short line: no breaks, no signs that turn the direction of the text.
-    private static func line(_ name: String) -> String {
-        let plain = String(String.UnicodeScalarView(name.unicodeScalars.map { scalar in
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .surrogate, .unassigned: " "
-            default: scalar
-            }
-        }))
-        return String(plain.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
-    }
 }

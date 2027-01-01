@@ -19,22 +19,11 @@ import Foundation
     func close()
 }
 
-/// #3583: what is read from a keychain. Three cases, as "locked" must never pass for "nothing there".
-enum SignInRead<Value> {
-    case found(Value)
-    case nothing
-    /// The phone is locked, or the keychain says no: it is read again later.
-    case refused
-}
-
-/// #3583: what Safari's extension left.
-enum SignInHanded {
-    /// It took the question and has no answer yet.
-    case ran
-    /// The sheet was closed, or there is no passkey: iOS says the same for both. The place for the answer is still free.
-    case noAnswer
-    case answer(q: String, PasskeyAnswer.Raw)
-}
+// #3586: the real parts of #3582 in place of the seams' own types.
+typealias SignInRead = HandoverRead
+typealias SignInHanded = HandoverGiven
+typealias SignInEnd = HandoverEnd
+extension HandoverStore: SignInHandover {}
 
 /// #3583: the one item that the app shares with Safari's extension.
 @MainActor protocol SignInHandover {
@@ -53,19 +42,6 @@ enum SignInHanded {
     func write(_ record: SignInRecord) -> Bool
     func read() -> SignInRead<SignInRecord>
     func erase()
-}
-
-/// #3583: the end of a question by two clocks. PasskeyEnd counts from the start of the phone: after a restart a stored one could count
-/// again. So the date of the arrival is kept as well, and it is over when either clock says so.
-struct SignInEnd: Equatable, Codable, Sendable {
-    let end: PasskeyEnd
-    let arrived: Date
-
-    /// Also when the date is before the arrival.
-    func isOver(at now: ContinuousClock.Instant, date: Date) -> Bool {
-        let passed = date.timeIntervalSince(arrived)
-        return end.secondsLeft(at: now) == nil || passed < 0 || passed >= (end.ends - end.arrived) / .seconds(1)
-    }
 }
 
 /// #3583: what the app must still know when iOS has ended it while the person was in Safari.

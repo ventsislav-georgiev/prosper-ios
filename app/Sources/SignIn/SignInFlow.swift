@@ -80,6 +80,9 @@ struct SignInShown: Equatable, Sendable, PasskeyPrivate {
         (self.now, self.date, self.nap, self.known) = (now, date, nap, known)
     }
 
+    /// #3586: the sign-in that goes on, by the hash of its Mac and its id.
+    var underWay: (mac: String, id: String)? { run.flatMap { $0.isOver ? nil : ($0.mac, $0.id) } }
+
     // MARK: what the person and iOS do
 
     /// "Open" on card 1. `mac`: the hash of its key that the person confirmed. False: another sign-in comes first.
@@ -115,6 +118,11 @@ struct SignInShown: Equatable, Sendable, PasskeyPrivate {
     /// "I Have No Passkey Here".
     func hasNoPasskey() {
         if let run, !run.isOver, run.answer == nil, let ask = run.question?.ask { end(run, .cannot(id: run.id, q: ask.q, .noPasskey), .noPasskey) }
+    }
+
+    /// #3586: the person has read how it ended.
+    func done() {
+        if underWay == nil { shown = nil }
     }
 
     /// At every start of the app, every time it comes to the front, and when the phone is unlocked.

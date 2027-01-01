@@ -78,6 +78,8 @@ enum MachineRef: Hashable {
 /// or the machine picker if there's no machine saved yet.
 struct HomeView: View {
     @StateObject private var store: MachineStore
+    /// #3586: the one sign-in with a passkey, over the same saved Macs.
+    @StateObject private var signIn: SignInModel
     @StateObject private var account = AccountStore()
     @ObservedObject private var live = LiveStatus.shared
     @ObservedObject private var dictation = DictationService.shared
@@ -87,7 +89,9 @@ struct HomeView: View {
 
     /// `store`, `route`: the tests'.
     init(store: MachineStore? = nil, route: Route? = nil) {
-        _store = StateObject(wrappedValue: store ?? MachineStore())
+        let saved = OneStore(store)
+        _store = StateObject(wrappedValue: saved.store)
+        _signIn = StateObject(wrappedValue: SignInModel(store: saved.store))
         var p = NavigationPath()
         if let route { p.append(route) }
         switch uiScreen {                        // screenshot deep-links (env-gated)
@@ -141,6 +145,7 @@ struct HomeView: View {
                 }
             }
         }
+        .task { signIn.start(live) }
         .onOpenURL { open($0) }
         // Shortcuts, the controls and the Action Button (#611): their link, taken once. On
         // the next turn: cleared inside the publish, the link would be stored back after.
@@ -221,6 +226,13 @@ struct HomeView: View {
             }
         }
     }
+}
+
+/// #3586: one store for two StateObjects, and none for a HomeView that SwiftUI makes and never uses.
+@MainActor private final class OneStore {
+    private let given: MachineStore?
+    lazy var store = given ?? MachineStore()
+    init(_ given: MachineStore?) { self.given = given }
 }
 
 /// Display title for the offline demo machine row.
