@@ -97,7 +97,9 @@ struct ForgetKeyPage: View {
     @ObservedObject var store: MachineStore
     let id: UUID
     @State private var typed = ""
+    @State private var untold: String?   // #3585: the Mac may not have heard it
     @Environment(\.dismiss) private var dismiss
+    private var leaves: Bool { store.leaving.contains(id) }
 
     static func warning(_ label: String) -> String {
         "Do this only when you know why “\(label)” shows another key: it was erased or replaced, or someone made a new key on it. If you do not know, leave it: something could be posing as your Mac."
@@ -120,14 +122,17 @@ struct ForgetKeyPage: View {
                 Section { Text(Self.warning(m.label)) } footer: { Text(Self.after(m.label)) }
                 Section("Type “\(m.label)” to go on") {
                     TextField(m.label, text: $typed).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Button("Forget Key", role: .destructive) {
-                        store.update(id) { $0.forgetKey() }
-                        dismiss()
+                    Button(leaves ? "Forgetting…" : "Forget Key", role: .destructive) {
+                        Task { if await store.leave(id, .forgetKey) { untold = m.label } else { dismiss() } }   // #3585
                     }
-                    .disabled(!Self.matches(typed, m.label))
+                    .disabled(leaves || !Self.matches(typed, m.label))
                 }
             }
             .navigationTitle("Forget This Mac's Key")
+            .navigationBarBackButtonHidden(leaves)   // what it came to is said here
+            .alert("The Mac was not told", isPresented: Binding(get: { untold != nil }, set: { if !$0 { untold = nil } })) {
+                Button("OK") { dismiss() }
+            } message: { Text(MachineStore.untoldText(untold ?? "")) }
             .navigationBarTitleDisplayMode(.inline)
         }
     }

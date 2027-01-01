@@ -96,6 +96,10 @@ struct Machine: Codable, Identifiable, Equatable {
 @MainActor
 final class MachineStore: ObservableObject {
     @Published var machines: [Machine] { didSet { persist() } }
+    /// #3585: on their way out (`leave`): the key is still saved, and the phone confirms it no more.
+    @Published var leaving: Set<UUID> = []
+    /// #3585: the name of a removed Mac that may not have heard it; until the person has read so.
+    @Published var untold: String?
 
     private let key = SavedMacs.appKey
     private let defaults: UserDefaults
@@ -129,8 +133,6 @@ final class MachineStore: ObservableObject {
     }
 
     func add(_ m: Machine) { machines.append(m) }
-
-    func remove(_ m: Machine) { machines.removeAll { $0.id == m.id } }
 
     /// Overwrite identity + cached wake for a machine after a handshake (PLAN §3:
     /// refresh-overwrite, not first-write-wins). No-op if the machine is gone.

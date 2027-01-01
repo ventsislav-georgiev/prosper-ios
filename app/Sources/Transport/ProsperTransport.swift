@@ -1077,24 +1077,24 @@ enum FrameCodec {
     }
 
     /// The next frame, `buf` keeping what came past it: a reply of several frames (#621).
-    static func read(from conn: NWConnection, _ buf: inout Data) async throws -> (UInt8, Data) {
+    static func read(from conn: NWConnection, _ buf: inout Data, max: Int = maxFrame) async throws -> (UInt8, Data) {
         while true {
-            if let frame = try pop(&buf) { return frame }
+            if let frame = try pop(&buf, max: max) { return frame }
             let chunk = try await receive(conn)
             if chunk.isEmpty { throw TransportError.protocolError(closedEarly) }
             buf.append(chunk)
         }
     }
 
-    /// Pop one complete frame from `buf` if present (consumes it). Throws on oversized frames.
-    static func pop(_ buf: inout Data) throws -> (UInt8, Data)? {
+    /// Pop one complete frame from `buf` if present (consumes it). Throws on oversized frames, on the header alone.
+    static func pop(_ buf: inout Data, max: Int = maxFrame) throws -> (UInt8, Data)? {
         guard buf.count >= 5 else { return nil }
         let type = buf[buf.startIndex]
         let len = buf.withUnsafeBytes { raw -> Int in
             let b = raw.baseAddress!.advanced(by: 1).assumingMemoryBound(to: UInt8.self)
             return (Int(b[0]) << 24) | (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
         }
-        guard len <= maxFrame else { throw TransportError.protocolError("frame too large") }
+        guard len <= max else { throw TransportError.protocolError("frame too large") }
         guard buf.count >= 5 + len else { return nil }
         let start = buf.index(buf.startIndex, offsetBy: 5)
         let payload = buf.subdata(in: start..<buf.index(start, offsetBy: len))

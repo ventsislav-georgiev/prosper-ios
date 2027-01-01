@@ -83,6 +83,7 @@ final class MacKeyTests: XCTestCase {
     private var ports: [Port] = []
     private let id = UUID()
     private let savedRead = SavedMacs.read
+    private let savedTransport = SavedSignInMacs.transport
 
     override func setUp() async throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -90,12 +91,14 @@ final class MacKeyTests: XCTestCase {
         store = MachineStore(defaults: defaults)
         let defaults = defaults!
         SavedMacs.read = { SavedMacs.data(inExtension: false, app: defaults) }
+        SavedSignInMacs.transport = { ProsperTransport(host: $0, port: 1, securePort: 1, mac: .mac($1)) }   // #3585: nothing listens there
     }
 
     override func tearDown() async throws {
         ports.forEach { $0.listener.cancel() }
         ports = []
         SavedMacs.read = savedRead
+        SavedSignInMacs.transport = savedTransport
         ProsperTransport.allowsLoopback = true
         defaults.removePersistentDomain(forName: suite)
     }
@@ -336,7 +339,7 @@ final class MacKeyTests: XCTestCase {
         let plain = try await port()
         save(nil)
         let mac = store.machines[0], t = transport(plain.number, plain.number)
-        store.remove(mac)
+        _ = await store.leave(mac.id, .remove)
         let list = await fails("list") { _ = try await t.listSessions() }
         XCTAssertEqual(list, "macRemoved")
         XCTAssertEqual(plain.accepted.v, 0)

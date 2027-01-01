@@ -266,6 +266,7 @@ enum SessionVerb: String {
     case createGroup = "create_group"   // #2084: create's "group"; dch lists it only with create
     case ctlTell = "ctl-tell"   // #3331: ctl's --tell, a voice message; only while the Mac's dch knows it
     case ctlInterrupt = "ctl-interrupt"   // #3333: ctl's --interrupt, one checked Escape; dch 1.316.0+
+    case signIn = "signin_passkey"   // #3585: signIn 0x36; counts only from a connection to port 8772
 
     /// The verbs in a machineInfo `ops` value; unknown names and a missing key give none.
     /// clipboard_max_side without clipboard is none either.

@@ -272,8 +272,11 @@ struct ConnectScreen: View {
                     }
                     Button { editing = m } label: { Label("Edit", systemImage: "pencil") }
                         .font(.callout)
-                    Button(role: .destructive) { store.remove(m) } label: { Label("Remove", systemImage: "trash") }
+                    Button(role: .destructive) {
+                        Task { if await store.leave(m.id, .remove) { store.untold = m.label } }   // #3585
+                    } label: { Label(store.leaving.contains(m.id) ? "Removing…" : "Remove", systemImage: "trash") }
                         .font(.callout)
+                        .disabled(store.leaving.contains(m.id))
                 }
             }
             Section {
@@ -295,6 +298,9 @@ struct ConnectScreen: View {
             } footer: { Text("Explore a sample session — no machine required.") }
         }
         .navigationTitle("Machines")
+        .alert("The Mac was not told", isPresented: Binding(get: { store.untold != nil }, set: { if !$0 { store.untold = nil } })) {
+            Button("OK") { store.untold = nil }
+        } message: { Text(MachineStore.untoldText(store.untold ?? "")) }
         .toolbar { helpButton($showHelp) }
         .sheet(isPresented: $showHelp) { HelpView() }
         .sheet(item: $editing) { m in MachineEditor(store: store, draft: m) }
@@ -820,7 +826,7 @@ struct SessionListView: View {
     /// its ops changes the key, and the stream takes over again.
     private func recheckWatch() async {
         watchRetry = Date().addingTimeInterval(SessionWatch.retry)
-        guard let t = transport as? ProsperTransport, let info = try? await t.machineInfo(), !Task.isCancelled,
+        guard let t = transport as? ProsperTransport, let info = try? await store.machineInfo(over: t), !Task.isCancelled,
               info.ops.contains(.watch), MachineInfo.supports(info.proto) else { return }
         watchRetry = nil
         SidekickSync.offer(info.ops, over: t)
@@ -890,7 +896,7 @@ struct SessionListView: View {
         // #779: a host refused for a newer protocol gets only the 0x08 that may lift it.
         if let m = liveMachine, !MachineInfo.supports(m.proto), let t = transport as? ProsperTransport {
             loading = true
-            let info = try? await t.machineInfo()
+            let info = try? await store.machineInfo(over: t)
             loading = false
             if let info { store.update(m.id) { $0.adopt(info) } }
             guard MachineInfo.supports(info?.proto ?? m.proto) else { busyWait = nil; return refuse() }
@@ -1001,7 +1007,7 @@ struct SessionListView: View {
     /// never reply → left untouched.
     private func handshake() async {
         guard let m = machine, let t = transport as? ProsperTransport else { return }
-        guard let info = try? await t.machineInfo() else { return }
+        guard let info = try? await store.machineInfo(over: t) else { return }
         store.update(m.id) { $0.adopt(info) }
         // #779: a newer protocol: nothing more goes to this host, the syncs below included.
         guard MachineInfo.supports(info.proto) else { return refuse() }
@@ -1118,6 +1124,7 @@ extension SessionVerb {
         case .ctl, .xray: "X-ray"   // #2083: never shown, a failed read is only logged
         case .ctlTell: "Voice message"   // #3331: never shown, voice mode says it in its own words
         case .ctlInterrupt: "Interrupt"   // #3333: never shown, as ctlTell's
+        case .signIn: "Sign-in"   // #3585: never shown, its cards say it in their own words
         }
     }
 }
