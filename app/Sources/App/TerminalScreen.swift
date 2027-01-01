@@ -256,6 +256,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     private var pendingRemoteScroll = 0            // jog lines held for the next batch
     private var lastRemoteScrollSend: CFTimeInterval = 0
     private var kbOverlap: CGFloat = 0   // keyboard cover height while shown (for live re-lift)
+    private var emptyRows = 0   // the live screen's, under its text, when it last showed (#3510)
     private var kbAnimGen = 0            // #2108: newest keyboard animation; a stale completion leaves the mask alone
     private var kbAnimating = false      // #2108: the mask stays off while the content slides
     private var kbFrame: CGRect?         // last keyboard frame (screen coords), re-applied after rotation
@@ -521,6 +522,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         tv.laidOut = { [weak self] in   // #2830: the offset moved, the first whole row may have too
             guard let self, !self.kbAnimating else { return }
             self.clipPartialRow()
+            if let n = self.tv.emptyRows(), n != self.emptyRows { self.relift() }   // #3510: back from reading further up
         }
         tv.onSelectionEnded = { [weak self] in self?.selection = nil }
         tv.onCopy = { [weak self] in
@@ -642,7 +644,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
                 voiceLoweredKeyboard = false
                 _ = tv.becomeFirstResponder()
             }
-            if had { animateKeyboard(nil, offset: lift) }   // after the keys: theirs counts
+            if had { animateKeyboard(nil, offset: lift()) }   // after the keys: theirs counts
             return
         }
         lowerKeysForVoice()
@@ -664,7 +666,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         }
         view.layoutIfNeeded()   // #3499: in its place at once, with its height: only the terminal slides
         voiceCard = card
-        animateKeyboard(nil, offset: lift)
+        animateKeyboard(nil, offset: lift())
     }
 
     /// Too little room over the keys (landscape): they go for the card's time, as for a panel.
@@ -1652,7 +1654,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         kbConstraint.constant = -overlap   // glue the shortcut bar to the keyboard top
         handle.keyboardShown = shown
         kbOverlap = shown ? overlap : 0
-        animateKeyboard(n, offset: lift)
+        animateKeyboard(n, offset: lift())
     }
 
     /// How far a keyboard at `end` (screen coordinates) reaches above the safe bottom, less
@@ -1714,7 +1716,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         shortcutBar?.isHidden = false   // and if the numpad left just before
         kbConstraint.constant = 0
         handle.keyboardShown = false
-        animateKeyboard(n, offset: lift)
+        animateKeyboard(n, offset: lift())
     }
 
     /// #2100: the top of the view shows whole rows only. Once rows have scrolled off, SwiftTerm
@@ -1756,8 +1758,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
 
     /// The lift over that, for the lowest row with text. Once rows have scrolled off, the last one ends at the view's
     /// foot, under a row lower (`clipPartialRow`): that strip counts too (#3510). Not read from the offset, which comes
-    /// after the output, nor from where the person scrolled to.
-    private var lift: CGFloat {
+    /// after the output. While the person reads further up, output moves nothing: they don't see the rows it changes.
+    private func lift() -> CGFloat {
+        emptyRows = tv.emptyRows() ?? emptyRows
         let strip = tv.canScroll ? max(0, tv.bounds.height - CGFloat(tv.getTerminal().rows) * tv.caretFrame.height) : 0
         return caretLiftOffset(overlap: covered, under: strip)
     }
@@ -1767,8 +1770,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// keeps tracking just above the keyboard. Instant (no animation) to follow
     /// output smoothly; a no-op when the offset hasn't changed.
     private func relift() {
+        let offset = lift()
         guard covered > 0 else { return }
-        let offset = lift
         let t = offset > 0 ? CGAffineTransform(translationX: 0, y: -offset) : .identity
         if tv.transform != t { tv.transform = t; if !kbAnimating { clipPartialRow() } }
     }
@@ -1785,7 +1788,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// outside the grid).
     private func caretLiftOffset(overlap: CGFloat, under strip: CGFloat) -> CGFloat {
         let visibleH = tv.bounds.height - overlap
-        let contentBottom = tv.contentBottomY() + strip + 8   // small breathing room below content
+        let contentBottom = tv.bottomY(over: emptyRows) + strip + 8   // small breathing room below content
         // Never lift past the strip the bar and keyboard actually cover: clearing them
         // is the whole job, and anything beyond pushes the input row off the TOP of
         // the screen. The cell height behind `contentBottom` comes from SwiftTerm's
@@ -2556,20 +2559,20 @@ private final class DchTerminalView: TerminalView {
         setNeedsDisplay()   // an offset already right moves nothing, yet the rows under it changed
     }
 
+    /// The rows under the lowest non-empty one. nil while the person reads further up, where the live screen doesn't show.
+    func emptyRows() -> Int? {
+        let t = getTerminal()
+        guard t.getScrollInvariantLine(row: t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows) == nil else { return nil }
+        return (0..<t.rows).first { t.getLine(row: t.rows - 1 - $0)?.hasAnyContent() == true } ?? max(0, t.rows - 1)
+    }
+
     /// Y (tv-local, pre-transform) of the bottom edge of the lowest non-empty row.
     /// Drives the keyboard lift so the real content bottom — not the empty grid
     /// bottom — clears the keyboard. Handles Claude's input + 3 HUD footer lines
     /// (lifted as a block) and a fresh top-anchored prompt (no lift) identically.
-    /// #3510: of the live screen, also while the person reads further up.
-    func contentBottomY() -> CGFloat {
-        let t = getTerminal()
-        let cellH = caretFrame.height > 0 ? caretFrame.height
-                  : bounds.height / CGFloat(max(1, t.rows))
-        var top = t.buffer.totalLinesTrimmed + t.buffer.yDisp
-        while t.getScrollInvariantLine(row: top + t.rows) != nil { top += 1 }
-        var r = t.rows - 1
-        while r > 0, !(t.getScrollInvariantLine(row: top + r)?.hasAnyContent() ?? false) { r -= 1 }
-        return CGFloat(r + 1) * cellH
+    func bottomY(over empty: Int) -> CGFloat {
+        let rows = max(1, getTerminal().rows)
+        return CGFloat(max(1, rows - empty)) * (caretFrame.height > 0 ? caretFrame.height : bounds.height / CGFloat(rows))
     }
 }
 

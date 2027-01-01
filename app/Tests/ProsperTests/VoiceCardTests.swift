@@ -345,6 +345,46 @@ final class VoiceCardTests: XCTestCase {
         }
     }
 
+    /// Further up, a session that erases its last rows and draws them again moves nothing. Back at the live screen the lift fits it.
+    func testReadingUpThroughAMenu() async throws {
+        let conn = SessionConnection(transport: SpyTransport(), session: VoiceModeRig().voice.session)
+        let vc = try terminal(VoiceModeRig(), CGSize(width: 402, height: 709), conn: conn)
+        let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView), rows = tv.getTerminal().rows
+        func write(_ text: String) { conn.onBytes?(ArraySlice(text.utf8)); vc.view.layoutIfNeeded() }
+        let erase = "\u{1b}[\(rows - 9);1H\u{1b}[J", draw = "\u{1b}[\(rows - 9);1H" + (0..<10).map { "menu \($0)" }.joined(separator: "\r\n")
+        write(text(120))   // with the keyboard down: what shows then counts once it is up
+        post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land()
+        let full = tv.transform.ty, cell = tv.caretFrame.height
+        for up in [1, 7, 60] {
+            tv.scrollUp(lines: up); tv.layoutIfNeeded()
+            for out in [erase, draw, erase] {
+                write(out)
+                XCTAssertEqual(tv.transform.ty, full, accuracy: 0.1, "\(up) up")
+            }
+            // The keyboard changes meanwhile: by the keyboard's part alone.
+            post(UIResponder.keyboardWillChangeFrameNotification, vc, 280); try await land()
+            XCTAssertEqual(tv.transform.ty, full + 20, accuracy: 0.5, "\(up) up, a lower keyboard")
+            post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land()
+            XCTAssertEqual(tv.transform.ty, full, accuracy: 0.1, "\(up) up, the keyboard back")
+            tv.scrollDown(lines: up); tv.layoutIfNeeded()
+            XCTAssertEqual(tv.transform.ty, full + 10 * cell, accuracy: 8.5, "back after \(up), with no output")
+            XCTAssertGreaterThan(tv.transform.ty, full + 9 * cell)
+            write(draw)
+            XCTAssertEqual(tv.transform.ty, full, accuracy: 0.1, "drawn again")
+            // The other way round: read up over a short screen that fills.
+            write(erase)
+            let low = tv.transform.ty
+            XCTAssertGreaterThan(low, full + 9 * cell)
+            tv.scrollUp(lines: up); tv.layoutIfNeeded()
+            for out in [draw, erase, draw] {
+                write(out)
+                XCTAssertEqual(tv.transform.ty, low, accuracy: 0.1, "\(up) up, short")
+            }
+            tv.scrollDown(lines: up); tv.layoutIfNeeded()
+            XCTAssertEqual(tv.transform.ty, full, accuracy: 0.1, "back after \(up), filled")
+        }
+    }
+
     func testTheLastRowOverTheNumpad() async throws {
         let t = try turn()
         for upright in [true, false] {
