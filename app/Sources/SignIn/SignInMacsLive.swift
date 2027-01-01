@@ -117,6 +117,7 @@ enum SignInUnready: Error, Equatable {
         }
         let macs = store.machines.filter { $0.key == MacKey(hash: hash, state: .confirmed) }
         let link = try await Self.reach(macs, hash, end: nil, known: store.known)
+        store.listsSignIn(hash)
         do {
             guard try await link.confirm() != nil else { throw SignInRefusal(.unreadable) }
         } catch let refusal as SignInRefusal where refusal.code != .unreadable && refusal.why != "other_key" {
@@ -190,11 +191,22 @@ extension MachineStore {
             link.conn.cancel()
             return info
         }
+        if let key = link.key { listsSignIn(key.hash) }
         Task {
             _ = try? await open.confirm()
             open.close()
         }
         return info
+    }
+
+    /// Kept with the key before the first `confirmed` goes, and not taken back by a later handshake: the Mac may still have the word.
+    func listsSignIn(_ hash: String) {
+        for mac in machines where mac.key?.hash == hash && mac.keys?.signIn != true { update(mac.id) { $0.keys?.signIn = true } }
+    }
+
+    /// Whether a Mac under this key may have this iPhone on its list.
+    func mayBeListed(_ key: MacKey?) -> Bool {
+        key?.state == .confirmed && machines.contains { $0.key == key && $0.keys?.signIn == true }
     }
 
     /// How long a Mac that is off holds up `leave`.
@@ -214,11 +226,12 @@ extension MachineStore {
         return !heard
     }
 
-    /// False only for a key that was confirmed: of any other the Mac has no word of this phone.
+    /// False only for a key that was confirmed, of a Mac that knows the word: any other has no word of this phone.
     private func takeBack(_ mac: Machine, within limit: Duration) async -> Bool {
         guard let key = mac.key else { return true }
         // Another entry confirms the same Mac.
         if case .confirmed = known(key.hash) { return true }
+        let listed = mayBeListed(key)
         do {
             let link = try await SavedSignInMacs.reach([mac], key.hash, end: .now + limit, known: known)
             defer { link.close() }
@@ -226,10 +239,10 @@ extension MachineStore {
         } catch SignInUnready.macTooOld {   // it has no such list
             return true
         } catch {}
-        return key.state != .confirmed
+        return !listed
     }
 
-    static func untoldText(_ label: String) -> String {
+    nonisolated static func untoldText(_ label: String) -> String {
         "\(label) may still list this iPhone. Turn it off there: Settings, General, Agent control, Sign in from iPhone."
     }
 }

@@ -196,6 +196,8 @@ struct MacKeys: Codable, Equatable {
     var held: Bool?
     /// Another key came after Forget; until the person has read so.
     var isNew: Bool?
+    /// #3585: a Mac under `key` has listed `signin_passkey`. Without it that Mac never heard `confirmed`.
+    var signIn: Bool?
 }
 
 extension Machine {
@@ -207,7 +209,7 @@ extension Machine {
 
     /// #3598: a person compared this key at the Mac. `address`: where the code says the Mac is.
     mutating func confirmed(_ hash: String, at address: String? = nil) {
-        keys = MacKeys(key: MacKey(hash: hash, state: .confirmed))
+        keys = MacKeys(key: MacKey(hash: hash, state: .confirmed), signIn: key?.hash == hash ? keys?.signIn : nil)
         if let address, !addresses.contains(address) { addresses.insert(address, at: 0) }
     }
 

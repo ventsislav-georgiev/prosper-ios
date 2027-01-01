@@ -77,6 +77,8 @@ enum PairText {
         "“\(label)” did not answer securely. Prosper may not be running there, only dch, or it is an older version."
     }
     static func done(_ label: String) -> String { "The key of “\(label)” is confirmed." }
+    /// #3585: another key took the place of a confirmed one.
+    static let before = MachineStore.untoldText("The Mac with the key before")
 }
 
 /// #3598: pairing with one saved Mac (`id`), or with the one a code is from (nil).
@@ -96,6 +98,8 @@ final class PairModel: ObservableObject {
     @Published private(set) var step: Step
     @Published private(set) var note: String?
     @Published private(set) var busy = false
+    /// The Mac of the key that went may still list this iPhone.
+    @Published private(set) var isListedBefore = false
     @Published var typed = ""
     let id: UUID?
     private let store: MachineStore
@@ -218,7 +222,9 @@ final class PairModel: ObservableObject {
             step = code == nil ? .type : .scan
             return note = PairText.changed
         }
+        let before = mac.key, listed = store.mayBeListed(before)
         store.update(id) { $0.confirmed(hash, at: code?.address) }
+        isListedBefore = listed && !store.machines.contains { $0.key == before }   // the same key, or another entry has it
         step = .done(mac.label)
         paired(code?.address)
     }
@@ -243,7 +249,9 @@ struct PairSheet: View {
                         Button(q.use, role: .destructive) { model.use() }
                         Button("Cancel") { dismiss() }
                     }
-                case .done(let label): Label(PairText.done(label), systemImage: "checkmark.shield")
+                case .done(let label):
+                    Label(PairText.done(label), systemImage: "checkmark.shield")
+                    if model.isListedBefore { Text(PairText.before) }
                 case .closed: EmptyView()
                 }
             }

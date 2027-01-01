@@ -107,10 +107,10 @@ import XCTest
         }
     }
 
-    private func mac(_ state: MacKey.State?, _ id: UUID? = nil, addresses: [String] = ["127.0.0.1"]) -> Machine {
-        Machine(id: id ?? self.id, name: "Studio", addresses: addresses, keys: state.map { MacKeys(key: MacKey(hash: key.hash, state: $0)) })
+    private func mac(_ state: MacKey.State?, _ id: UUID? = nil, addresses: [String] = ["127.0.0.1"], listed: Bool? = nil) -> Machine {
+        Machine(id: id ?? self.id, name: "Studio", addresses: addresses, keys: state.map { MacKeys(key: MacKey(hash: key.hash, state: $0), signIn: listed) })
     }
-    private func save(_ state: MacKey.State?) { store.machines = [mac(state)] }
+    private func save(_ state: MacKey.State?, listed: Bool? = nil) { store.machines = [mac(state, listed: listed)] }
 
     private func error(_ body: () async throws -> Void) async -> String {
         do { try await body(); return "none" } catch { return "\(error)" }
@@ -443,6 +443,32 @@ import XCTest
 
     // MARK: forget and remove
 
+    /// Both ways a 0x18 comes on port 8772. The mark is kept before the Mac hears the word, for that key alone, and stays.
+    func testTheMarkOfAMacThatKnowsTheWord() async throws {
+        let store = store!, other = UUID(), third = UUID()
+        let foreign = Machine(id: third, name: "Desk", addresses: ["127.0.0.1"], keys: MacKeys(key: MacKey(hash: "other", state: .confirmed)))
+        for (name, way) in [("the app's handshake", { _ = try await store.machineInfo(over: self.transport()) }), ("a request", { _ = try await self.macs.list(of: self.id) })] as [(String, () async throws -> Void)] {
+            store.machines = [mac(.confirmed), mac(.seen, other), foreign]
+            let first = Box<Bool?>(nil), id = id
+            secure.ops.v = "[]"
+            _ = await error(way)
+            XCTAssertNil(store.machines[0].keys?.signIn, "\(name): the Mac is too old")
+            XCTAssertTrue(secure.said.isEmpty)
+            secure.ops.v = #"["signin_passkey"]"#
+            secure.heard.v = { _ in MainActor.assumeIsolated { first.v = first.v ?? (store.machines.first { $0.id == id }?.keys?.signIn ?? false) } }
+            try await way()
+            try await until("heard") { first.v != nil }
+            XCTAssertEqual(first.v, true, "\(name): before the word")
+            XCTAssertEqual(MachineStore(defaults: defaults).machines.map { $0.keys?.signIn }, [true, true, nil], name)
+            secure.ops.v = "[]"
+            _ = await error(way)
+            XCTAssertEqual(store.machines[0].keys?.signIn, true, "\(name): it may still have the word")
+            secure.frames.v = []
+            secure.heard.v = { _ in }
+        }
+        XCTAssertFalse(store.mayBeListed(nil))
+    }
+
     func testTheMacHearsItBeforeTheKeyGoes() async throws {
         for how in [MachineStore.Leaving.forgetKey, .remove] {
             save(.confirmed)
@@ -468,17 +494,18 @@ import XCTest
         listeners.append(silent)
         try await until("listening") { (silent.port?.rawValue ?? 0) != 0 }
         (at["silent"], at["wrong"], at["closed"]) = (silent.port!.rawValue, wrong.number, 1)
-        for (address, state, want) in [("closed", .confirmed, true), ("wrong", .confirmed, true), ("silent", .confirmed, true), ("closed", .seen, false)] as [(String, MacKey.State, Bool)] {
-            store.machines = [mac(state, addresses: [address, address])]
+        for (address, state, listed, want) in [("closed", .confirmed, true, true), ("wrong", .confirmed, true, true), ("silent", .confirmed, true, true),
+                                               ("closed", .seen, true, false), ("closed", .confirmed, nil, false)] as [(String, MacKey.State, Bool?, Bool)] {
+            store.machines = [mac(state, addresses: [address, address], listed: listed)]
             let start = Date()
             let untold = await store.leave(id, .remove, within: .seconds(1))
-            XCTAssertEqual(untold, want, "\(address) \(state)")
+            XCTAssertEqual(untold, want, "\(address) \(state) \(String(describing: listed))")
             XCTAssertEqual(store.machines, [], "gone all the same")
             XCTAssertLessThan(Date().timeIntervalSince(start), 2.5, address)
         }
         XCTAssertEqual(wrong.types, [])
         // The dead address leaves time for the next.
-        store.machines = [mac(.confirmed, addresses: ["silent", "127.0.0.1"])]
+        store.machines = [mac(.confirmed, addresses: ["silent", "127.0.0.1"], listed: true)]
         secure.reply.v = { _ in (0x14, Data(#"{"confirmed":"none","v":1}"#.utf8)) }
         let untold = await store.leave(id, .remove, within: .seconds(3))
         XCTAssertFalse(untold)
@@ -491,7 +518,7 @@ import XCTest
         let rows: [(String, (UInt8, String)?, Bool)] = [("no reply", nil, true), ("off", (0x13, #"{"message":"m","code":"off"}"#), true),
                                                         ("another word", (0x14, #"{"confirmed":"offered","v":1}"#), true)]
         for (name, reply, want) in rows {
-            save(.confirmed)
+            save(.confirmed, listed: true)
             secure.frames.v = []
             secure.reply.v = { _ in reply.map { ($0.0, Data($0.1.utf8)) } }
             let start = Date()
@@ -501,7 +528,7 @@ import XCTest
             XCTAssertNil(store.machines[0].key, name)
             XCTAssertLessThan(Date().timeIntervalSince(start), 2.5, name)
         }
-        save(.confirmed)
+        save(.confirmed, listed: true)
         secure.ops.v = "[]"
         let old = await store.leave(id, .forgetKey)
         XCTAssertFalse(old, "an old Mac has no such list")
@@ -515,6 +542,7 @@ import XCTest
         let got = await error { _ = try await macs.connect(to: key.hash) }
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         XCTAssertEqual(got, #"hostUnreachable("no handshake")"#)
+        save(.confirmed, listed: true)
         let farewell = Date(), untold = await store.leave(id, .remove, within: .seconds(1))
         XCTAssertTrue(untold)
         XCTAssertLessThan(Date().timeIntervalSince(farewell), 2.5)
@@ -598,6 +626,7 @@ import XCTest
         try automation(true)
         defer { try? automation(false) }
         at["127.0.0.1"] = 1
+        save(.confirmed, listed: true)
         let window = try window(NavigationStack(path: .constant([1])) { Text("x").navigationDestination(for: Int.self) { _ in ForgetKeyPage(store: self.store, id: self.id) } })
         defer { window.isHidden = true; window.rootViewController = nil }
         try await until("the button") { button("Forget Key", window) != nil }
@@ -622,6 +651,7 @@ import XCTest
         try automation(true)
         defer { try? automation(false) }
         at["127.0.0.1"] = 1
+        save(.confirmed, listed: true)
         let window = try window(NavigationStack { ConnectScreen(store: store, onConnect: { _ in }) })
         defer { window.isHidden = true; window.rootViewController = nil }
         store.leaving = [id]

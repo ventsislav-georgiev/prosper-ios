@@ -204,6 +204,25 @@ final class MacPairingTests: XCTestCase {
         }
     }
 
+    /// #3585: the old key's Mac has no word of it. Said only when it was confirmed, knew the word, and no other entry has it.
+    func testTheMacOfTheKeyBefore() throws {
+        let was = MacKey(hash: a, state: .confirmed), twin = Machine(name: "Twin", addresses: [], keys: MacKeys(key: MacKey(hash: a, state: .confirmed)))
+        let rows: [(String, MacKeys, String, [Machine], Bool)] = [
+            ("listed", MacKeys(key: was, signIn: true), b, [], true), ("never listed", MacKeys(key: was), b, [], false),
+            ("only seen", MacKeys(key: MacKey(hash: a, state: .seen), signIn: true), b, [], false),
+            ("the same key", MacKeys(key: was, signIn: true), a, [], false), ("another entry", MacKeys(key: was, signIn: true), b, [twin], false)]
+        for (name, keys, hash, more, want) in rows {
+            store.machines = [Machine(id: id, name: "Studio", addresses: ["studio.example"], keys: keys)] + more
+            let m = PairModel(store: store, id: id, start: .scan)
+            m.scanned(qr(hash))
+            XCTAssertFalse(m.isListedBefore, "\(name): nothing is kept yet, or nothing went")
+            m.use()
+            XCTAssertEqual(m.step, .done("Studio"), name)
+            XCTAssertEqual(m.isListedBefore, want, name)
+            XCTAssertEqual(store.machines[0].keys, MacKeys(key: MacKey(hash: hash, state: .confirmed), signIn: hash == a ? true : nil), "\(name): the mark goes with its key")
+        }
+    }
+
     /// Learned, replaced or removed while the question was open.
     func testAChangeBehindTheQuestion() {
         save(MacKey(hash: a, state: .seen))
@@ -518,11 +537,12 @@ final class MacPairingTests: XCTestCase {
         XCTAssertTrue(s.has(PairText.confirm))
         s.tap("Scan Code")
         try await until("the camera") { camera.starts == 1 }
+        store.update(id) { $0.keys = MacKeys(key: MacKey(hash: a, state: .confirmed), signIn: true) }   // confirmed meanwhile
         camera.onCode?(qr(b))
         try await until("the question") { s.button("Use the Scanned Key") != nil }
         XCTAssertEqual(key?.hash, a)
         s.tap("Use the Scanned Key")
-        try await until("done") { s.has(PairText.done("Studio")) }
+        try await until("done") { s.has(PairText.done("Studio")) && s.has(PairText.before) }
         s.tap("Close")
         try await until("Edit again") { s.has("Key: confirmed") && s.button("Scan Code") == nil && s.button("Save") != nil }
         try await Task.sleep(nanoseconds: 600_000_000)   // the sheet's way out
