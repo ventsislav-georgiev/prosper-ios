@@ -189,19 +189,22 @@ enum InstallID {
 enum PushKeychain {
     private static let service = "eu.illegible.prosperios.push"
 
-    static func load(_ account: String) -> String? {
-        var item: CFTypeRef?
-        guard SecItemCopyMatching([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ] as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// #3582: only the app's own group, as in `Keychain`.
+    static let box = KeychainBox(suffix: KeychainBox.own.suffix, service: service)
+
+    static func load(_ account: String) -> String? { load(account, box) }
+    static func load(_ account: String, _ box: KeychainBox) -> String? {
+        if case .found(let data) = box.read(account) { String(data: data, encoding: .utf8) } else { nil }
     }
 
-    static func save(_ value: String, _ account: String) {
+    static func save(_ value: String, _ account: String) { save(value, account, box, replace) }
+    static func save(_ value: String, _ account: String, _ box: KeychainBox, _ replace: (String, String) -> Void) {
+        // An id that could not be read is not replaced by a new one.
+        if case .refused = box.read(account) { return }
+        replace(value, account)
+    }
+
+    private static func replace(_ value: String, _ account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -545,6 +548,15 @@ final class LiveStatus: ObservableObject {
 
 /// The device-token callbacks and the notification delegate, which SwiftUI has no hook for.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    var handover = HandoverStore()
+
+    /// #3582: what is over of a sign-in goes at every start and return.
+    func application(_ application: UIApplication,
+                     willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        handover.start()
+        return true
+    }
+
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self

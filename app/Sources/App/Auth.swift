@@ -1,5 +1,7 @@
+import Combine
 import Foundation
 import Security
+import UIKit
 
 /// Prosper account server. Only the remote-wake feature touches it — the terminal and
 /// demo work fully signed-out (PLAN: login is optional).
@@ -128,18 +130,20 @@ enum Keychain {
         ] as CFDictionary)
     }
 
+    /// #3582: only the app's own group, where every build has saved it. The Safari extension can write to the shared one.
+    static let box = KeychainBox(suffix: KeychainBox.own.suffix, service: service)
+
+    /// `.refused`: locked, or no group prefix yet. That is not "signed out".
+    static func read(_ box: KeychainBox = box) -> HandoverRead<Stored> {
+        switch box.read(account) {
+        case .found(let data): (try? JSONDecoder().decode(Stored.self, from: data)).map { .found($0) } ?? .nothing
+        case .nothing: .nothing
+        case .refused: .refused
+        }
+    }
+
     static func load() -> Stored? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return try? JSONDecoder().decode(Stored.self, from: data)
+        if case .found(let stored) = read() { stored } else { nil }
     }
 
     static func clear() {
@@ -165,18 +169,37 @@ final class AccountStore: ObservableObject {
     /// Where the emergency channel keeps its state (#2773), cleared on sign-out.
     private let channelDefaults: UserDefaults
 
+    /// #3582: the saved account could not be read yet. It is read again when the app comes to the front.
+    private var isUnread = true
+    private var toFront: AnyCancellable?
+    private let read: () -> HandoverRead<Keychain.Stored>
+
     /// Tests pass `stored: nil` and their own defaults, so nothing reaches the server.
-    init(stored: Keychain.Stored?? = nil, channelDefaults: UserDefaults = .standard) {
+    init(stored: Keychain.Stored?? = nil, channelDefaults: UserDefaults = .standard,
+         read: @escaping () -> HandoverRead<Keychain.Stored> = { Keychain.read() }) {
         self.channelDefaults = channelDefaults
-        if let s = stored ?? Keychain.load() {
+        self.read = stored.map { stored in { stored.map { .found($0) } ?? .nothing } } ?? read
+        readAccount()
+        guard isUnread else { return }
+        toFront = NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in self?.readAccount() }
+    }
+
+    private func readAccount() {
+        guard isUnread else { return }
+        switch read() {
+        case .refused: return
+        case .nothing: break
+        case .found(let s):
             email = s.email
             session = s.session
             Keychain.allowAfterFirstUnlock()
         }
+        isUnread = false
     }
 
     /// Adopt fresh credentials (from a completed login) and persist them.
     func adopt(_ s: AuthSession) {
+        isUnread = false
         email = s.email
         session = s.session
         Keychain.save(.init(email: s.email, session: s.session))
@@ -214,6 +237,7 @@ final class AccountStore: ObservableObject {
     }
 
     private func clearLocal() {
+        isUnread = false
         email = nil
         session = nil
         Keychain.clear()

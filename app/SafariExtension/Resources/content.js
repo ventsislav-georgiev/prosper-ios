@@ -1,86 +1,98 @@
-// #2951: asks the app for its open question and, when there is one, puts a small panel on the page.
-// Never logs: the challenge and the answers stay out of the console and any log.
+// #3582: on one plain page of a sign-in host, in the extension's own world: asks the app for its open question, shows a small panel
+// and asks the passkey. Without a question, or a Check, nothing shows.
+// The question and the answer stay in here and in the messages to the app: never in the page, an event, postMessage or a log.
 (() => {
     "use strict";
-    const call = globalThis.prosperTrialCall;
-    delete globalThis.prosperTrialCall;
+    const tell = async (message) => {
+        try { return (await browser.runtime.sendMessage(message)) ?? {}; } catch { return {}; }
+    };
+    const encode = (buffer) => buffer
+        ? btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+        : "";
+    const decode = (text) =>
+        Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
-    // The way to page.js: a random event name, agreed on before the page's scripts run. In WebKit
-    // page.js runs first; both orders work.
-    const name = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-    let hasPage = false;
-    const tellName = () => document.dispatchEvent(new CustomEvent("prosper-trial-name", { detail: name }));
-    document.addEventListener(`${name}-here`, () => { hasPage = true; }, { once: true });
-    document.addEventListener("prosper-trial-hello", tellName, { once: true });
-    tellName();
-
-    const keys = ["errorName", "errorMessage", "type", "credentialId", "clientDataJSON",
-        "authenticatorData", "signature", "userHandle", "publicKey"];
-
-    const panel = () => {
+    const panel = (text) => {
         const host = document.createElement("div");
         host.style.cssText = "position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647";
         const box = document.createElement("div");
-        box.style.cssText = "padding:14px;border-radius:14px;background:#1c1c1e;color:#fff;font:16px -apple-system;" +
+        box.setAttribute("role", "region");
+        box.setAttribute("aria-label", "Prosper");
+        box.style.cssText = "padding:14px;border-radius:14px;background:#1c1c1e;color:#fff;font:-apple-system-body;" +
             "box-shadow:0 4px 20px rgba(0,0,0,.4)";
+        const line = document.createElement("div");
+        line.setAttribute("role", "status");
+        line.textContent = text;
+        box.append(line);
         host.attachShadow({ mode: "closed" }).append(box);
-        const add = (tag, text) => {
-            const element = document.createElement(tag);
-            element.textContent = text;
-            element.style.cssText = "display:block;width:100%;margin:0 0 8px;font:inherit";
-            box.append(element);
-            return element;
-        };
         const show = () => document.documentElement.append(host);
         if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", show, { once: true });
         else show();
-        return add;
+        return { box, say: (text) => { line.textContent = text; } };
     };
 
-    const open = (question) => {
-        const add = panel();
-        const status = add("div", "Prosper Passkey Trial");
-        let link;
-        let waiting = false;
+    const open = ({ q, rpId, challenge, keyIds, mac }) => {
+        const { box, say } = panel(`Signing in on ${mac}`);
+        let calls = 0;
+        let isDone = false;
 
-        const send = async (op, world, result) => {
-            const message = { kind: "result", id: question.id, op, world };
-            for (const key of keys) message[key] = String(result?.[key] ?? "");
-            let saved = false;
-            try { saved = (await browser.runtime.sendMessage(message))?.saved === true; } catch {}
-            status.textContent = !saved ? "Prosper did not take the answer. Go back to Prosper and open this page again."
-                : message.errorName ? `${message.errorName}. Saved.` : "Done, go back to Prosper";
-            if (saved && !link) {
-                link = add("a", "Go Back to Prosper");
-                link.href = "prosper://passkey-trial";
-                link.style.color = "#64a8ff";
+        const read = ({ rawId, response }) => ({
+            keyId: encode(rawId),
+            clientDataJSON: encode(response.clientDataJSON),
+            authenticatorData: encode(response.authenticatorData),
+            signature: encode(response.signature),
+            userHandle: encode(response.userHandle),
+        });
+        const send = async (answer) => {
+            if (isDone) return;
+            isDone = true;
+            button.remove();
+            say("Sending to your Mac");
+            if ((await tell({ kind: "answer", q, ...answer })).taken === true) {
+                for (let n = 0; n < 20; n += 1) {
+                    await new Promise((done) => setTimeout(done, 1000));
+                    if ((await tell({ kind: "state", q })).sent === true) return say("Your Mac has it. You can go back.");
+                }
             }
+            say("Go back to Prosper to finish.");
         };
-        const button = (title, tapped) => {
-            const element = add("button", title);
-            element.style.padding = "12px";
-            // The page can make clicks of its own: only a real tap counts.
-            element.addEventListener("click", (event) => { if (event.isTrusted) tapped(); });
+        const sign = () => {
+            const mine = calls += 1;
+            // A newer call ends the one before it: that is no answer of the person.
+            const failed = () => { if (mine === calls && !isDone) tell({ kind: "failed", q }); };
+            try {
+                // No await before it: iOS may want the call inside the tap.
+                navigator.credentials.get({ publicKey: {
+                    challenge: decode(challenge), rpId, userVerification: "required",
+                    allowCredentials: keyIds.map((id) => ({ type: "public-key", id: decode(id) })),
+                } }).then(read).then(send, failed);
+            } catch { failed(); }
         };
-        const ask = (op) => ({ op, challenge: question.challenge, rpId: question.rpId });
 
-        document.addEventListener(`${name}-answer`, (event) => {
-            if (!waiting) return;
-            waiting = false;
-            let result;
-            try { result = JSON.parse(event.detail); } catch { result = { errorName: "BadAnswer" }; }
-            send("get", "main", result);
-        });
-        button("Make Test Passkey", () => { call(ask("create")).then((r) => send("create", "isolated", r)); });
-        button("Sign (extension)", () => { call(ask("get")).then((r) => send("get", "isolated", r)); });
-        button("Sign (page)", () => {
-            if (!hasPage) return send("get", "main", { errorName: "NoMainWorld", errorMessage: "page.js did not run" });
-            waiting = true;
-            document.dispatchEvent(new CustomEvent(`${name}-ask`, { detail: JSON.stringify(ask("get")) }));
-        });
+        const button = document.createElement("button");
+        button.textContent = "Sign In";
+        button.setAttribute("aria-label", `Sign in on ${mac} with your passkey`);
+        button.style.cssText = "display:block;width:100%;margin:12px 0 0;padding:12px;font:inherit";
+        // The page can make clicks of its own: only a real tap counts.
+        button.addEventListener("click", (event) => { if (event.isTrusted) sign(); });
+        box.append(button);
+
+        // By itself once for each question: the app's handler counts, as a reload or a second tab does not know of the first.
+        // WebKit refuses a page without focus, so the one call waits for it.
+        const isInFront = () => document.visibilityState === "visible" && document.hasFocus();
+        const callOnce = async () => {
+            if (!isInFront()) return;
+            document.removeEventListener("visibilitychange", callOnce);
+            removeEventListener("focus", callOnce);
+            if (calls === 0 && (await tell({ kind: "call", q })).call === true && calls === 0 && isInFront()) sign();
+        };
+        document.addEventListener("visibilitychange", callOnce);
+        addEventListener("focus", callOnce);
+        callOnce();
     };
 
-    browser.runtime.sendMessage({ kind: "ask" }).then(
-        (reply) => { if (reply?.question) open(reply.question); },
-        () => { panel()("div", "The Prosper extension runs here but could not reach the app."); });
+    tell({ kind: "ask" }).then((reply) => {
+        if (reply.check === true) panel("It works. Go back to Prosper.");
+        else if (reply.q && reply.origin === location.origin) open(reply);
+    });
 })();

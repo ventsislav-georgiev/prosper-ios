@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
-    "name": "Prosper Passkey Trial",
-    "description": "Asks your passkey a question from the Prosper app, on the demo site webauthn.io only.",
+    "name": "Prosper Sign-in",
+    "description": "Asks for your passkey when you tap Sign In in Prosper, on one plain page of each site it names.",
     "version": "1.0",
     "icons": {
         "48": "icon-48.png",
@@ -13,17 +13,12 @@
     "background": { "scripts": ["background.js"], "persistent": false },
     "content_scripts": [
         {
-            "matches": ["https://webauthn.io/*"],
-            "js": ["passkey.js", "content.js"],
+            "matches": [
+                "https://webauthn.io/robots.txt"
+            ],
+            "js": ["content.js"],
             "run_at": "document_start",
             "all_frames": false
-        },
-        {
-            "matches": ["https://webauthn.io/*"],
-            "js": ["passkey.js", "page.js"],
-            "run_at": "document_start",
-            "all_frames": false,
-            "world": "MAIN"
         }
     ],
     "permissions": ["nativeMessaging"]

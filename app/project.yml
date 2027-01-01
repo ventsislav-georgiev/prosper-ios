@@ -265,12 +265,12 @@ targets:
     platform: iOS
     sources:
       - path: SafariExtension
-      - path: Sources/PasskeyTrial
+      - path: Sources/SignInHandover
     # As in ProsperKeyboard: a real NSExtension dict.
     info:
       path: SafariExtension/Info.plist
       properties:
-        CFBundleDisplayName: Prosper Passkey Trial
+        CFBundleDisplayName: Prosper Sign-in
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
