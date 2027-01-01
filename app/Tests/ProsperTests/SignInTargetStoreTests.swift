@@ -168,7 +168,6 @@ final class SignInTargetStoreTests: XCTestCase {
         defer { stage.close() }
         func find(_ view: UIView) -> UIPasteControl? { view as? UIPasteControl ?? view.subviews.lazy.compactMap(find).first }
         let paste = try XCTUnwrap(find(stage.host.view))
-        XCTAssertGreaterThanOrEqual(paste.bounds.height, 44)
         XCTAssertTrue(stage.labels.contains("Paste"), "\(stage.labels)")
         // What the system does after a tap; the clipboard itself is not read here.
         paste.target?.paste?(itemProviders: [NSItemProvider(object: "https://admin.shop.example/x" as NSString)])

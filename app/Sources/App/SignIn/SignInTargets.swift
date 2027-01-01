@@ -138,39 +138,6 @@ struct SignInTargetSection: View {
     }
 }
 
-/// #3584: the system's paste button, 44 points high. SwiftUI's PasteButton has 34 and keeps them.
-struct SignInPaste: UIViewRepresentable {
-    let paste: @MainActor (String) -> Void
-
-    final class Target: UIResponder {
-        var paste: @MainActor (String) -> Void = { _ in }
-        override func paste(itemProviders: [NSItemProvider]) {
-            _ = itemProviders.first { $0.canLoadObject(ofClass: String.self) }?.loadObject(ofClass: String.self) { [weak self] text, _ in
-                Task { @MainActor in self?.paste(text ?? "") }
-            }
-        }
-    }
-
-    func makeCoordinator() -> Target {
-        let target = Target()
-        target.pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
-        return target
-    }
-
-    func makeUIView(context: Context) -> UIPasteControl {
-        let button = UIPasteControl()
-        button.target = context.coordinator
-        return button
-    }
-
-    func updateUIView(_ button: UIPasteControl, context: Context) { context.coordinator.paste = paste }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIPasteControl, context: Context) -> CGSize? {
-        let size = uiView.intrinsicContentSize
-        return CGSize(width: size.width, height: max(44, size.height))
-    }
-}
-
 /// #3584: a new target, or one to change. Save is off while SignInTarget refuses it.
 struct SignInTargetForm: View {
     let store: SignInTargetStore
@@ -210,9 +177,13 @@ struct SignInTargetForm: View {
             }
             Section {
                 // The system's own button: iOS asks nothing, and the clipboard is read on the tap alone.
-                SignInPaste { text in
-                    do throws(SignInTarget.Refusal) { try draft.paste(text); refusedPaste = nil } catch { refusedPaste = error }
+                // Not a UIPasteControl of our own: in a form the system draws that blank, and it takes no tap.
+                PasteButton(payloadType: String.self) { texts in
+                    Task { @MainActor in
+                        do throws(SignInTarget.Refusal) { try draft.paste(texts.first ?? ""); refusedPaste = nil } catch { refusedPaste = error }
+                    }
                 }
+                .frame(minHeight: 44)
                 if !draft.start.isEmpty { SignInHost(host: draft.start, style: .body) }
                 if let refusedPaste { Text(refusedPaste.text).font(.footnote).foregroundStyle(.red) }
             } header: {
