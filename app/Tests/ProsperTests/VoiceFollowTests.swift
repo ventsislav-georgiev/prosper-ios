@@ -90,6 +90,26 @@ final class VoiceFollowTests: XCTestCase {
                        [.response(VoiceAnswer(text: "All done.", offset: 40)), .ended(id: a, offset: 40), .ended(id: b, offset: 40)])
     }
 
+    /// #3579: both there at the first look: the summary is old news.
+    func testASummaryBesideAReplyIsNotRead() {
+        let both = told(a).merging(says("reply_summary", "Looking at the cable.", 20)) { $1 }.merging(says("reply", "It is the Belkin.", 30)) { $1 }
+        let reply: [VoiceEvent] = [.reply(VoiceAnswer(text: "It is the Belkin.", offset: 30)), .answered(id: a, offset: 30)]
+        var r = VoiceReader()
+        XCTAssertEqual(r.feed(delta(chapter(10, "Which cable?", both)), mine: [a]), [.arrived(id: a), .answered(id: a, offset: 20)] + reply)
+        r.reopened()
+        XCTAssertEqual(r.feed(snapshot([chapter(10, "Which cable?", both)]), mine: [a]), [], "nor later")
+        // The follow was lost after the arrival, and opens again on both.
+        var lost = VoiceReader()
+        XCTAssertEqual(lost.feed(delta(chapter(10, "Which cable?", told(a))), mine: [a]), [.arrived(id: a)])
+        lost.reopened()
+        XCTAssertEqual(lost.feed(snapshot([chapter(10, "Which cable?", both)]), mine: [a]), [.answered(id: a, offset: 20)] + reply)
+        // A reply whose text dch left out for size can't be read: the summary is.
+        var cut = VoiceReader()
+        let left = told(a).merging(says("reply_summary", "Looking at the cable.", 20)) { $1 }.merging(["reply_offset": 30]) { $1 }
+        XCTAssertEqual(cut.feed(delta(chapter(10, "Which cable?", left)), mine: [a]),
+                       [.arrived(id: a), .reply(VoiceAnswer(text: "Looking at the cable.", offset: 20)), .answered(id: a, offset: 20), .answered(id: a, offset: 30)])
+    }
+
     func testAMessageThatIsNotOursIsNothing() {
         var r = VoiceReader()
         let c = chapter(10, "Someone else's", told(b).merging(says("reply", "Not for you.", 20)) { $1 })

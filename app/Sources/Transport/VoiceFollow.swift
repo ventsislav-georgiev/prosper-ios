@@ -93,8 +93,10 @@ struct VoiceReader {
         let file = String(anchor.prefix { $0 != ":" })
         var out: [VoiceEvent] = given.insert("arrived \(id)").inserted ? [.arrived(id: id)] : []
         // #3500: what it said only in its thinking, before its first tool call (dch 1.319.0). A real reply after it is another text.
-        let replied = text("reply_summary", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
-            + text("reply", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
+        let reply = text("reply", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
+        // #3579: beside a reply, a summary not given yet is old news: never read.
+        if (c["reply"] as? String)?.isEmpty == false, let old = c["reply_summary_offset"] as? Int { given.insert("text \(file):\(old)") }
+        let replied = text("reply_summary", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered) + reply
         for case .answered(let id, let offset) in replied { unended.append((id, file, offset)) }
         out += replied + text("response", of: c, file, id, VoiceEvent.response, VoiceEvent.ended)
         // Of several messages in one turn dch can give only the last one the response: the others end with it.

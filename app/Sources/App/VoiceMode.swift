@@ -212,6 +212,8 @@ final class VoiceMode: ObservableObject {
         /// For the log: seconds are counted from `pressed`.
         let pressed: Date
         var over, text, sentAt, told, interruptAt, arrivedAt, reply, voice: Date?
+        /// #3579: its newest answer; `reply` is the first.
+        var answeredAt: Date?
         var logged = false
     }
 
@@ -236,7 +238,7 @@ final class VoiceMode: ObservableObject {
     @Published var session: DchSession {
         didSet {
             guard session.state != oldValue.state else { return }
-            restingSince = isWorking ? nil : restingSince ?? parts.now()
+            restingSince = isWorking ? nil : oldValue.state == "blocked" ? parts.now() : restingSince ?? parts.now()   // a prompt is no rest
             markWork()
             for i in messages.indices where messages[i].atPrompt { (messages[i].atPrompt, messages[i].saysDelivered) = (false, true) }
             if noteOfState { note = "" }
@@ -684,7 +686,7 @@ final class VoiceMode: ObservableObject {
             if recording == nil { give(a) } else { held.append(a) }
         case .answered(let id, let offset):
             let has = given.contains(offset)   // not when dch left the text out
-            update(id) { if has { $0.answered = true; $0.reply = $0.reply ?? at } }
+            update(id) { if has { $0.answered = true; $0.answeredAt = at; $0.reply = $0.reply ?? at } }
         case .ended(let id, let offset):
             let has = given.contains(offset)
             update(id) {
@@ -785,6 +787,9 @@ final class VoiceMode: ObservableObject {
                 } else if m.stage == .reading, session.state != "blocked", let t = m.arrivedAt,
                           m.sawWork || now.timeIntervalSince(t) >= Self.noAnswerAfter {
                     silentEnd(i)   // the turn is over and wrote nothing
+                } else if m.stage == .working, ["idle", "done"].contains(session.state), let t = m.answeredAt,
+                          now.timeIntervalSince(t) >= (m.sawWork ? Self.settled : Self.noAnswerAfter) {
+                    messages[i].stage = .done   // #3579: answered, and the turn ended with no last text: nothing says so
                 }
             }
         }

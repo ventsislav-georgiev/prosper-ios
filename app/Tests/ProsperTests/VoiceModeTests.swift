@@ -650,6 +650,75 @@ final class VoiceModeTests: XCTestCase {
         r.later(1); XCTAssertEqual(r.voice.phase, .done)
     }
 
+    // MARK: #3579: the end of a turn without a last text
+
+    /// A session at work that read a message and answered it with `first`.
+    private func answered(_ first: String = "It is the Belkin.") async -> VoiceModeRig {
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"))
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer(first, 3)), .answered(id: r.id, offset: 3))
+        r.sound.end(); r.sound.said = []
+        return r
+    }
+
+    func testAnAnsweredMessageEndsQuietlyWithTheSession() async {
+        for end in ["idle", "done"] {
+            let r = await answered()
+            r.later(300); XCTAssertEqual(r.voice.phase, .working, "it works")
+            r.voice.session.state = end
+            r.later(4); XCTAssertEqual(r.voice.phase, .working, "a short rest between two steps")
+            r.voice.session.state = "working"; r.later(4)
+            r.voice.session.state = end
+            r.later(4); XCTAssertEqual(r.voice.phase, .working, "each rest counts from its start")
+            r.later(1)
+            XCTAssertEqual(r.voice.phase, .done, end)
+            XCTAssertEqual(r.voice.status, "")
+            XCTAssertEqual(r.voice.answer, "It is the Belkin.")
+            XCTAssertEqual(r.sound.said, [], "quietly")
+            XCTAssertEqual(r.awake.last, false)
+            // What comes later is shown and read, and ends the same way, or by its own end.
+            await r.on(.reply(answer("No, the Anker.", 8)), .answered(id: r.id, offset: 8))
+            XCTAssertEqual(r.voice.answer, "No, the Anker.")
+            XCTAssertEqual(r.sound.said, ["No, the Anker."])
+            XCTAssertEqual(r.voice.phase, .working)
+            r.later(4); XCTAssertEqual(r.voice.phase, .working, "just after an answer")
+            r.later(1); XCTAssertEqual(r.voice.phase, .done)
+            r.sound.end()
+            await r.on(.response(answer("All done.", 9)), .ended(id: r.id, offset: 9))
+            XCTAssertEqual(r.sound.said, ["No, the Anker.", "All done."])
+            XCTAssertEqual(r.voice.phase, .done)
+        }
+    }
+
+    func testAPromptIsNoRest() async {
+        let r = await answered()
+        r.voice.session.state = "blocked"
+        r.later(90); XCTAssertEqual(r.voice.phase, .working)
+        r.voice.session.state = "idle"
+        r.later(4); XCTAssertEqual(r.voice.phase, .working, "the rest starts after the prompt")
+        r.later(1); XCTAssertEqual(r.voice.phase, .done)
+    }
+
+    func testAnAnswerWhereTheListMayBeBehind() async {
+        // Never seen at work: the row may be an old one.
+        let r = VoiceModeRig()
+        await r.say("go"); await r.told(); r.sound.end()
+        await r.on(.arrived(id: r.id), .reply(answer("Yes.")), .answered(id: r.id, offset: 1)); r.sound.end()
+        r.later(59); XCTAssertEqual(r.voice.phase, .working)
+        r.later(1); XCTAssertEqual(r.voice.phase, .done)
+        // An older Mac names no state: only the transcript tells.
+        let old = VoiceModeRig(DchSession(name: "s", agent: "claude"))
+        await old.say("go"); await old.told(); old.sound.end()
+        await old.on(.arrived(id: old.id), .reply(answer("Yes.")), .answered(id: old.id, offset: 1)); old.sound.end()
+        old.later(200); XCTAssertEqual(old.voice.phase, .working)
+        // Back after a while: the list gets its time.
+        let back = await answered()
+        back.voice.session.state = "idle"
+        back.voice.background(); back.clock += 100; back.voice.foreground()
+        back.later(9); XCTAssertEqual(back.voice.phase, .working)
+        back.later(1); XCTAssertEqual(back.voice.phase, .done)
+    }
+
     func testAnAnswerWithNothingToSayIsShown() async {
         let r = VoiceModeRig()
         await r.say("go"); await r.told(); r.sound.end()
