@@ -110,9 +110,18 @@ final class ProsperTransport: SessionTransport {
 
     /// #2945: whether port 8772 here answers a handshake under the key with this hash. Only a whole answer counts.
     func proves(_ hash: String, timeout: TimeInterval = 5) async -> Bool {
-        guard let conn = try? await open(hash, timeout: timeout) else { return false }
+        await (try? shows({ $0 == hash }, timeout: timeout)) != nil
+    }
+
+    /// #3598: the hash of the key port 8772 here shows, when `accepts` takes it and the Mac answers a handshake under it.
+    /// One it does not take is sent nothing and not told of: `wrongKey`.
+    func shows(_ accepts: @escaping @Sendable (String) -> Bool, timeout: TimeInterval = 5) async throws -> String {
+        let check = KeyCheck(accepts: accepts), conn = try await open(check, timeout: timeout)
         defer { conn.cancel() }
-        return await hello(MacLink(conn: conn, key: MacKey(hash: hash, state: .seen))) != nil
+        guard let hash = check.proved, await hello(MacLink(conn: conn, key: MacKey(hash: hash, state: .seen))) != nil else {
+            throw TransportError.noSecureAnswer
+        }
+        return hash
     }
 
     /// #779: the phone's protocol, so a server can refuse a newer client (Q1); Prosper ignores it.
@@ -838,7 +847,7 @@ final class ProsperTransport: SessionTransport {
         let end = Date().addingTimeInterval(timeout)
         var key = try mac.key()
         while true {
-            let conn = try await open(key?.hash, timeout: max(0.05, end.timeIntervalSinceNow))
+            let conn = try await open(key.map { KeyCheck(hash: $0.hash) }, timeout: max(0.05, end.timeIntervalSinceNow))
             // Learned, forgotten or removed while it was dialed: this connection is not the right one any more.
             let now: MacKey?
             do { now = try mac.key() } catch { conn.cancel(); throw error }
@@ -849,9 +858,9 @@ final class ProsperTransport: SessionTransport {
     }
 
     /// #2944: one that does not go through Tailscale is closed here, before any caller can send on it.
-    private func open(_ hash: String?, timeout: TimeInterval) async throws -> NWConnection {
+    private func open(_ check: KeyCheck?, timeout: TimeInterval) async throws -> NWConnection {
         let conn: NWConnection
-        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout, hash: hash) } catch {
+        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout, check: check) } catch {
             throw TailnetPath.unreached(error, host: host, interfaces: interfaces)
         }
         guard let refusal = Self.refusal(TailnetPath(conn)) else { return conn }
@@ -876,9 +885,8 @@ final class ProsperTransport: SessionTransport {
 
     /// #2944: without the Tailscale rule. For the Sign-in Trial's check alone, which shows what the rule says
     /// of a connection; anything else calls `connect`. `onWaiting` is told why it is not ready yet.
-    /// #2945: with a `hash`, port 8772 under that key.
-    func connectUnguardedForSignInTrial(timeout: TimeInterval, hash: String? = nil, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
-        let check = hash.map(KeyCheck.init)
+    /// #2945: with a `check`, port 8772 under the key it takes.
+    func connectUnguardedForSignInTrial(timeout: TimeInterval, check: KeyCheck? = nil, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: check == nil ? port : securePort)!,
                                 using: NWParameters(tls: check?.options(), tcp: Self.tcpOptions()))
@@ -903,6 +911,12 @@ final class ProsperTransport: SessionTransport {
                 case .waiting(let e), .failed(let e):
                     guard let why = check?.failure(e, at: self.host) else { break }
                     if finish(.failure(why)) { Self.log.error("\(self.host, privacy: .public): port 8772: \(e, privacy: .public)") }
+                    conn?.cancel()
+                    return
+                case .ready:
+                    // #3598: ready without the check having said so (a resumed connection, a later system): nothing goes on it.
+                    guard let check, check.verdict != .right else { break }
+                    if finish(.failure(TransportError.wrongKey(self.host))) { Self.log.error("\(self.host, privacy: .public): port 8772: not checked") }
                     conn?.cancel()
                     return
                 default: break
@@ -983,16 +997,20 @@ final class ProsperTransport: SessionTransport {
 
 /// #2945: the key check of one connection to port 8772: TLS 1.3 alone, and the key's hash in place of name, dates and
 /// issuer. TLS itself proves that the other side holds the key. Nothing is sent before `.ready`.
-final class KeyCheck: @unchecked Sendable {
+class KeyCheck: @unchecked Sendable {
     enum Verdict { case none, right, wrong }
-    private let hash: String
+    private let accepts: @Sendable (String) -> Bool
     private let lock = NSLock()
-    private var said = Verdict.none
+    private var said = Verdict.none, right: String?
     var verdict: Verdict { lock.withLock { said } }
+    /// #3598: the whole hash of the key it took; nil for one it did not take.
+    var proved: String? { lock.withLock { right } }
 
-    init(hash: String) { self.hash = hash }
+    init(accepts: @escaping @Sendable (String) -> Bool) { self.accepts = accepts }
+    convenience init(hash: String) { self.init { $0 == hash } }
 
-    func options() -> NWProtocolTLS.Options {
+    /// All but the check itself: two with a verify block never compare as equal, so a test reads these.
+    static func rules() -> NWProtocolTLS.Options {
         let options = NWProtocolTLS.Options(), sec = options.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(sec, .TLSv13)
@@ -1001,6 +1019,11 @@ final class KeyCheck: @unchecked Sendable {
         sec_protocol_options_set_tls_resumption_enabled(sec, false)
         sec_protocol_options_set_tls_tickets_enabled(sec, false)
         sec_protocol_options_set_peer_authentication_required(sec, true)
+        return options
+    }
+
+    func options() -> NWProtocolTLS.Options {
+        let options = Self.rules(), sec = options.securityProtocolOptions
         sec_protocol_options_set_verify_block(sec, { [self] _, trust, done in
             let leaf = (SecTrustCopyCertificateChain(sec_trust_copy_ref(trust).takeRetainedValue()) as? [SecCertificate])?.first
             let right = judge(leaf.flatMap(SecCertificateCopyKey))
@@ -1010,9 +1033,9 @@ final class KeyCheck: @unchecked Sendable {
     }
 
     func judge(_ key: SecKey?) -> Bool {
-        let right = key.flatMap(MacKey.hash(of:)) == hash
-        lock.withLock { said = right ? .right : .wrong }
-        return right
+        let taken = key.flatMap(MacKey.hash(of:)).flatMap { accepts($0) ? $0 : nil }
+        lock.withLock { right = taken; said = taken == nil ? .wrong : .right }
+        return taken != nil
     }
 
     /// What an attempt that stopped with `e` means; nil: it may still get there, as on 8771.

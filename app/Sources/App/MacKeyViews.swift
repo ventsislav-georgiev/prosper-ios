@@ -13,9 +13,9 @@ struct KeyCard<Actions: View>: View {
             Label(card.title, systemImage: "exclamationmark.shield").font(.headline)
             ForEach(card.text, id: \.self) { Text($0).font(.callout) }
             Button("What does this mean?") { showHelp = true }.font(.callout)
-            HStack(spacing: 12) {
-                actions
-                Button("Close", action: close)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { actions; Button("Close", action: close) }.fixedSize()
+                VStack(alignment: .leading, spacing: 10) { actions; Button("Close", action: close) }
             }
             .buttonStyle(.bordered)
         }
@@ -52,6 +52,7 @@ struct NewKeyAlert: ViewModifier {
 struct KeySection: View {
     @ObservedObject var store: MachineStore
     let id: UUID
+    let pair: (PairModel.Start) -> Void   // #3598
     let forget: () -> Void
 
     static func line(_ m: Machine) -> String {
@@ -65,17 +66,29 @@ struct KeySection: View {
     }
     static let held = "Clipboard sync, the keyboards' clips and Commands are off for this Mac until its key is seen again."
     static let turnOn = "Turn On Without a Key"
+    static func pairs(_ m: Machine) -> Bool { m.key?.state != .confirmed && m.server != "dch" }
 
     var body: some View {
         if let m = store.machines.first(where: { $0.id == id }) {
             Section {
                 Text(Self.line(m))
+                if Self.pairs(m) { PairButtons(pair: pair) }
                 if m.key != nil { Button("Forget This Mac's Key", role: .destructive, action: forget) }
                 if m.keys?.held == true { Button(Self.turnOn) { store.update(id) { $0.keys?.held = nil } } }
             } footer: {
-                if m.keys?.held == true { Text(Self.held) }
+                let text = [m.keys?.held == true ? Self.held : nil, m.key?.state == .seen ? PairText.confirm : nil].compactMap { $0 }
+                if !text.isEmpty { Text(text.joined(separator: "\n")) }
             }
         }
+    }
+}
+
+/// #3598: the two ways to pair; no camera on the Mac.
+struct PairButtons: View {
+    let pair: (PairModel.Start) -> Void
+    var body: some View {
+        if PairText.scans { Button("Scan Code") { pair(.scan) } }
+        Button("Type Code") { pair(.type) }
     }
 }
 

@@ -77,7 +77,7 @@ enum MachineRef: Hashable {
 /// Tapping it jumps straight to the first machine's session list (auto-connect),
 /// or the machine picker if there's no machine saved yet.
 struct HomeView: View {
-    @StateObject private var store = MachineStore()
+    @StateObject private var store: MachineStore
     @StateObject private var account = AccountStore()
     @ObservedObject private var live = LiveStatus.shared
     @ObservedObject private var dictation = DictationService.shared
@@ -85,8 +85,11 @@ struct HomeView: View {
     @State private var showHelp = false
     @State private var notificationsDenied = false   // Turn On met an earlier "Don't Allow"
 
-    init() {
+    /// `store`, `route`: the tests'.
+    init(store: MachineStore? = nil, route: Route? = nil) {
+        _store = StateObject(wrappedValue: store ?? MachineStore())
         var p = NavigationPath()
+        if let route { p.append(route) }
         switch uiScreen {                        // screenshot deep-links (env-gated)
         case "connect": p.append(Route.connect)
         case "demo-sessions": p.append(Route.sessions(.demo))
@@ -239,6 +242,8 @@ struct ConnectScreen: View {
     @ObservedObject var store: MachineStore
     let onConnect: (MachineRef) -> Void
     @State private var editing: Machine?           // nil = sheet closed; .some = add/edit
+    @State private var scanning = false            // #3598: a code from a Mac
+    @State private var scanned: Machine?           // the new Mac it is from, edited once the scanner has gone
     @State private var showHelp = false
 
     var body: some View {
@@ -275,6 +280,9 @@ struct ConnectScreen: View {
                 Button { editing = Machine(name: "", addresses: [""]) } label: {
                     Label("Add machine", systemImage: "plus")
                 }
+                if PairText.scans {
+                    Button { scanning = true } label: { Label("Scan Code from Mac", systemImage: "qrcode.viewfinder") }
+                }
             } footer: {
                 Text("Each machine's [Tailscale](https://tailscale.com) name(s) or IP(s), running Prosper (Mac) or dch serve (Mac or Linux). [How it works](prosper://help)")
             }
@@ -290,6 +298,9 @@ struct ConnectScreen: View {
         .toolbar { helpButton($showHelp) }
         .sheet(isPresented: $showHelp) { HelpView() }
         .sheet(item: $editing) { m in MachineEditor(store: store, draft: m) }
+        .sheet(isPresented: $scanning, onDismiss: { if let m = scanned { scanned = nil; editing = m } }) {
+            PairSheet(PairModel(store: store, id: nil, start: .scan, added: { scanned = $0 }))
+        }
         .environment(\.openURL, OpenURLAction { url in
             if url.absoluteString == "prosper://help" { showHelp = true; return .handled }
             return .systemAction
@@ -305,6 +316,7 @@ struct MachineEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editMode: EditMode = .active   // keep .onMove handles visible
     @State private var forgetting = false
+    @State private var pairing: PairModel.Start?   // #3598
 
     private var isNew: Bool { !store.machines.contains { $0.id == draft.id } }
 
@@ -327,7 +339,17 @@ struct MachineEditor: View {
                     Button { draft.addresses.append("") } label: { Label("Add address", systemImage: "plus") }
                 } header: { Text("Addresses (drag to set priority)") }
                 footer: { Text("Tried top-to-bottom; the first that connects wins.") }
-                if !isNew { KeySection(store: store, id: draft.id) { forgetting = true } }   // #2945
+                if !isNew {   // #2945
+                    KeySection(store: store, id: draft.id, pair: { pairing = $0 }) { forgetting = true }
+                } else if draft.key != nil {   // #3598: scanned
+                    Section { Text(KeySection.line(draft)) }
+                }
+            }
+            .sheet(item: $pairing) { start in
+                // Save would drop the address the code gave.
+                PairSheet(PairModel(store: store, id: draft.id, start: start, paired: { address in
+                    if let address, !draft.addresses.contains(address) { draft.addresses.insert(address, at: 0) }
+                }))
             }
             .navigationDestination(isPresented: $forgetting) { ForgetKeyPage(store: store, id: draft.id) }
             .environment(\.editMode, $editMode)
@@ -395,6 +417,7 @@ struct SessionListView: View {
     @State private var showingHistory = false      // #589: the ⋯ menu's History sheet
     @State private var showingChat = false         // #646: the ⋯ menu's Chat sheet
     @State private var showingCommands = false     // #615: the ⋯ menu's Commands sheet
+    @State private var pairing: PairModel.Start?   // #3598: the key card's Scan Code and Type Code
     // The chosen group's segment. Scene storage, so the list an alert or Live Activity
     // rebuilds (a new `.id`) comes back on the same tab. #967: per Mac (`DchSession.tab`).
     @SceneStorage("sessions.sidekickTabs") private var sidekickTabs = ""
@@ -614,6 +637,9 @@ struct SessionListView: View {
             let cache = (liveMachine ?? machine).flatMap { m in CommandStore.shared().map { (store: $0, machine: m) } }
             CommandsScreen(session: CommandsSession(transport: transport, cache: cache))
         }
+        .sheet(item: $pairing, onDismiss: { Task { await refresh() } }) { start in
+            PairSheet(PairModel(store: store, id: machine?.id, start: start))
+        }
         .sheet(isPresented: $creating, onDismiss: { if let s = created { created = nil; open = s } }) {
             // #2084: the Group picker only where the host takes a group; a chosen group tab preselects it.
             let groups = ops.contains(.createGroup) ? DchSession.groups(groupsData, sidekick: sidekickPattern) : nil
@@ -626,6 +652,7 @@ struct SessionListView: View {
     private func keyCard(_ e: TransportError, _ card: (title: String, text: [String])) -> some View {
         KeyCard(card: card, close: { dismiss() }) {
             if case .noSecureAnswer = e { Button("Try Again") { Task { await refresh() } } }
+            if case .wrongKey = e { PairButtons { pairing = $0 } }   // #3598
         }
     }
 

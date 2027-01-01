@@ -30,6 +30,10 @@ struct HelpView: View {
                 Section {   // #2945
                     label("key", "A Mac proves who it is",
                           "Prosper on a Mac has a key of its own. This device learns it on the first connection, and from then on talks to that Mac only when it proves the same key, encrypted on top of Tailscale. dch serve has no key.")
+                    label("qrcode", "Confirm the key with the Mac's code",   // #3598
+                          "\(PairText.place) It shows a code. Here: Machines, Edit, then \(PairText.scans ? "Scan Code or Type Code" : "Type Code"). Scan or type only what your Mac's own screen shows.")
+                    label("wifi.exclamationmark", "Can't reach a Mac that is on",
+                          "A Mac with a key is reached on port 8772 alone. If your Tailscale rules let only port 8771 through, this device says it can't reach the Mac: allow 8772 too.")
                     label("exclamationmark.shield", "“This is not the Mac you paired”",
                           "Something else answered at the Mac's address, or the Mac has another key: it was erased or replaced, or someone made a new key on it. Nothing was sent. Check in the Tailscale app which machine has the address.")
                     label("arrow.counterclockwise", "Forget This Mac's Key",

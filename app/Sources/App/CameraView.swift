@@ -281,7 +281,7 @@ final class CameraVC: UIViewController {
 /// a dictation goes on. The session is set up, started and stopped on `queue`, never on the main
 /// thread.
 @MainActor
-final class LiveCamera: NSObject, CameraSource, AVCapturePhotoCaptureDelegate {
+final class LiveCamera: NSObject, CameraSource, CodeSource, AVCapturePhotoCaptureDelegate, AVCaptureMetadataOutputObjectsDelegate {
     private final class Preview: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var video: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
@@ -290,8 +290,11 @@ final class LiveCamera: NSObject, CameraSource, AVCapturePhotoCaptureDelegate {
     private let view = Preview()
     var preview: UIView { view }
     var onStatus: ((String?) -> Void)?
+    /// #3598: set before the first `start`, it reads QR codes too.
+    var onCode: ((String) -> Void)?
     let session = AVCaptureSession()
     private let output = AVCapturePhotoOutput()
+    private let codes = AVCaptureMetadataOutput()
     private let queue = DispatchQueue(label: "eu.illegible.prosper.camera")
     private let device = LiveCamera.best()
     private var turns: AVCaptureDevice.RotationCoordinator?
@@ -331,12 +334,18 @@ final class LiveCamera: NSObject, CameraSource, AVCapturePhotoCaptureDelegate {
 
     func start() {
         wanted = true
+        let codes = onCode == nil ? nil : codes
+        codes?.setMetadataObjectsDelegate(self, queue: .main)
         queue.async { [session, output, device, weak self] in
             if session.inputs.isEmpty, let device, let input = try? AVCaptureDeviceInput(device: device) {
                 session.beginConfiguration()
                 session.sessionPreset = .photo
                 if session.canAddInput(input) { session.addInput(input) }
                 if session.canAddOutput(output) { session.addOutput(output) }
+                if let codes, session.canAddOutput(codes) {
+                    session.addOutput(codes)
+                    if codes.availableMetadataObjectTypes.contains(.qr) { codes.metadataObjectTypes = [.qr] }   // any other raises
+                }
                 session.commitConfiguration()
                 // A device with an ultra wide lens starts at it: on to the main one, as the system camera.
                 if device.constituentDevices.first?.deviceType == .builtInUltraWideCamera,
@@ -424,6 +433,11 @@ final class LiveCamera: NSObject, CameraSource, AVCapturePhotoCaptureDelegate {
         guard let (done, framed) = pending else { return }
         pending = nil
         done(image.map { CameraCapture.crop($0, to: framed) })
+    }
+
+    nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        let texts = objects.compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+        MainActor.assumeIsolated { if wanted { texts.forEach { onCode?($0) } } }   // `.main` above
     }
 
     // MARK: - Interruptions

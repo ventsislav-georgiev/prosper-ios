@@ -6,7 +6,7 @@ import XCTest
 @testable import Prosper
 
 /// #2945: a made-up P-256 key in memory, and the self-signed certificate around it.
-private struct FakeKey {
+struct FakeKey {
     let key: SecKey, hash: String, identity: SecIdentity
 
     init() throws {
@@ -39,7 +39,7 @@ private struct FakeKey {
 }
 
 /// A port of a made-up Mac on loopback: answers 0x08, 0x03 and 0x01, and keeps what it was sent.
-private final class Port {
+final class Port {
     let listener: NWListener
     let wire = Wire(), accepted = Box(0), open = Box<NWConnection?>(nil)
     let info = Box(#"{"device_id":"d1"}"#), answers = Box(true)
@@ -614,7 +614,7 @@ final class MacKeyTests: XCTestCase {
 
     func testTheWords() {
         let wrong = TransportError.wrongKey("100.64.0.9"), shut = TransportError.noSecureAnswer
-        XCTAssertEqual(TransportError.message(wrong, host: "Studio"), "This is not the Mac you paired. Something answered at 100.64.0.9, but it could not prove that it is “Studio”. Nothing was sent to it. Most likely the Mac was erased or replaced, or this address now belongs to another machine. It could also be someone posing as your Mac. Check in the Tailscale app which machine has this address.")
+        XCTAssertEqual(TransportError.message(wrong, host: "Studio"), "This is not the Mac you paired. Something answered at 100.64.0.9, but it could not prove that it is “Studio”. Nothing was sent to it. Most likely the Mac was erased or replaced, or this address now belongs to another machine. It could also be someone posing as your Mac. At the Mac: Prosper, Settings, General, Remote Terminal, Pair iPhone, then use its code here. Away from it: check in the Tailscale app which machine has this address.")
         XCTAssertEqual(TransportError.message(shut, host: "Studio"), "“Studio” did not answer securely. Prosper may not be running there, only dch, or it is an older version. This iPhone no longer connects to it without its key.")
         XCTAssertEqual(wrong.localizedDescription, TransportError.message(wrong, host: "this Mac"))
         for (e, line) in [(wrong, "This Mac's key doesn't match."), (shut, "This Mac did not answer securely."),
@@ -722,8 +722,7 @@ final class MacKeyTests: XCTestCase {
         window.makeKeyAndVisible()
         try await until("Edit") { labels(window).contains("Key: not offered") && button("Save", window) != nil }
         store.update(id) { $0.learned("h"); $0.name = "Elsewhere" }
-        try await until("the line") { labels(window).contains("Key: seen, not confirmed") }
-        XCTAssertNotNil(button("Forget This Mac's Key", window))
+        try await until("the line") { labels(window).contains("Key: seen, not confirmed") && button("Forget This Mac's Key", window) != nil }
         _ = button("Save", window)?.accessibilityActivate()
         try await until("saved") { store.machines[0].name == "Studio" }
         XCTAssertEqual(store.machines[0].key?.hash, "h")
@@ -761,6 +760,8 @@ final class MacKeyTests: XCTestCase {
             let all = labels(window)
             XCTAssertEqual(all.contains("Try Again"), again, title)
             XCTAssertTrue(all.contains("Close"), title)
+            XCTAssertEqual(all.contains("Scan Code"), !again, title)   // #3598
+            XCTAssertEqual(all.contains("Type Code"), !again, title)
             XCTAssertTrue(all.contains("What does this mean?"), title)
             XCTAssertFalse(all.contains { $0.contains("remote wake") || $0.contains("Forget") }, title)
         }

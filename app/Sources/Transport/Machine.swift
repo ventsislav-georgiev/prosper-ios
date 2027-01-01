@@ -176,7 +176,11 @@ struct MacKey: Codable, Equatable {
     /// SHA-256 over the 65 bytes of the uncompressed P-256 point, base64url without "="; nil for any other key.
     static func hash(of key: SecKey) -> String? {
         guard let point = SecKeyCopyExternalRepresentation(key, nil) as Data?, point.count == 65, point.first == 4 else { return nil }
-        return Data(SHA256.hash(data: point)).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+        return text(Data(SHA256.hash(data: point)))
+    }
+
+    static func text(_ digest: Data) -> String {
+        digest.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 }
@@ -197,6 +201,12 @@ extension Machine {
         guard key == nil else { return }
         let old = keys?.forgotten
         keys = old?.hash == hash ? MacKeys(key: old) : MacKeys(key: MacKey(hash: hash, state: .seen), isNew: old == nil ? nil : true)
+    }
+
+    /// #3598: a person compared this key at the Mac. `address`: where the code says the Mac is.
+    mutating func confirmed(_ hash: String, at address: String? = nil) {
+        keys = MacKeys(key: MacKey(hash: hash, state: .confirmed))
+        if let address, !addresses.contains(address) { addresses.insert(address, at: 0) }
     }
 
     mutating func forgetKey() {

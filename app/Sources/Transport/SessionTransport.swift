@@ -642,7 +642,7 @@ enum TransportError: Error, LocalizedError {
             return ("This is not the Mac you paired",
                     ["Something answered at \(address), but it could not prove that it is “\(label)”. Nothing was sent to it.",
                      "Most likely the Mac was erased or replaced, or this address now belongs to another machine. It could also be someone posing as your Mac.",
-                     "Check in the Tailscale app which machine has this address."])
+                     "At the Mac: Prosper, Settings, General, Remote Terminal, Pair iPhone, then use its code here. Away from it: check in the Tailscale app which machine has this address."])
         case TransportError.noSecureAnswer:
             return ("“\(label)” did not answer securely",
                     ["Prosper may not be running there, only dch, or it is an older version. This iPhone no longer connects to it without its key."])
