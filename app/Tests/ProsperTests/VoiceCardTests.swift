@@ -210,10 +210,8 @@ final class VoiceCardTests: XCTestCase {
         }
         // Closed over the keyboard: the keyboard's own lift is left, and closed while it goes: none.
         post(UIResponder.keyboardWillChangeFrameNotification, vc, 250); try await land()
-        r.voice.close()
-        let strip = tv.bounds.height.truncatingRemainder(dividingBy: tv.caretFrame.height)
-        let covered = 250 - vc.view.safeAreaInsets.bottom   // never lifted by more; the strip's height is the phone's
-        XCTAssertEqual(tv.transform.ty, -min(covered - strip + 8, covered), accuracy: 0.5, "as before the card")
+        r.voice.close(); try await land()
+        try checkBar(vc, bar.frame.minY, "the card closed")
         XCTAssertNil(card.superview)
         r.voice.toggle(); await r.settle(); try checkLift(vc, "opened over the keyboard")
         post(UIResponder.keyboardWillHideNotification, vc, 0)
@@ -274,6 +272,99 @@ final class VoiceCardTests: XCTestCase {
         let s = try XCTUnwrap(vc.selection), dragged = min(s.start.row, s.end.row)
         XCTAssertLessThanOrEqual(tv.convert(CGPoint(x: 0, y: CGFloat(dragged + 1) * cell.height), to: vc.view).y, card.frame.minY + cell.height)
         XCTAssertEqual(tv.getTerminal().buffer.yDisp, line - tv.getTerminal().rows + 1 - 19, "over the card's edge it scrolls on")
+    }
+
+    // MARK: #3510: the terminal over the keyboard, with no card
+
+    /// The last row ends at `bar`, and the top of the view starts with a whole row.
+    private func checkBar(_ vc: TerminalHostVC, _ bar: CGFloat, _ name: String, line: UInt = #line) throws {
+        vc.view.layoutIfNeeded()
+        let r = try rows(vc), mask = try XCTUnwrap(vc.view.layer.mask, name, line: line)
+        print("BAR \(name): bar \(bar) last \(r.last) cell \(r.cell) height \(r.tv.bounds.height) ty \(r.tv.transform.ty) mask \(mask.frame.minY)")
+        XCTAssertEqual(r.last, bar, accuracy: 0.5, "\(name): the last row ends at the bar", line: line)
+        let over = (r.last - mask.frame.minY) / r.cell
+        XCTAssertEqual(over, over.rounded(), accuracy: 0.05, "\(name): no half row at the top", line: line)
+    }
+
+    /// Heights over a whole row's: the strip under the last row goes through all it can be, on any phone.
+    func testTheLastRowOverTheKeyboard() async throws {
+        var strips: [CGFloat] = []
+        for (name, width, from, keys) in [("upright", CGFloat(402), CGFloat(700), CGFloat(300)), ("side", 874, 340, 170)] {
+            for more in stride(from: CGFloat(0), to: 18, by: 3) {
+                let conn = SessionConnection(transport: SpyTransport(), session: VoiceModeRig().voice.session)
+                let vc = try terminal(VoiceModeRig(), CGSize(width: width, height: from + more), conn: conn)
+                let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView)
+                let bar = try XCTUnwrap(vc.view.subviews.first { $0 is ShortcutBar }), name = "\(name)-\(Int(more))"
+                strips.append(tv.bounds.height.truncatingRemainder(dividingBy: tv.caretFrame.height))
+                /// Down to the bar row by row: each whole, and no further than the 8 pt under it.
+                func fill() throws {
+                    for n in 1..<tv.getTerminal().rows {
+                        conn.onBytes?(ArraySlice("\u{1b}[\(n + 1);1Hmore \(n)".utf8)); tv.layoutIfNeeded()
+                        let last = try rows(vc).last
+                        XCTAssertLessThanOrEqual(last, bar.frame.minY + 0.5, "\(name): row \(n)")
+                        if tv.transform != .identity { XCTAssertGreaterThanOrEqual(last, bar.frame.minY - 8.5, "\(name): row \(n), no more than it needs") }
+                    }
+                }
+                post(UIResponder.keyboardWillChangeFrameNotification, vc, keys); try await land()
+                XCTAssertEqual(tv.transform, .identity, "\(name): nothing to lift")
+                conn.onBytes?(ArraySlice("one\r\ntwo".utf8))
+                XCTAssertEqual(tv.transform, .identity, "\(name): two rows are far from the bar")
+                try fill()   // nothing scrolled off yet
+                // The screen filled, then cleared but for a row or so: what scrolled off is above it.
+                conn.onBytes?(ArraySlice((text(120) + "\u{1b}[2J\u{1b}[Htop").utf8)); vc.view.layoutIfNeeded()
+                XCTAssertEqual(tv.transform, .identity, "\(name): the text is at the top again")
+                try fill()
+                conn.onBytes?(ArraySlice(("\r\n" + text(40)).utf8)); try await land()
+                try checkBar(vc, bar.frame.minY, name)
+                shot("bar-\(name)", vc.view)
+                post(UIResponder.keyboardWillHideNotification, vc, 0); try await land()
+                XCTAssertEqual(tv.transform, .identity, name)
+                post(UIResponder.keyboardWillChangeFrameNotification, vc, keys); try await land()
+                try checkBar(vc, bar.frame.minY, "\(name) again")
+            }
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(strips.max()), 11, "the strips that cut the row are among them")
+    }
+
+    /// Read further up while it writes on: the terminal stays, whatever rows show, the top included.
+    func testReadingUpDoesNotMoveTheLift() async throws {
+        for height in stride(from: CGFloat(700), to: 718, by: 3) {
+            let conn = SessionConnection(transport: SpyTransport(), session: VoiceModeRig().voice.session)
+            let vc = try terminal(VoiceModeRig(), CGSize(width: 402, height: height), conn: conn)
+            let tv = try XCTUnwrap(vc.view.subviews.first { $0 is TerminalView } as? TerminalView)
+            post(UIResponder.keyboardWillChangeFrameNotification, vc, 300); try await land()
+            conn.onBytes?(ArraySlice(((1...90).map { $0 % 4 == 0 ? "" : "line \($0)" }.joined(separator: "\r\n") + "\r\nend").utf8))
+            tv.layoutIfNeeded()
+            let ty = tv.transform.ty
+            XCTAssertLessThan(ty, 0)
+            while tv.getTerminal().buffer.yDisp > 0 {
+                tv.scrollUp(lines: 1); tv.layoutIfNeeded()
+                conn.onBytes?(ArraySlice(".".utf8))
+                XCTAssertEqual(tv.transform.ty, ty, accuracy: 0.1, "\(height), at \(tv.getTerminal().buffer.yDisp)")
+            }
+        }
+    }
+
+    func testTheLastRowOverTheNumpad() async throws {
+        let t = try turn()
+        for upright in [true, false] {
+            try await t.turn(upright: upright)
+            try rows(t.vc).tv.feed(text: "\r\n" + text(120))
+            try await t.keys()
+            let keys = try XCTUnwrap(t.vc.keyboardInputView as? TerminalKeyboard), bar = try XCTUnwrap(t.vc.view.subviews.first { $0 is ShortcutBar })
+            for hides in [false, true] {   // Hide Toolbar on the Numpad
+                let name = "\(upright ? "upright" : "side")-\(hides ? "no-toolbar" : "toolbar")"
+                keys.showNumpad(false, animated: false); try await t.wait()
+                try checkBar(t.vc, bar.frame.minY, "\(name) letters")
+                shot("keys-\(name)", t.w, over: keys)
+                keys.settings.numpadHidesToolbar = hides
+                keys.showNumpad(true, animated: false); try await t.wait()
+                XCTAssertEqual(bar.isHidden, hides, name)
+                try checkBar(t.vc, hides ? keys.convert(keys.bounds, to: t.vc.view).minY : bar.frame.minY, "\(name) numpad")
+                shot("numpad-\(name)", t.w, over: keys)
+            }
+            try await t.keys()
+        }
     }
 
     /// With no card to close nothing moves: the terminal is not laid out before it has its size.

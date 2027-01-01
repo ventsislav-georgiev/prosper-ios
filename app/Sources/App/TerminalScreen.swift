@@ -1754,13 +1754,12 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// #3499: how much of the terminal's foot is covered: the keyboard's part, and the voice card on the bar.
     private var covered: CGFloat { kbOverlap + (voiceCard?.bounds.height ?? 0) }
 
-    /// The lift over that. Once rows have scrolled off, the last one ends at the view's foot, under a row lower
-    /// (`clipPartialRow`). `caretLiftOffset` doesn't count that, and the card cut the last row. Not read from the
-    /// offset: that comes after the output.
+    /// The lift over that, for the lowest row with text. Once rows have scrolled off, the last one ends at the view's
+    /// foot, under a row lower (`clipPartialRow`): that strip counts too (#3510). Not read from the offset, which comes
+    /// after the output, nor from where the person scrolled to.
     private var lift: CGFloat {
-        let lift = caretLiftOffset(overlap: covered), term = tv.getTerminal()
-        guard voiceCard != nil, lift > 0, term.buffer.yDisp > 0 else { return lift }
-        return min(lift + max(0, tv.bounds.height - CGFloat(term.rows) * tv.caretFrame.height), covered)
+        let strip = tv.canScroll ? max(0, tv.bounds.height - CGFloat(tv.getTerminal().rows) * tv.caretFrame.height) : 0
+        return caretLiftOffset(overlap: covered, under: strip)
     }
 
     /// Re-run the lift as content streams in (output fills the screen, the caret
@@ -1784,9 +1783,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// bottom — lands `overlap` above tv's bottom: visible = tv height − overlap, and
     /// the strip bar+keyboard cover is `overlap` tall (the bar's own height is already
     /// outside the grid).
-    private func caretLiftOffset(overlap: CGFloat) -> CGFloat {
+    private func caretLiftOffset(overlap: CGFloat, under strip: CGFloat) -> CGFloat {
         let visibleH = tv.bounds.height - overlap
-        let contentBottom = tv.contentBottomY() + 8   // small breathing room below content
+        let contentBottom = tv.contentBottomY() + strip + 8   // small breathing room below content
         // Never lift past the strip the bar and keyboard actually cover: clearing them
         // is the whole job, and anything beyond pushes the input row off the TOP of
         // the screen. The cell height behind `contentBottom` comes from SwiftTerm's
@@ -2561,12 +2560,15 @@ private final class DchTerminalView: TerminalView {
     /// Drives the keyboard lift so the real content bottom — not the empty grid
     /// bottom — clears the keyboard. Handles Claude's input + 3 HUD footer lines
     /// (lifted as a block) and a fresh top-anchored prompt (no lift) identically.
+    /// #3510: of the live screen, also while the person reads further up.
     func contentBottomY() -> CGFloat {
         let t = getTerminal()
         let cellH = caretFrame.height > 0 ? caretFrame.height
                   : bounds.height / CGFloat(max(1, t.rows))
+        var top = t.buffer.totalLinesTrimmed + t.buffer.yDisp
+        while t.getScrollInvariantLine(row: top + t.rows) != nil { top += 1 }
         var r = t.rows - 1
-        while r > 0, !(t.getLine(row: r)?.hasAnyContent() ?? false) { r -= 1 }
+        while r > 0, !(t.getScrollInvariantLine(row: top + r)?.hasAnyContent() ?? false) { r -= 1 }
         return CGFloat(r + 1) * cellH
     }
 }
