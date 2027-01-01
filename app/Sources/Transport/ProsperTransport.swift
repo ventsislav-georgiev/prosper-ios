@@ -333,6 +333,25 @@ final class ProsperTransport: SessionTransport {
         }
     }
 
+    /// #3333: dch's --interrupt over ctl, once: only the connecting may fail with nothing done.
+    func interrupt(name: String, still: @escaping @MainActor () -> Bool) async -> InterruptResult {
+        guard let conn = try? await connect(timeout: tellTimes.connect) else { return .refused(.other) }
+        defer { conn.cancel() }
+        guard await still() else { return .dropped }
+        let request = json(["argv": ["--interrupt", name, "--json"]])
+        do {
+            let r = try await withDeadline(seconds: tellTimes.answer) {
+                try? await Self.send(conn, FrameCodec.encode(F.ctl, request))
+                return try await self.ctlReply(conn)
+            }
+            return InterruptResult.read(stdout: r.stdout, exit: r.exit, why: r.why, name: name)
+        } catch TransportError.server, TransportError.refused {   // a 0x13: the server ran nothing
+            return .refused(.other)
+        } catch {
+            return .unknown
+        }
+    }
+
     /// #2097: `ctl` without the buffer: each 0x31's bytes yielded as they land, stderr dropped,
     /// 0x33 ends it (exit 0 finishes, any other throws), a 0x13 throws. Its own connection, no
     /// cap: the consumer holds what it keeps. Ending the consumer sends 0x34, then closes.

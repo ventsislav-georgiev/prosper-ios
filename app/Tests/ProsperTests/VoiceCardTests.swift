@@ -107,6 +107,62 @@ final class VoiceCardTests: XCTestCase {
         }
     }
 
+    /// #3333: the Interrupt button, its text and what "?" says about it.
+    func testTheInterruptOnTheCard() async throws {
+        for (name, size, text) in [("portrait", CGSize(width: 402, height: 700), UIContentSizeCategory.large), ("narrow", CGSize(width: 320, height: 480), .large),
+                                   ("largest-text", CGSize(width: 402, height: 700), .accessibilityExtraExtraExtraLarge),
+                                   ("landscape", CGSize(width: 874, height: 300), .large), ("landscape-largest", CGSize(width: 874, height: 300), .accessibilityExtraExtraExtraLarge)] {
+            let r = VoiceModeRig(DchSession(name: "s", alias: "login tests", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+            let vc = try terminal(r, size)
+            windows.last?.traitOverrides.preferredContentSizeCategory = text
+            try await Task.sleep(nanoseconds: 300_000_000); vc.view.layoutIfNeeded()
+            await r.say("tell me which of the two builds it came from")
+            await r.on(.title("Fix the flaky build")); await r.told(); await r.settle()
+            let card = try XCTUnwrap(vc.voiceCard)
+            func look(_ state: String) { vc.view.layoutIfNeeded(); check(card, "\(name) \(state)"); shot("interrupt-\(name)-\(state)", vc.view) }
+            look("first")   // with the hint
+            XCTAssertEqual(card.hintLabel.text, VoiceCard.hint + " " + VoiceCard.interruptHint)
+            r.voice.showsHint = false; await r.settle(); look("button")
+            XCTAssertFalse(card.actionButton.isHidden)
+            XCTAssertEqual(card.actionButton.configuration?.title, "Interrupt")
+            XCTAssertEqual(card.actionButton.accessibilityHint, "Stops the step it is on, so it answers now")
+            card.actionButton.sendActions(for: .touchUpInside); card.actionButton.sendActions(for: .touchUpInside)
+            await r.settle()
+            XCTAssertEqual(r.requests, 1, "two quick taps")
+            XCTAssertTrue(card.actionButton.isHidden)
+            await r.stopped(.ok); await r.settle(); look("stopped")
+            XCTAssertEqual(card.statusLabel.text, "Stopped. It answers now.")
+        }
+        let old = VoiceModeRig()
+        XCTAssertEqual(VoiceCard(voice: old.voice) {}.hintLabel.text, VoiceCard.hint)
+    }
+
+    /// Send Again goes before Interrupt, Interrupt before Play; a tap does what the button says.
+    func testWhatTheOneButtonDoes() async throws {
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+        let card = VoiceCard(voice: r.voice) {}
+        var title: String? { card.actionButton.isHidden ? nil : card.actionButton.configuration?.title }
+        await r.say("one"); await r.told(); let one = r.id
+        await r.say("two"); await r.told()
+        await r.on(.arrived(id: one), .reply(VoiceAnswer(text: "First.", offset: 1)), .answered(id: one, offset: 1))
+        r.voice.stopSpeaking(); await r.settle()
+        XCTAssertTrue(r.voice.playable)
+        XCTAssertEqual(title, "Interrupt")
+        r.voice.session.state = "idle"; await r.settle()
+        XCTAssertEqual(title, "Play")
+        XCTAssertNil(card.actionButton.accessibilityHint)
+        r.voice.session.state = "working"   // not drawn yet: it still says Play
+        card.actionButton.sendActions(for: .touchUpInside); await r.settle()
+        XCTAssertEqual(r.asked, 0)
+        XCTAssertEqual(r.sound.said.last, "First.")
+        r.voice.stopSpeaking()
+        await r.say("three"); await r.told(.unknown); await r.settle()
+        XCTAssertEqual(title, "Send Again")
+        card.actionButton.sendActions(for: .touchUpInside); await r.settle()
+        XCTAssertEqual(r.asked, 0)
+        XCTAssertEqual(r.sent.count, 4)
+    }
+
     /// The status over the answer goes when the turn ends: a long answer still opens at its first line, and one the
     /// person scrolled stays where they left it.
     func testALongAnswerKeepsItsPlaceWhenTheTurnEnds() async throws {

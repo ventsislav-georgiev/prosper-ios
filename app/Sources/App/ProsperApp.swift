@@ -1065,6 +1065,7 @@ extension SessionVerb {
         case .pasteImage: "Image paste"   // #779: never shown, the terminal says it in its status line
         case .ctl, .xray: "X-ray"   // #2083: never shown, a failed read is only logged
         case .ctlTell: "Voice message"   // #3331: never shown, voice mode says it in its own words
+        case .ctlInterrupt: "Interrupt"   // #3333: never shown, as ctlTell's
         }
     }
 }

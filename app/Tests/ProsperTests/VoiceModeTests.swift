@@ -40,6 +40,13 @@ final class VoiceModeRig {
     let defaults = UserDefaults(suiteName: "voice-tests")!
     private(set) var voice: VoiceMode!
     static let ops: Set<SessionVerb> = [.ctlTell, .ctl, .xray]
+    /// #3333: each interrupt asked for, as the transport does it: `still` first, at `connect`, then the Mac's answer.
+    static let stopOps = ops.union([.ctlInterrupt])
+    var asked = 0, requests = 0
+    var connecting: [CheckedContinuation<Void, Never>] = []
+    var slow = false
+    var stops: [CheckedContinuation<InterruptResult, Never>] = []
+    var moments: [CheckedContinuation<Void, Never>] = []
 
     init(_ session: DchSession = DchSession(name: "s", state: "idle", agent: "claude"), ops: Set<SessionVerb> = VoiceModeRig.ops, fresh: Bool = true, ear own: VoiceEar? = nil) {
         defer { Self.all.append(self) }
@@ -63,7 +70,14 @@ final class VoiceModeRig {
             log.append("tell")
             sent.append((id, text))
             return await withCheckedContinuation { answers.append($0) }
-        }, defaults: defaults, now: { [unowned self] in clock }, keepAwake: { [unowned self] in awake.append($0) },
+        }, interrupt: { [unowned self] still in
+            asked += 1
+            if slow { await withCheckedContinuation { connecting.append($0) } }
+            guard still() else { return .dropped }
+            requests += 1
+            log.append("interrupt")
+            return await withCheckedContinuation { stops.append($0) }
+        }, moment: { [unowned self] in await withCheckedContinuation { moments.append($0) } }, defaults: defaults, now: { [unowned self] in clock }, keepAwake: { [unowned self] in awake.append($0) },
         felt: { [unowned self] in log.append("felt") }, log: { [unowned self] in times.append($0) }))
     }
 
@@ -83,6 +97,20 @@ final class VoiceModeRig {
     func say(_ words: String) async { voice.toggle(); await end(words) }
     func told(_ r: TellResult = .told(again: false, stored: true, why: nil)) async { answers.removeFirst().resume(returning: r); await settle() }
     var id: String { sent.last!.id }
+    func stopped(_ r: InterruptResult) async {
+        guard !stops.isEmpty else { return XCTFail("no interrupt was asked for") }   // not a crash: the other tests go on
+        stops.removeFirst().resume(returning: r)
+        await settle()
+    }
+    func connect() async { connecting.removeFirst().resume(); await settle() }
+    func moment() async { moments.removeFirst().resume(); await settle() }
+    /// A working session with a message told and not read yet.
+    static func waiting(_ words: String = "run the tests", ops: Set<SessionVerb> = stopOps) async -> VoiceModeRig {
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: ops)
+        await r.say(words); await r.told()
+        r.voice.stopSpeaking(); r.sound.said = []
+        return r
+    }
     func later(_ s: TimeInterval) { clock += s; voice.tick() }
 }
 
@@ -794,6 +822,347 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(r.stopped, 1)
         r.voice.toggle()
         XCTAssertEqual(r.follows.count, 2)
+    }
+
+    // MARK: - The interrupt (#3333)
+
+    private let hint = " Tap or say \"Interrupt\" to stop it now."
+
+    func testTheInterruptButtonsConditions() async {
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps), v = r.voice!
+        await r.say("run the tests")
+        XCTAssertFalse(v.canInterrupt, "not told yet")
+        await r.told()
+        XCTAssertTrue(v.canInterrupt)
+        XCTAssertEqual(v.status, "Delivered. It is working. It answers when this step ends." + hint)
+        for _ in 0..<6 { r.sound.end() }
+        XCTAssertEqual(r.sound.said, ["Delivered.", "It is working.", "It answers when this step ends."], "the hint is not said")
+        for state in ["blocked", "idle", "done", nil] {
+            v.session.state = state
+            XCTAssertFalse(v.canInterrupt, state ?? "none")
+            XCTAssertFalse(v.status.contains("Interrupt"))
+            v.session.state = "working"
+            XCTAssertTrue(v.canInterrupt)
+        }
+        v.press()
+        XCTAssertFalse(v.canInterrupt, "it records")
+        await r.end("", .noSpeech)
+        XCTAssertTrue(v.canInterrupt)
+        await r.on(.arrived(id: r.id))
+        XCTAssertFalse(v.canInterrupt, "it is read")
+        v.interrupt(); await r.settle()
+        XCTAssertEqual(r.asked, 0)
+        // A newer message that was not told.
+        let two = await VoiceModeRig.waiting()
+        await two.say("and lint"); await two.told(.unknown)
+        XCTAssertFalse(two.voice.canInterrupt)
+        XCTAssertEqual(two.voice.sendTitle, "Send Again")
+        // Not offered: as before.
+        let old = await VoiceModeRig.waiting(ops: VoiceModeRig.ops)
+        XCTAssertFalse(old.voice.canInterrupt)
+        XCTAssertEqual(old.voice.status, "Delivered. It is working. It answers when this step ends.")
+        old.voice.interrupt(); await old.settle()
+        XCTAssertEqual(old.asked, 0)
+    }
+
+    /// Told at rest or at a prompt: once it works, the text says so beside the button.
+    func testTheLineFollowsTheStateWhileTheButtonShows() async {
+        for state in ["idle", "blocked"] {
+            let r = VoiceModeRig(DchSession(name: "s", state: state, agent: "claude"), ops: VoiceModeRig.stopOps)
+            await r.say("run the tests"); await r.told()
+            XCTAssertFalse(r.voice.canInterrupt)
+            r.voice.session.state = "working"
+            XCTAssertEqual(r.voice.status, "Delivered. It is working. It answers when this step ends." + hint, state)
+        }
+    }
+
+    func testNoAnswerAndThenWorkKeepsItsLine() async {
+        let r = VoiceModeRig(ops: VoiceModeRig.stopOps)
+        await r.say("run the tests"); await r.told(); r.sound.end()
+        r.later(61)
+        XCTAssertEqual(r.voice.status, VoiceLine.noAnswer(.english))
+        r.voice.session.state = "working"
+        XCTAssertEqual(r.voice.status, VoiceLine.noAnswer(.english) + hint)
+        XCTAssertTrue(r.sound.talks)
+        r.voice.interrupt()
+        XCTAssertFalse(r.sound.talks, "what it said is no longer so")
+    }
+
+    func testAPressIsOneRequest() async {
+        let r = await VoiceModeRig.waiting(), v = r.voice!
+        r.clock += 2
+        v.interrupt()
+        XCTAssertFalse(v.canInterrupt, "it goes at the press")
+        XCTAssertEqual(v.status, "Interrupting…")
+        v.interrupt(); await r.settle()
+        XCTAssertEqual(r.requests, 1)
+        r.clock += 1
+        await r.stopped(.ok)
+        XCTAssertEqual(v.status, "Stopped. It answers now.")
+        XCTAssertEqual(r.sound.said, ["Stopped."])
+        XCTAssertFalse(v.canInterrupt, "a second Escape can do harm")
+        v.interrupt(); await r.settle()
+        await r.on(.arrived(id: r.id), .reply(answer("Two fail.")), .answered(id: r.id, offset: 1))
+        XCTAssertEqual(v.answer, "Two fail.")
+        XCTAssertEqual(r.requests, 1)
+        XCTAssertEqual(r.sent.count, 1)
+        r.sound.end(); r.sound.end(); v.close()
+        XCTAssertEqual(r.times.count, 1)
+        XCTAssertTrue(r.times[0].contains("told 0.00, interrupt 2.00, arrived 3.00"), r.times[0])
+    }
+
+    func testWhatItSaysAfterEachAnswer() async {
+        typealias L = VoiceLine
+        // The result, its line, whether the button is there again.
+        let cases: [(InterruptResult, (VoiceText.Language) -> String?, Bool)] = [
+            (.ok, L.stopped, false), (.unknown, L.unknownStop, false), (.refused(.oldSession), L.oldSession, false),
+            (.refused(.prompt), L.atPrompt, false), (.refused(.other), L.notStopped, true), (.refused(.notWorking), { _ in nil }, true),
+        ]
+        for (words, l) in [("run the tests", VoiceText.Language.english), ("пусни тестовете", .bulgarian)] {
+            for (result, line, back) in cases {
+                let r = await VoiceModeRig.waiting(words), v = r.voice!
+                let before = v.status
+                v.interrupt(); await r.settle()
+                await r.stopped(result)
+                XCTAssertEqual(v.canInterrupt, back, "\(result)")
+                XCTAssertEqual(v.status, line(l).map { $0 + (back ? " " + L.howToStop(l) : "") } ?? before, "\(result)")
+                XCTAssertEqual(r.sound.said.first, line(l).map { $0.components(separatedBy: ". ").count > 1 ? $0.components(separatedBy: ". ")[0] + "." : $0 }, "\(result)")
+                XCTAssertEqual(r.requests, 1, "\(result): never again by itself")
+                if back {
+                    v.interrupt(); await r.settle()
+                    XCTAssertEqual(r.requests, 2)
+                }
+            }
+        }
+        XCTAssertEqual([L.stopped(.bulgarian), L.unknownStop(.english), L.unknownStop(.bulgarian)], ["Спряно. Сега ще отговори.", "I don't know if it stopped.", "Не знам дали спря."])
+        XCTAssertEqual(L.delivered(.english, state: "blocked", title: nil, questions: 0).shown, "Delivered. It is waiting for you on the screen. Voice cannot answer that.")
+    }
+
+    /// The button waits for the state to change after a prompt.
+    func testAfterAPromptTheButtonIsBackWithTheWork() async {
+        let r = await VoiceModeRig.waiting(), v = r.voice!
+        v.interrupt(); await r.settle(); await r.stopped(.refused(.prompt))
+        v.session.state = "blocked"
+        XCTAssertEqual(v.status, VoiceLine.atPrompt(.english))
+        v.session.state = "working"
+        XCTAssertTrue(v.canInterrupt)
+        XCTAssertEqual(v.status, "Delivered. It is working. It answers when this step ends." + hint)
+        // The prompt opens while the phone connects: nothing goes, and it says so.
+        r.slow = true; r.sound.said = []
+        v.interrupt(); await r.settle()
+        v.session.state = "blocked"
+        await r.connect()
+        XCTAssertEqual(r.requests, 1)
+        XCTAssertEqual(v.status, VoiceLine.atPrompt(.english))
+        XCTAssertEqual(r.sound.said, ["It is waiting for you on the screen."])
+    }
+
+    func testBusyIsAskedOnceMore() async {
+        for second in [InterruptResult.ok, .refused(.notNow), .unknown] {
+            let r = await VoiceModeRig.waiting(), v = r.voice!
+            v.interrupt(); await r.settle()
+            await r.stopped(.refused(.notNow))
+            XCTAssertEqual(r.requests, 1, "a moment later")
+            XCTAssertEqual(v.status, "Interrupting…")
+            XCTAssertEqual(r.sound.said, [])
+            await r.moment()
+            XCTAssertEqual(r.requests, 2)
+            await r.stopped(second)
+            XCTAssertEqual(r.moments.count, 0)
+            XCTAssertEqual(r.requests, 2, "\(second)")
+            XCTAssertEqual(v.canInterrupt, second == .refused(.notNow))
+            XCTAssertTrue(v.status.hasPrefix(second == .ok ? "Stopped." : second == .unknown ? "I don't know if it stopped." : "I could not interrupt it."))
+        }
+    }
+
+    /// What was not sent yet is dropped: while it connects, before the second try, and the one that follows the word.
+    func testAnInterruptNotSentYetIsDropped() async {
+        let ways: [(String, (VoiceModeRig) async -> Void)] = [
+            ("closed", { $0.voice.close() }),
+            ("closed and open again", { $0.voice.close(); $0.voice.toggle() }),
+            ("away and back", { $0.voice.background(); $0.voice.foreground() }),
+            ("recording", { $0.voice.toggle() }),
+            ("a recording that heard nothing", { $0.voice.toggle(); await $0.end("", .noSpeech) }),
+            ("read", { await $0.on(.arrived(id: $0.id)) }),
+            ("at rest", { $0.voice.session.state = "idle" }),
+        ]
+        for (name, way) in ways {
+            let r = await VoiceModeRig.waiting()
+            r.slow = true
+            r.voice.interrupt(); await r.settle()
+            await way(r); await r.connect()
+            XCTAssertEqual(r.requests, 0, name)
+            XCTAssertEqual(r.sound.said, [], name)
+
+            let two = await VoiceModeRig.waiting()
+            two.voice.interrupt(); await two.settle(); await two.stopped(.refused(.notNow))
+            await way(two); await two.moment()
+            XCTAssertEqual(two.requests, 1, name)
+            XCTAssertEqual(two.sound.said, [], name)
+
+            guard name != "recording", !name.hasPrefix("a recording") else { continue }   // no press while it sends
+            let auto = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+            await auto.say("interrupt")
+            await way(auto); await auto.told()
+            XCTAssertEqual(auto.asked, 0, name)
+        }
+        // Dropped, not done: the button is there again.
+        let r = await VoiceModeRig.waiting()
+        r.slow = true
+        r.voice.interrupt(); await r.settle()
+        r.voice.background(); r.voice.foreground(); await r.connect()
+        XCTAssertTrue(r.voice.canInterrupt)
+    }
+
+    /// Already on its way: the answer counts, and is said only where it is still news.
+    func testTheAnswerComesLate() async {
+        let read = await VoiceModeRig.waiting()
+        read.voice.interrupt(); await read.settle()
+        await read.on(.arrived(id: read.id)); await read.stopped(.ok)
+        XCTAssertEqual(read.voice.status, "Read, answering…")
+        XCTAssertEqual(read.sound.said, [], "the transcript leads")
+
+        let away = await VoiceModeRig.waiting()
+        away.voice.interrupt(); await away.settle()
+        away.voice.background(); await away.stopped(.unknown); away.voice.foreground()
+        XCTAssertEqual(away.voice.status, "I don't know if it stopped.")
+        XCTAssertEqual(away.sound.said, [])
+        XCTAssertFalse(away.voice.canInterrupt)
+
+        let next = await VoiceModeRig.waiting()
+        next.voice.interrupt(); await next.settle()
+        await next.say("and lint"); await next.stopped(.ok)
+        XCTAssertEqual(next.voice.status, "Sending…")
+        XCTAssertEqual(next.sound.said, [])
+
+        let closed = await VoiceModeRig.waiting()
+        closed.voice.interrupt(); await closed.settle()
+        closed.voice.close(); await closed.stopped(.ok)
+        XCTAssertEqual(closed.sound.said, [])
+        XCTAssertFalse(closed.voice.open)
+    }
+
+    func testTheWordStopsTheStepAMessageWaitsFor() async {
+        for (word, l) in [("Interrupt.", VoiceText.Language.english), (" INTERRUPT! ", .english), ("„Прекъсни!“", .bulgarian)] {
+            let r = await VoiceModeRig.waiting()
+            await r.say(word)
+            XCTAssertEqual(r.sent.count, 1, "\(word) is no message")
+            XCTAssertEqual(r.requests, 1)
+            XCTAssertEqual(r.voice.words, "run the tests")
+            await r.stopped(.ok)
+            XCTAssertEqual(r.voice.status, VoiceLine.stopped(l))
+            // Said again: a second Escape can do harm, so it only says what became of the first.
+            r.voice.stopSpeaking(); r.sound.said = []
+            await r.say(word)
+            XCTAssertEqual(r.requests, 1)
+            XCTAssertEqual(r.sent.count, 1)
+            XCTAssertEqual(r.sound.said, [l == .english ? "Stopped." : "Спряно."])
+        }
+        // The message that waits is not the newest.
+        let r = await VoiceModeRig.waiting()
+        await r.say("and lint"); await r.told(.refused(.noInbox, stored: false))
+        await r.say("interrupt")
+        XCTAssertEqual(r.requests, 1)
+        await r.stopped(.ok)
+        XCTAssertTrue(r.voice.status.hasPrefix("Stopped. It answers now. Not delivered."), r.voice.status)
+        // Said while the button's own request is out: that one is it.
+        let out = await VoiceModeRig.waiting()
+        out.voice.interrupt(); await out.settle()
+        await out.say("interrupt")
+        XCTAssertEqual(out.requests, 1)
+        // While it waits for its second try: that one goes, though the recording took it back.
+        await out.stopped(.refused(.notNow)); await out.moment()
+        XCTAssertEqual(out.requests, 2)
+    }
+
+    func testTheWordAloneIsToldAndThenStops() async {
+        for (word, l) in [("interrupt", VoiceText.Language.english), ("прекъсни", .bulgarian)] {
+            let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+            await r.say(word)
+            XCTAssertEqual(r.sent.map(\.text), [word])
+            XCTAssertEqual(r.asked, 0, "told first")
+            await r.told()
+            XCTAssertEqual(r.requests, 1)
+            XCTAssertEqual(r.sound.said, [], "not: it answers when this step ends")
+            await r.stopped(.ok)
+            XCTAssertEqual(r.voice.status, VoiceLine.stopped(l))
+        }
+        // Not told, or not known: no interrupt. Sent again and told: it follows.
+        for result in [TellResult.unknown, .refused(.noInbox, stored: false), .refused(.idTaken, stored: false)] {
+            let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+            await r.say("interrupt"); await r.told(result)
+            XCTAssertEqual(r.asked, 0)
+            XCTAssertEqual(r.voice.sendTitle, "Send Again")
+            r.voice.sendAgain(); await r.settle()
+            XCTAssertEqual(r.sent.count, 2)
+            XCTAssertEqual(r.sent[0].id == r.sent[1].id, result != .refused(.idTaken, stored: false))
+            await r.told()
+            XCTAssertEqual(r.requests, 1)
+        }
+        // A long message with the word in it is a message.
+        let r = VoiceModeRig(DchSession(name: "s", state: "working", agent: "claude"), ops: VoiceModeRig.stopOps)
+        await r.say("interrupt the build"); await r.told()
+        XCTAssertEqual(r.sent.count, 1); XCTAssertEqual(r.asked, 0)
+        XCTAssertTrue(r.voice.canInterrupt)
+    }
+
+    func testTheWordWhereNothingCanStop() async {
+        for (state, word, line, first) in [
+            ("idle", "interrupt", "Nothing is running.", "Nothing is running."), ("done", "interrupt", "Nothing is running.", "Nothing is running."),
+            ("idle", "прекъсни", "Нищо не работи в момента.", "Нищо не работи в момента."),
+            ("blocked", "interrupt", "It is waiting for you on the screen. Voice cannot answer that.", "It is waiting for you on the screen."),
+            ("blocked", "прекъсни", "Чака те на екрана. С глас не може да се отговори на това.", "Чака те на екрана."),
+        ] {
+            let r = VoiceModeRig(DchSession(name: "s", state: state, agent: "claude"), ops: VoiceModeRig.stopOps)
+            await r.say(word)
+            XCTAssertEqual(r.voice.status, line)
+            XCTAssertEqual(r.sound.said, [first])
+            XCTAssertEqual(r.sent.count, 0); XCTAssertEqual(r.asked, 0)
+            XCTAssertNil(r.voice.sendTitle)
+            r.voice.session.state = "working"
+            XCTAssertFalse(r.voice.status.contains(line), "true only in that state")
+            // The Send Again of a word that was not told, and the session is elsewhere by now.
+            await r.say(word); await r.told(.unknown)
+            r.voice.stopSpeaking(); r.sound.said = []
+            r.voice.session.state = state
+            r.voice.sendAgain(); await r.settle()
+            XCTAssertEqual(r.sent.count, 1)
+            XCTAssertEqual(r.voice.status, line)
+            XCTAssertNil(r.voice.sendTitle)
+        }
+        // Beside a message told at the prompt the line is there once.
+        let r = VoiceModeRig(DchSession(name: "s", state: "blocked", agent: "claude"), ops: VoiceModeRig.stopOps)
+        await r.say("go"); await r.told(); await r.say("interrupt")
+        XCTAssertEqual(r.voice.status, "Delivered. It is waiting for you on the screen. Voice cannot answer that.")
+    }
+
+    /// A call cut the word: theirs to send, and then only the interrupt goes where a message waits.
+    func testTheWordACallCutIsTheirsToSend() async {
+        let r = await VoiceModeRig.waiting()
+        r.voice.toggle(); await r.end("interrupt", nil, phase: .off)
+        XCTAssertEqual(r.asked, 0)
+        XCTAssertEqual(r.voice.sendTitle, "Send")
+        r.voice.sendAgain(); await r.settle()
+        XCTAssertEqual(r.requests, 1)
+        XCTAssertEqual(r.sent.count, 1)
+        await r.stopped(.ok)
+        XCTAssertEqual(r.voice.status, "Stopped. It answers now.")
+    }
+
+    func testWhereItIsNotOfferedTheWordIsAMessage() async {
+        for state in ["working", "idle", "blocked"] {
+            let r = VoiceModeRig(DchSession(name: "s", state: state, agent: "claude"))
+            await r.say("interrupt"); await r.told()
+            XCTAssertEqual(r.sent.map(\.text), ["interrupt"])
+            XCTAssertEqual(r.asked, 0)
+            XCTAssertTrue(r.voice.status.hasPrefix("Delivered."))
+        }
+        // Offered, but an older Mac names no state.
+        let r = VoiceModeRig(DchSession(name: "s", agent: "claude"), ops: VoiceModeRig.stopOps)
+        await r.say("interrupt")
+        r.voice.session.state = "working"   // on the word itself, perhaps
+        await r.told()
+        XCTAssertEqual(r.sent.count, 1); XCTAssertEqual(r.asked, 0)
     }
 
     #if DEBUG

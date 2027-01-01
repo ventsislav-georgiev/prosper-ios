@@ -59,10 +59,14 @@ final class VoiceCard: UIView {
     private var micSize: NSLayoutConstraint!
     private var compact: Bool?
     private var sub: AnyCancellable?
+    /// What `actionButton` says now: a tap does that, though the voice may be further by a moment.
+    private var action: String?
     /// What `aim` last scrolled for, so a text the person scrolled stays where they left it.
     private var aimed: [String?] = []
 
     static let hint = "Voice asks for work. It never approves anything. Its voice is chosen in Settings."
+    /// #3333: only where it can.
+    static let interruptHint = "Interrupt stops the step it is on. That work stays paused until you say to go on."
 
     init(voice: VoiceMode, onClose: @escaping () -> Void) {
         self.voice = voice
@@ -81,7 +85,7 @@ final class VoiceCard: UIView {
         statusLabel.font = font(.subheadline)
         answerLabel.font = font(.body)
         hintLabel.font = font(.footnote)
-        hintLabel.text = Self.hint
+        hintLabel.text = voice.canOrder ? Self.hint + " " + Self.interruptHint : Self.hint
         for l in [nameLabel, wordsLabel, statusLabel, answerLabel, hintLabel] {
             l.adjustsFontForContentSizeCategory = true
             l.numberOfLines = l === nameLabel ? 1 : 0
@@ -115,9 +119,13 @@ final class VoiceCard: UIView {
         actionButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         actionButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        actionButton.addAction(UIAction { [weak voice] _ in
-            guard let voice else { return }
-            if voice.sendTitle != nil { voice.sendAgain() } else { voice.play() }
+        actionButton.addAction(UIAction { [weak self] _ in
+            switch self?.action {
+            case nil: break
+            case "Interrupt": self?.voice.interrupt()
+            case "Play": self?.voice.play()
+            default: self?.voice.sendAgain()
+            }
         }, for: .touchUpInside)
 
         dot.backgroundColor = .systemRed
@@ -237,8 +245,9 @@ final class VoiceCard: UIView {
         muteButton.accessibilityLabel = voice.muted ? "Voice off, text only" : "Voice on"
         muteButton.accessibilityHint = voice.muted ? "Speaks the answers" : "Shows the answers without speaking"
 
-        let action = voice.sendTitle ?? (voice.playable && !voice.muted && !answerLabel.isHidden ? "Play" : nil)
+        action = voice.sendTitle ?? (voice.canInterrupt ? "Interrupt" : voice.playable && !voice.muted && !answerLabel.isHidden ? "Play" : nil)
         actionButton.isHidden = action == nil
+        actionButton.accessibilityHint = action == "Interrupt" ? "Stops the step it is on, so it answers now" : nil
         if let action {
             actionButton.configuration?.attributedTitle = AttributedString(action, attributes: .init([.font: UIFont.preferredFont(forTextStyle: .body)]))
         }

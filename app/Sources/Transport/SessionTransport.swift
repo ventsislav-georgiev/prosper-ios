@@ -195,6 +195,9 @@ protocol SessionTransport: AnyObject {
     /// #3331: a voice message to session `name`, once per `id` (`VoiceMessage.newId()`). The same id and text
     /// may be sent again: a session that has it is not told twice.
     func tell(name: String, id: String, text: String) async -> TellResult
+    /// #3333: one Escape to the working Claude of session `name`, by dch's own checked verb. `still` is asked once,
+    /// right before the request goes; on false nothing goes. Never sent twice in here: a second Escape can do harm.
+    func interrupt(name: String, still: @escaping @MainActor () -> Bool) async -> InterruptResult
 }
 
 /// #590: the demo and the test stubs have no dch behind them. Their machine lists no
@@ -230,6 +233,7 @@ extension SessionTransport {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
     func tell(name: String, id: String, text: String) async -> TellResult { .refused(.oldMac, stored: false) }
+    func interrupt(name: String, still: @escaping @MainActor () -> Bool) async -> InterruptResult { .refused(.other) }
     func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: TransportError.server("Not supported here.")) }
     }
@@ -261,6 +265,7 @@ enum SessionVerb: String {
     case ctl, xray     // #2083: dch serve's 0x30 ctl op, and its --xray forms; never assumed of Prosper
     case createGroup = "create_group"   // #2084: create's "group"; dch lists it only with create
     case ctlTell = "ctl-tell"   // #3331: ctl's --tell, a voice message; only while the Mac's dch knows it
+    case ctlInterrupt = "ctl-interrupt"   // #3333: ctl's --interrupt, one checked Escape; dch 1.316.0+
 
     /// The verbs in a machineInfo `ops` value; unknown names and a missing key give none.
     /// clipboard_max_side without clipboard is none either.
@@ -357,6 +362,44 @@ enum VoiceMessage {
         default: return .unknown   // the exit and the line disagree
         }
     }
+}
+
+/// #3333: what became of an `interrupt`.
+enum InterruptResult: Equatable {
+    /// The Escape was written. Not yet: the turn is over.
+    case ok
+    /// Nothing was typed.
+    case refused(InterruptRefusal)
+    /// `still` said no: nothing was sent.
+    case dropped
+    /// The link went after the request did, no answer came in time, or it can't be read: it may be done.
+    case unknown
+
+    /// dch's one-line answer and exit status for session `name`. `why`: as in `VoiceMessage.result`.
+    static func read(stdout: Data, exit: Int, why: String?, name: String) -> InterruptResult {
+        if why != nil { return .unknown }
+        if exit == 2 || exit == 6 { return .refused(.other) }   // usage; a dch without the verb
+        guard let o = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any], o["session"] as? String == name else { return .unknown }
+        switch (exit, o["ok"] as? Bool) {
+        case (0, true): return .ok
+        case (3, false):
+            switch o["why"] as? String ?? "" {
+            case "not_working": return .refused(.notWorking)
+            case "prompt": return .refused(.prompt)
+            case "busy", "no_screen": return .refused(.notNow)
+            case "old_master": return .refused(.oldSession)
+            default: return .refused(.other)
+            }
+        default: return .unknown   // the exit and the line disagree
+        }
+    }
+}
+
+enum InterruptRefusal: Equatable {
+    case notWorking, prompt
+    case notNow       // "busy", "no_screen": it can be asked again a moment later
+    case oldSession   // "old_master": the session's own dch is older than the verb
+    case other        // any other code, no connection, or the server's refusal
 }
 
 /// #761: a sidekick pattern as typed (only matching trims it) and its last edit, ms since

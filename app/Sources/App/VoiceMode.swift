@@ -76,8 +76,7 @@ enum VoiceLine {
         let done = en ? "Delivered." : "Доставено."
         switch state {
         case "blocked":
-            let t = done + (en ? " It is waiting for you on the screen. Voice cannot answer that."
-                               : " Чака те на екрана. С глас не може да се отговори на това.")
+            let t = done + " " + atPrompt(l)
             return (t, t)
         case "working":
             let ends = CharacterSet(charactersIn: ".!?…:;").union(.whitespacesAndNewlines)
@@ -106,6 +105,28 @@ enum VoiceLine {
     static func tooLong(_ l: Language) -> String {
         l == .english ? "That was over 3 minutes. Nothing was sent." : "Това беше над 3 минути. Нищо не е изпратено."
     }
+    // #3333: the interrupt's.
+    static func stopped(_ l: Language) -> String { l == .english ? "Stopped. It answers now." : "Спряно. Сега ще отговори." }
+    static func notStopped(_ l: Language) -> String { l == .english ? "I could not interrupt it." : "Не успях да я прекъсна." }
+    static func unknownStop(_ l: Language) -> String { l == .english ? "I don't know if it stopped." : "Не знам дали спря." }
+    static func oldSession(_ l: Language) -> String {
+        l == .english ? "To interrupt it, restart this session on your Mac first." : "За да я прекъсваш, първо рестартирай сесията на Mac-а."
+    }
+    static func atPrompt(_ l: Language) -> String {
+        l == .english ? "It is waiting for you on the screen. Voice cannot answer that."
+            : "Чака те на екрана. С глас не може да се отговори на това."
+    }
+    static func nothingRuns(_ l: Language) -> String { l == .english ? "Nothing is running." : "Нищо не работи в момента." }
+    /// Shown while the button is there, never said.
+    static func howToStop(_ l: Language) -> String {
+        l == .english ? "Tap or say \"Interrupt\" to stop it now." : "Докосни Interrupt или кажи „прекъсни“, за да спре сега."
+    }
+    /// The whole message is the word, whatever its case and punctuation.
+    static func isInterrupt(_ text: String) -> Bool {
+        let word = text.lowercased().components(separatedBy: .punctuationCharacters).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["interrupt", "прекъсни"].contains(word)
+    }
+
     static let heardNothing = "I heard nothing. Nothing was sent."
     static let left = "Stopped when you left Prosper. Nothing was sent."
     static let noVoice = "This phone has no voice for that language. Get one in Settings, Accessibility, Spoken Content, Voices."
@@ -159,6 +180,10 @@ final class VoiceMode: ObservableObject {
         var speaker: VoiceSpeaker
         var follow: @MainActor () -> VoiceTail
         var tell: @MainActor (_ id: String, _ text: String) async -> TellResult
+        /// #3333: one request; `still` is asked right before it goes.
+        var interrupt: @MainActor (_ still: @escaping @MainActor () -> Bool) async -> InterruptResult
+        /// Before the one second try.
+        var moment: @MainActor () async -> Void = { try? await Task.sleep(nanoseconds: 1_000_000_000) }
         var defaults: UserDefaults? = .standard
         var now: () -> Date = { Date() }
         var keepAwake: @MainActor (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 }
@@ -178,9 +203,15 @@ final class VoiceMode: ObservableObject {
         var arrived = false, answered = false, ended = false, sawWork = false, saidNoAnswer = false
         /// The Mac's answer to the tell is still out.
         var telling = false
+        /// #3333: `line` is the "Delivered" one, not what became of an interrupt or of the wait.
+        var saysDelivered = false
+        /// A request is out; the last one may have stopped it, or never can; a prompt was open, till the state changes.
+        var interrupting = false, interruptOver = false, atPrompt = false
+        /// The session has it and did not read it yet.
+        var waits: Bool { told != nil && !arrived }
         /// For the log: seconds are counted from `pressed`.
         let pressed: Date
-        var over, text, sentAt, told, arrivedAt, reply, voice: Date?
+        var over, text, sentAt, told, interruptAt, arrivedAt, reply, voice: Date?
         var logged = false
     }
 
@@ -207,6 +238,9 @@ final class VoiceMode: ObservableObject {
             guard session.state != oldValue.state else { return }
             restingSince = isWorking ? nil : restingSince ?? parts.now()
             markWork()
+            for i in messages.indices where messages[i].atPrompt { (messages[i].atPrompt, messages[i].saysDelivered) = (false, true) }
+            if noteOfState { note = "" }
+            refresh()   // the Interrupt button comes and goes with it
         }
     }
     var questions = 0
@@ -229,6 +263,8 @@ final class VoiceMode: ObservableObject {
     @Published private(set) var playable = false
     /// "Send", "Send Again", or no such button.
     @Published private(set) var sendTitle: String?
+    /// #3333: the "Interrupt" button.
+    @Published private(set) var canInterrupt = false
     @Published private(set) var speaking = false
     @Published var showsHint = false
     @Published var muted: Bool {
@@ -244,7 +280,12 @@ final class VoiceMode: ObservableObject {
     private var overAt: Date?
     private var messages: [Message] = []
     /// Why nothing was sent, or a missing voice.
-    private var note = ""
+    private var note = "" { didSet { noteOfState = false } }
+    /// `note` is true only while the session's state is the same.
+    private var noteOfState = false
+    /// #3333: the message whose interrupt is wanted and may still go. A recording, the background, ✕ and another
+    /// message take it back.
+    private var wanted: String?
     /// Answers that came while the mic was on.
     private var held: [VoiceAnswer] = []
     private var given = Set<Int>()   // offsets of the answers' texts
@@ -284,17 +325,26 @@ final class VoiceMode: ObservableObject {
             let f = VoiceFollow(name: name) { transport }
             return VoiceTail(events: f.events, expect: { f.expect($0) }, stop: { f.stop() })
         }, tell: { id, text in
-            // The person may leave Prosper the moment they let go: iOS gives the message time to get out.
-            var task = UIBackgroundTaskIdentifier.invalid
-            let over = {
-                guard task != .invalid else { return }
-                UIApplication.shared.endBackgroundTask(task)
-                task = .invalid
-            }
-            task = UIApplication.shared.beginBackgroundTask(withName: "voice message", expirationHandler: over)
+            let over = getsOut("voice message")
             defer { over() }
             return await transport.tell(name: name, id: id, text: text)
+        }, interrupt: { still in
+            let over = getsOut("voice interrupt")
+            defer { over() }
+            return await transport.interrupt(name: name, still: still)
         }))
+    }
+
+    /// The person may leave Prosper the moment they let go: iOS gives the request time to get out, till the closure is called.
+    private static func getsOut(_ name: String) -> @MainActor () -> Void {
+        var task = UIBackgroundTaskIdentifier.invalid
+        let over = { @MainActor in
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: over)
+        return over
     }
 
     // MARK: The button
@@ -325,6 +375,7 @@ final class VoiceMode: ObservableObject {
         show()
         let uuid = UUID(), at = parts.now()
         recording = (uuid, at, true)
+        wanted = nil
         (overAt, note, said, awakeSince, words) = (nil, "", nil, at, "")
         if tail == nil { openTail() }
         parts.speaker.stop()   // the sound's session is back before the mic takes it
@@ -392,6 +443,7 @@ final class VoiceMode: ObservableObject {
     /// Prosper leaves the screen: nothing is recorded there. A text being said may end.
     func background() {
         front = false
+        wanted = nil
         drop(VoiceLine.left)
         refresh()
     }
@@ -415,9 +467,20 @@ final class VoiceMode: ObservableObject {
     func sendAgain() {
         guard recording == nil, let i = messages.indices.last, let how = messages[i].retry else { return }
         parts.speaker.stop()
-        if how == .fresh { messages[i].id = VoiceMessage.newId() }
         awakeSince = parts.now()
+        let m = messages.removeLast()
+        if order(m.words, m.language) { return refresh() }   // #3333: the session may be elsewhere by now
+        messages.append(m)
+        if how == .fresh { messages[i].id = VoiceMessage.newId() }
         send(i)
+    }
+
+    /// #3333: the button. It goes at the press: one press, one request.
+    func interrupt() {
+        guard canInterrupt, let m = messages.last else { return }
+        parts.speaker.stop()   // "It answers when this step ends"
+        awakeSince = parts.now()
+        interrupt(m.id, m.language)
     }
 
     // MARK: The recording
@@ -440,6 +503,10 @@ final class VoiceMode: ObservableObject {
             note = s.note ?? VoiceLine.heardNothing
         } else {
             let l = VoiceText.language(of: text)
+            if ending == .pause || ending == .asked, order(text, l) {
+                flush()
+                return refresh()
+            }
             messages.append(Message(id: VoiceMessage.newId(), words: text, language: l, pressed: r.pressed, over: overAt, text: parts.now()))
             let i = messages.count - 1
             (lastAnswer, answer, playable) = (nil, nil, false)
@@ -478,6 +545,7 @@ final class VoiceMode: ObservableObject {
         let (id, text) = (messages[i].id, messages[i].words)
         (messages[i].stage, messages[i].line, messages[i].retry, messages[i].unsent) = (.sending, "", nil, false)
         (messages[i].sentAt, messages[i].telling) = (parts.now(), true)
+        wanted = canOrder && isWorking && VoiceLine.isInterrupt(text) ? id : nil   // it follows once told
         tail?.expect(id)   // before it is told: a chapter read earlier is not looked at again
         refresh()
         Task { [weak self, tell = parts.tell] in
@@ -497,10 +565,10 @@ final class VoiceMode: ObservableObject {
             logReplied()
         } else if ok {
             let line = VoiceLine.delivered(l, state: session.state, title: title, questions: toldQuestions ? 0 : questions)
-            messages[i].line = line.shown
+            (messages[i].line, messages[i].saysDelivered) = (line.shown, true)
             if questions > 0, session.state != "blocked", !isWorking, recording == nil { toldQuestions = true }
-            say(line.said, l)
             settle(i)
+            if goes(id) { interrupt(id, l) } else { say(line.said, l) }
         } else if case .refused(let why, let stored) = result {
             let r = VoiceLine.refused(why, stored: stored, l)
             fail(i, r.shown, r.said, r.retry)
@@ -513,6 +581,75 @@ final class VoiceMode: ObservableObject {
     private func fail(_ i: Int, _ shown: String, _ said: String, _ retry: Retry?) {
         (messages[i].stage, messages[i].line, messages[i].retry) = (.failed, shown, retry)
         say(said, messages[i].language)
+    }
+
+    // MARK: The interrupt (#3333)
+
+    /// The Mac's dch lists the verb; without it the word is a message like any other.
+    var canOrder: Bool { ops.contains(.ctlInterrupt) }
+
+    /// The word, said or sent again: true when it is dealt with and is no message.
+    private func order(_ text: String, _ l: VoiceText.Language) -> Bool {
+        guard canOrder, VoiceLine.isInterrupt(text) else { return false }
+        switch session.state {
+        case "working":
+            guard let i = messages.lastIndex(where: { $0.waits }) else { return false }   // told first, then `told` interrupts
+            if messages[i].interruptOver { say(messages[i].line, l) } else { interrupt(messages[i].id, l) }
+        case "blocked", "idle", "done":
+            note = session.state == "blocked" ? VoiceLine.atPrompt(l) : VoiceLine.nothingRuns(l)
+            noteOfState = true
+            say(note, l)
+        default: return false   // an older Mac names no state
+        }
+        return true
+    }
+
+    /// Asked right before each request goes, for the connecting and the wait before a second try take time.
+    private func goes(_ id: String) -> Bool {
+        wanted == id && isWorking && messages.contains { $0.id == id && $0.waits }
+    }
+
+    /// One request, and one more where nothing was typed and it can be asked again.
+    private func interrupt(_ id: String, _ l: VoiceText.Language) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        wanted = id   // asked again while one waits for its second try: that one goes
+        guard !messages[i].interrupting else { return }
+        (messages[i].interrupting, messages[i].interruptAt) = (true, parts.now())
+        let newest = messages.last?.id
+        refresh()
+        Task { [weak self, parts] in
+            let still: @MainActor () -> Bool = { self?.goes(id) ?? false }
+            var result = await parts.interrupt(still)
+            if result == .refused(.notNow) {
+                await parts.moment()
+                result = await parts.interrupt(still)
+            }
+            self?.interrupted(id, result, l, newest: newest)
+        }
+    }
+
+    private func interrupted(_ id: String, _ result: InterruptResult, _ l: VoiceText.Language, newest: String?) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }   // closed meanwhile
+        messages[i].interrupting = false
+        var line: String?
+        switch result {
+        case .ok: line = VoiceLine.stopped(l)
+        case .unknown: line = VoiceLine.unknownStop(l)
+        case .refused(.oldSession): line = VoiceLine.oldSession(l)
+        case .refused(.prompt): line = VoiceLine.atPrompt(l)
+        case .refused(.notNow), .refused(.other): line = VoiceLine.notStopped(l)
+        case .dropped where wanted == id && session.state == "blocked": line = VoiceLine.atPrompt(l)
+        case .refused(.notWorking), .dropped: break   // it reads the message now, or the person went on
+        }
+        messages[i].interruptOver = [.ok, .unknown, .refused(.oldSession)].contains(result)
+        messages[i].atPrompt = line == VoiceLine.atPrompt(l)
+        // The transcript is further, or another message came: no news.
+        if let line, !messages[i].arrived, messages.last?.id == newest {
+            (messages[i].line, messages[i].saysDelivered) = (line, false)
+            if i != messages.count - 1 { note = line }
+            say(line, l)
+        }
+        refresh()
     }
 
     /// How far a message is.
@@ -643,7 +780,7 @@ final class VoiceMode: ObservableObject {
                 let m = messages[i]
                 if m.stage == .delivered, !m.saidNoAnswer, let t = m.told, now.timeIntervalSince(t) >= Self.noAnswerAfter {
                     messages[i].saidNoAnswer = true
-                    messages[i].line = VoiceLine.noAnswer(m.language)
+                    (messages[i].line, messages[i].saysDelivered) = (VoiceLine.noAnswer(m.language), false)
                     say(messages[i].line, m.language)
                 } else if m.stage == .reading, session.state != "blocked", let t = m.arrivedAt,
                           m.sawWork || now.timeIntervalSince(t) >= Self.noAnswerAfter {
@@ -658,6 +795,7 @@ final class VoiceMode: ObservableObject {
 
     private func refresh() {
         let m = messages.last
+        let stops = canOrder && recording == nil && isWorking && m.map { $0.waits && !$0.interrupting && !$0.interruptOver && !$0.atPrompt } == true
         var p = m?.stage ?? .idle
         var text = ""
         if recording != nil {
@@ -670,18 +808,24 @@ final class VoiceMode: ObservableObject {
             case .sending:   // a lost link is tried for up to 44 s
                 let long = m?.sentAt.map { parts.now().timeIntervalSince($0) >= Self.settled } ?? false
                 text = long ? "Still sending…" : "Sending…"
+            case .delivered where m?.interrupting == true: text = "Interrupting…"
+            case .delivered where stops:   // the state may have changed since it was told
+                let l = m?.language ?? .english
+                text = (m?.saysDelivered == true ? VoiceLine.delivered(l, state: session.state, title: title, questions: 0).shown : m?.line ?? "")
+                    + " " + VoiceLine.howToStop(l)
             case .delivered, .failed: text = m?.line ?? ""
             case .reading: text = "Read, answering…"
             case .working: text = "Still working…"
             case .done: text = m?.answered == true ? "" : m?.line ?? ""
             default: text = note.isEmpty ? "Tap the mic and talk, or hold it." : ""
             }
-            text = [note, text].filter { !$0.isEmpty }.joined(separator: " ")
+            text = [text.contains(note) ? "" : note, text].filter { !$0.isEmpty }.joined(separator: " ")
         }
         if phase != p { phase = p }
         if status != text { status = text }
         let send = recording == nil && m?.retry != nil ? (m?.unsent == true ? "Send" : "Send Again") : nil
         if sendTitle != send { sendTitle = send }
+        if canInterrupt != stops { canInterrupt = stops }
         let speaks = parts.speaker.speaking
         if speaking != speaks {
             speaking = speaks
@@ -701,7 +845,8 @@ final class VoiceMode: ObservableObject {
         let m = messages[i]
         guard !m.logged else { return }
         messages[i].logged = true
-        let all = [("listening over", m.over), ("text", m.text), ("told", m.told), ("arrived", m.arrivedAt), ("reply", m.reply), ("voice", m.voice)]
+        let all = [("listening over", m.over), ("text", m.text), ("told", m.told)]
+            + (m.interruptAt.map { [("interrupt", $0)] } ?? []) + [("arrived", m.arrivedAt), ("reply", m.reply), ("voice", m.voice)]
         parts.log("voice message: " + all.map { name, t in
             "\(name) \(t.map { String(format: "%.2f", $0.timeIntervalSince(m.pressed)) } ?? "-")"
         }.joined(separator: ", "))

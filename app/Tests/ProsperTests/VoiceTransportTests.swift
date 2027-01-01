@@ -19,6 +19,7 @@ final class VoiceTransportTests: XCTestCase {
         case refuse(String)               // a 0x13 and the end, on the 0x30 alone
         case drop                         // the end, once the text is there
         case hang
+        case now([(UInt8, String)]), dropNow   // the same on the 0x30 alone, for a verb without a text
     }
 
     /// A Mac that does `acts` in turn, one a connection (the last one again after that). `got`: the frames of each.
@@ -39,6 +40,9 @@ final class VoiceTransportTests: XCTestCase {
                         case (0x38, .say(let frames)):
                             for (t, p) in frames { c.send(content: FrameCodec.encode(t, Data(p.utf8)), completion: .idempotent) }
                         case (0x38, .drop): c.cancel(); return
+                        case (0x30, .now(let frames)):
+                            for (t, p) in frames { c.send(content: FrameCodec.encode(t, Data(p.utf8)), completion: .idempotent) }
+                        case (0x30, .dropNow): c.cancel(); return
                         default: break
                         }
                     }
@@ -285,11 +289,72 @@ final class VoiceTransportTests: XCTestCase {
         XCTAssertEqual(got.v.count, 1)
     }
 
+    // MARK: - The interrupt (#3333)
+
+    private func stop(_ exit: Int, _ line: String) -> Act { .now([(0x31, line + "\n"), (0x33, #"{"exit":\#(exit)}"#)]) }
+    private func not(_ why: String) -> String { #"{"session":"api","ok":false,"why":"\#(why)"}"# }
+
+    func testTheInterruptsRequestAndEachAnswer() async throws {
+        let ok = #"{"session":"api","ok":true}"#
+        for (act, want) in [
+            (stop(0, ok), InterruptResult.ok),
+            (stop(3, not("not_working")), .refused(.notWorking)), (stop(3, not("prompt")), .refused(.prompt)),
+            (stop(3, not("busy")), .refused(.notNow)), (stop(3, not("no_screen")), .refused(.notNow)),
+            (stop(3, not("old_master")), .refused(.oldSession)),
+            (stop(3, not("not_foreground")), .refused(.other)), (stop(3, not("no_agent")), .refused(.other)),
+            (stop(3, not("not_claude")), .refused(.other)), (stop(3, not("no_session")), .refused(.other)),
+            (stop(3, not("failed")), .refused(.other)), (stop(3, not("a new one")), .refused(.other)),
+            (.now([(0x32, "dch: bad usage"), (0x33, #"{"exit":2}"#)]), .refused(.other)), (.now([(0x33, #"{"exit":6}"#)]), .refused(.other)),
+            (.refuse(#"{"message":"ctl does not run --interrupt"}"#), .refused(.other)),
+            (.refuse(#"{"code":"denied","message":"no"}"#), .refused(.other)),
+            // It may be done: the exit and the line disagree, another session, no line, the server ended it, the link went.
+            (stop(3, ok), .unknown), (stop(0, not("busy")), .unknown), (stop(1, ok), .unknown),
+            (stop(0, #"{"session":"web","ok":true}"#), .unknown), (stop(3, #"{"session":"web","ok":false,"why":"busy"}"#), .unknown),
+            (stop(0, #"{"ok":true}"#), .unknown), (stop(0, "not json"), .unknown), (.now([(0x33, #"{"exit":0}"#)]), .unknown),
+            (.now([(0x31, not("busy")), (0x33, #"{"exit":3,"why":"timeout"}"#)]), .unknown),
+            (.now([(0x33, #"{"exit":2,"why":"timeout"}"#)]), .unknown), (.dropNow, .unknown),
+        ] as [(Act, InterruptResult)] {
+            let (t, got, _) = try await mac(act)
+            let r = await t.interrupt(name: "api") { true }
+            XCTAssertEqual(r, want, "\(act)")
+            XCTAssertEqual(got.v.count, 1, "\(act): asked once, whatever comes")
+            XCTAssertEqual(got.v.first?.map(\.0), [0x30])
+            let o = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(got.v.first?.first?.1)) as? [String: Any])
+            XCTAssertEqual(o["argv"] as? [String], ["--interrupt", "api", "--json"])
+            XCTAssertEqual(o.count, 1)
+        }
+    }
+
+    func testAnInterruptNotWantedAnyMoreIsNotSent() async throws {
+        let (t, got, l) = try await mac(stop(0, #"{"session":"api","ok":true}"#))
+        let r = await t.interrupt(name: "api") { false }
+        XCTAssertEqual(r, .dropped)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(got.v.flatMap { $0 }.count, 0)
+        // No connection: nothing was sent, and it does not ask.
+        l.cancel()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let asked = Box(false)
+        let away = await t.interrupt(name: "api") { asked.v = true; return true }
+        XCTAssertEqual(away, .refused(.other))
+        XCTAssertFalse(asked.v)
+    }
+
+    func testAnInterruptWithNoAnswerIsNotKnown() async throws {
+        let (t, got, _) = try await mac(.hang)
+        t.tellTimes.answer = 0.3
+        let r = await t.interrupt(name: "api") { true }
+        XCTAssertEqual(r, .unknown)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(got.v.count, 1)
+    }
+
     // MARK: - Whether voice works here
 
     func testWhyASessionHasNoVoice() {
         let all: Set<SessionVerb> = SessionVerb.offered(["ctl-tell", "ctl", "xray"])
         XCTAssertEqual(all, [.ctlTell, .ctl, .xray])
+        XCTAssertEqual(SessionVerb.offered(["ctl-interrupt"]), [.ctlInterrupt])
         let claude = DchSession(name: "api", agent: "claude")
         XCTAssertNil(VoiceBlock.block(claude, ops: all))
         XCTAssertNil(VoiceBlock.block(DchSession(name: "api", claudeSessionId: "s1"), ops: all), "an older list names no agent")
