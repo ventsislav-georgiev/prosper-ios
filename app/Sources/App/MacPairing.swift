@@ -77,8 +77,8 @@ enum PairText {
         "“\(label)” did not answer securely. Prosper may not be running there, only dch, or it is an older version."
     }
     static func done(_ label: String) -> String { "The key of “\(label)” is confirmed." }
-    /// #3585: another key took the place of a confirmed one.
-    static let before = MachineStore.untoldText("The Mac with the key before")
+    /// #3585: another key took the place of a confirmed one. The same Mac with a new key has already let go of this iPhone by itself.
+    static let before = MachineStore.untoldText("If the key before was another Mac's, that Mac")
 }
 
 /// #3598: pairing with one saved Mac (`id`), or with the one a code is from (nil).
