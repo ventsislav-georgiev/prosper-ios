@@ -15,7 +15,7 @@ enum VoiceEvent: Equatable {
     case title(String?)
     /// The message with this id is in the session's transcript.
     case arrived(id: String)
-    /// The session's first text after a message.
+    /// The session's first text after a message, or the summary of its thinking where that was all it said (#3500).
     case reply(VoiceAnswer)
     /// The message's reply is the text at `offset`, given as `reply` or `response` before this.
     case answered(id: String, offset: Int)
@@ -92,7 +92,9 @@ struct VoiceReader {
         // An offset is a place in one transcript; the anchor's part before ":" names which.
         let file = String(anchor.prefix { $0 != ":" })
         var out: [VoiceEvent] = given.insert("arrived \(id)").inserted ? [.arrived(id: id)] : []
-        let replied = text("reply", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
+        // #3500: what it said only in its thinking, before its first tool call (dch 1.319.0). A real reply after it is another text.
+        let replied = text("reply_summary", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
+            + text("reply", of: c, file, id, VoiceEvent.reply, VoiceEvent.answered)
         for case .answered(let id, let offset) in replied { unended.append((id, file, offset)) }
         out += replied + text("response", of: c, file, id, VoiceEvent.response, VoiceEvent.ended)
         // Of several messages in one turn dch can give only the last one the response: the others end with it.

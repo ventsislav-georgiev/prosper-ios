@@ -73,6 +73,23 @@ final class VoiceFollowTests: XCTestCase {
                         .arrived(id: b), .answered(id: b, offset: 30)])
     }
 
+    /// #3500: the session answered only in its thinking, which the terminal shows as a summary.
+    func testASummaryIsReadAndALaterReplyToo() {
+        var r = VoiceReader()
+        let mine: Set<String> = [a, b]
+        let one = told(a).merging(says("reply_summary", "Looking at the cable.", 20)) { $1 }.merging(["reply_summary_cut": true]) { $1 }
+        XCTAssertEqual(r.feed(delta(chapter(10, "Which cable?", one)), mine: mine),
+                       [.arrived(id: a), .reply(VoiceAnswer(text: "Looking at the cable.", offset: 20, cut: true)), .answered(id: a, offset: 20)])
+        let two = told(b).merging(says("reply_summary", "Looking at the cable.", 20)) { $1 }
+        XCTAssertEqual(r.feed(delta(chapter(15, "And when?", two)), mine: mine), [.arrived(id: b), .answered(id: b, offset: 20)], "one summary for both")
+        let later = one.merging(says("reply", "It is the Belkin.", 30)) { $1 }
+        XCTAssertEqual(r.feed(delta(chapter(10, "Which cable?", later)), mine: mine),
+                       [.reply(VoiceAnswer(text: "It is the Belkin.", offset: 30)), .answered(id: a, offset: 30)])
+        let end = later.merging(says("response", "All done.", 40)) { $1 }
+        XCTAssertEqual(r.feed(delta(chapter(10, "Which cable?", end)), mine: mine),
+                       [.response(VoiceAnswer(text: "All done.", offset: 40)), .ended(id: a, offset: 40), .ended(id: b, offset: 40)])
+    }
+
     func testAMessageThatIsNotOursIsNothing() {
         var r = VoiceReader()
         let c = chapter(10, "Someone else's", told(b).merging(says("reply", "Not for you.", 20)) { $1 })
