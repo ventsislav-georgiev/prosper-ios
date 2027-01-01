@@ -32,7 +32,7 @@ final class PasskeyAnswerTests: XCTestCase {
 
     private func refusal(_ raw: PasskeyAnswer.Raw, for ask: PasskeyAsk) -> Refusal? {
         do throws(Refusal) {
-            _ = try PasskeyAnswer(raw, for: ask)
+            _ = try PasskeyAnswer(raw, for: ask, at: S.arrived)
             return nil
         } catch { return error }
     }
@@ -41,7 +41,7 @@ final class PasskeyAnswerTests: XCTestCase {
 
     /// The measured shape: 37 bytes, flags 0x1D, counter 0, a key id of 20 bytes, four fields.
     func testAnAnswerAsARealPhoneGivesItPasses() throws {
-        let raw = try raw(), answer = try PasskeyAnswer(raw, for: S.ask())
+        let raw = try raw(), answer = try PasskeyAnswer(raw, for: S.ask(), at: S.arrived)
         XCTAssertEqual(raw.authenticatorData.count, 37)
         XCTAssertEqual(answer.raw.keyId, raw.keyId)
         XCTAssertEqual(answer.raw.clientDataJSON, raw.clientDataJSON)
@@ -175,7 +175,7 @@ final class PasskeyAnswerTests: XCTestCase {
         XCTAssertEqual(refusal(rawTwo, for: one), .challenge)
         XCTAssertEqual(refusal(rawOne, for: two), .challenge)
         XCTAssertEqual(refusal(rawOne, for: other), .origin)
-        let answerOne = try PasskeyAnswer(rawOne, for: one), answerTwo = try PasskeyAnswer(rawTwo, for: two)
+        let answerOne = try PasskeyAnswer(rawOne, for: one, at: S.arrived), answerTwo = try PasskeyAnswer(rawTwo, for: two, at: S.arrived)
         XCTAssertTrue(answerOne.answers(one))
         XCTAssertTrue(answerTwo.answers(two))
         XCTAssertFalse(answerOne.answers(two))
@@ -185,7 +185,7 @@ final class PasskeyAnswerTests: XCTestCase {
 
     /// Every way to write a value out shows its type and sizes only.
     func testNoTextShowsWhatAValueHolds() throws {
-        let ask = try S.ask(), raw = try raw(), answer = try PasskeyAnswer(raw, for: ask)
+        let ask = try S.ask(), raw = try raw(), answer = try PasskeyAnswer(raw, for: ask, at: S.arrived)
         XCTAssertEqual("\(ask)", "PasskeyAsk(host: 18, rpId: 12, challenge: 32, keyIds: 1)")
         XCTAssertEqual("\(answer)", "PasskeyAnswer(keyId: 20, clientDataJSON: \(raw.clientDataJSON.count), authenticatorData: 37, "
             + "signature: \(raw.signature.count), userHandle: 16)")
@@ -210,13 +210,13 @@ final class PasskeyAnswerTests: XCTestCase {
     func testNoUserHandleIsNone() throws {
         var raw = try raw()
         raw.userHandle = Data()
-        XCTAssertNil(try PasskeyAnswer(raw, for: S.ask()).raw.userHandle, "the Mac refuses no bytes as a handle")
+        XCTAssertNil(try PasskeyAnswer(raw, for: S.ask(), at: S.arrived).raw.userHandle, "the Mac refuses no bytes as a handle")
     }
 
     /// Two questions of one request with the same content but another `q` are two.
     func testAnAnswerBelongsToItsQuestion() throws {
         let one = try S.ask(), again = try S.ask(["q": "q-00000000-0000-4000-8000-000000000002"])
-        let answer = try PasskeyAnswer(raw(), for: one)
+        let answer = try PasskeyAnswer(raw(), for: one, at: S.arrived)
         XCTAssertEqual(answer.q, S.q)
         XCTAssertFalse(answer.answers(again))
     }
@@ -232,7 +232,7 @@ final class PasskeyAnswerTests: XCTestCase {
     /// The reply was lost: it goes out again, byte for byte, and nothing of the check depends on the first time.
     func testTheSameAnswerTwiceIsTheSameBytes() throws {
         let ask = try S.ask(), raw = try raw()
-        let one = SignInRequest.answer(id: "si-1", try PasskeyAnswer(raw, for: ask)), two = SignInRequest.answer(id: "si-1", try PasskeyAnswer(raw, for: ask))
+        let one = SignInRequest.answer(id: "si-1", try PasskeyAnswer(raw, for: ask, at: S.arrived)), two = SignInRequest.answer(id: "si-1", try PasskeyAnswer(raw, for: ask, at: S.arrived))
         XCTAssertEqual(one.payload, one.payload)
         XCTAssertEqual(one.payload, two.payload)
     }

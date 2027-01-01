@@ -9,6 +9,7 @@ import XCTest
 enum PasskeySample {
     static let host = "login.shop.example", q = "q-00000000-0000-4000-8000-000000000001"
     static let known = [host: "shop.example", "other.test": "other.test"]
+    /// The time of every check: a whole run takes longer than a question stays open.
     static let arrived = ContinuousClock.now
     static let end = PasskeyEnd(until: nil, arrived: arrived)
 
@@ -128,9 +129,9 @@ final class PasskeyAskTests: XCTestCase {
         let target = try SignInTarget(S.raw(), for: "work-vault")
         var sent = PasskeyAsk.Sent(S.question())
         sent = try JSONDecoder().decode(PasskeyAsk.Sent.self, from: JSONEncoder().encode(sent))
-        XCTAssertEqual(try PasskeyAsk(sent, for: target, end: S.end, known: S.known), try S.ask())
+        XCTAssertEqual(try PasskeyAsk(sent, for: target, end: S.end, at: S.arrived, known: S.known), try S.ask())
         sent.allow = Array(repeating: S.bytes(8), count: 65)
-        XCTAssertThrowsError(try PasskeyAsk(sent, for: target, end: S.end, known: S.known)) { XCTAssertEqual($0 as? PasskeyAsk.Refusal, .keyIds) }
+        XCTAssertThrowsError(try PasskeyAsk(sent, for: target, end: S.end, at: S.arrived, known: S.known)) { XCTAssertEqual($0 as? PasskeyAsk.Refusal, .keyIds) }
     }
 
     func testAWrongTypeIsARefusal() {
@@ -169,7 +170,7 @@ final class PasskeyAskTests: XCTestCase {
         var raw = S.raw()
         raw.signin = [google, demo, "evilgoogle.com"]
         func ask(_ host: String, _ rpId: String) -> PasskeyAsk.Refusal? {
-            do { _ = try PasskeyAsk(.init(S.question(["rpId": rpId], host: host)), for: SignInTarget(raw, for: raw.name), end: S.end); return nil } catch { return error as? PasskeyAsk.Refusal }
+            do { _ = try PasskeyAsk(.init(S.question(["rpId": rpId], host: host)), for: SignInTarget(raw, for: raw.name), end: S.end, at: S.arrived); return nil } catch { return error as? PasskeyAsk.Refusal }
         }
         XCTAssertNil(ask(google, "google.com"))
         XCTAssertNil(ask(demo, demo))

@@ -26,7 +26,7 @@ final class SignInWireTests: XCTestCase {
         let client = #"{"type":"webauthn.get","challenge":"\#(S.text(S.bytes(32)))","origin":"https://\#(S.host)","crossOrigin":false}"#
         let data = Data(SHA256.hash(data: Data("shop.example".utf8))) + [0x1D, 0, 0, 0, 0]
         return try PasskeyAnswer(.init(keyId: S.bytes(20), clientDataJSON: Data(client.utf8), authenticatorData: data, signature: Data([0x30, 68]) + S.bytes(68),
-                                       userHandle: S.bytes(16)), for: S.ask())
+                                       userHandle: S.bytes(16)), for: S.ask(), at: S.arrived)
     }
 
     // MARK: requests
