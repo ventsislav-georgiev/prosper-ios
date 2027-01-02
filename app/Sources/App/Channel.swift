@@ -69,6 +69,20 @@ struct ChannelSession: Equatable, Hashable {
         return String(kept).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// A sign drawn like the "·" that parts a line: U+00B7, its twin U+0387 (the same once composed), and three more.
+    private static func dotted(_ s: String) -> Bool {
+        s.precomposedStringWithCanonicalMapping.unicodeScalars.contains { "\u{B7}\u{2027}\u{2219}\u{22C5}".unicodeScalars.contains($0) }
+    }
+
+    /// A name as it is; one that could pass for another (a dot, a space at an end, a sign nobody sees) in quotes,
+    /// with the code in the place of each such sign.
+    private static func drawn(_ name: String) -> String {
+        guard clean(name) != name || dotted(name) else { return name }
+        return "“" + name.unicodeScalars.map {
+            clean("a\($0)a") == "a\($0)a" ? String($0) : "<U+" + String($0.value, radix: 16, uppercase: true) + ">"
+        }.joined() + "”"
+    }
+
     /// #3751, #3785: how the screen names a session: its title in `list`, else the `title` that came with it. The
     /// name when there is none, another listed session reads the same by title or name, or it holds the "·" that
     /// parts a line. What goes to the Mac is always the name.
@@ -77,9 +91,9 @@ struct ChannelSession: Equatable, Hashable {
         let shown = clean((listed.map(\.title) ?? title) ?? "")
         let key = { (s: String) in clean(s).folding(options: [.caseInsensitive, .widthInsensitive], locale: nil) }
         let mine = key(shown)
-        guard !shown.isEmpty, !shown.unicodeScalars.contains("·"),
+        guard !shown.isEmpty, !dotted(shown),
               !list.contains(where: { $0.name != name && (key($0.name) == mine || key($0.title ?? "") == mine) })
-        else { return clean(name) }
+        else { return drawn(name) }
         return shown
     }
 
