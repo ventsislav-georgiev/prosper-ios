@@ -494,6 +494,33 @@ import XCTest
         XCTAssertEqual(c.end, .reset)
     }
 
+    /// #3695: a request without an answer is waited for, on a connection used before too and while it is dialled; 2 s at most. An idle one is not.
+    func testTheLastAnswersAreWaitedForButNotLong() async throws {
+        func wait() async -> Double { let from = Date(); await listener.answered(); return Date().timeIntervalSince(from) }
+        let at = Box<NWConnection?>(nil)
+        site.answers.v["/late"] = { _, c in at.v = c }
+        try await start()
+        let c = PageClient(port)
+        c.send(get("/"))
+        try await until("an answer") { c.text.hasSuffix("ok") }
+        let idle = await wait()
+        XCTAssertTrue((0.4...0.9).contains(idle), "idle \(idle)")
+        c.send(get("/late"))
+        try await until("the second request") { at.v != nil }
+        let never = await wait()
+        XCTAssertTrue((1.9...2.9).contains(never), "never \(never)")
+        Task { try await Task.sleep(nanoseconds: 700_000_000); PageSite.say("late", on: at.v!) }
+        let late = await wait()
+        XCTAssertTrue(c.text.hasSuffix("late"))
+        XCTAssertTrue((0.9...1.6).contains(late), "late \(late)")
+        mac.holds.v = true
+        let d = PageClient(port)
+        d.send(get("/"))
+        try await until("the dial") { !mac.held.v.isEmpty }
+        let dialled = await wait()
+        XCTAssertTrue((1.9...2.9).contains(dialled), "dialled \(dialled)")
+    }
+
     /// Another app that keeps knocking does not keep the port open for good.
     func testTheQuietHasAnEnd() async throws {
         try await start()

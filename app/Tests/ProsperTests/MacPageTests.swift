@@ -16,6 +16,8 @@ import XCTest
     private var given: Double? = 30
     private var isHeld = false
     private var over: (@MainActor () -> Void)?
+    /// Called when the time is given back.
+    private var released: () -> Void = {}
 
     override func setUp() async throws {
         site = try PageSite()
@@ -56,7 +58,7 @@ import XCTest
 
     private func make(strict: Bool = false) -> MacPage {
         let background = PageBackground(hold: { [unowned self] over in (isHeld, self.over) = (given != nil, over); return given },
-                                        release: { [unowned self] in isHeld = false })
+                                        release: { [unowned self] in isHeld = false; released() })
         let p = MacPage(PageBlock(["block": "b1", "strict": strict])!, session: "s", transport: ProsperTransport(host: "127.0.0.1", port: mac.number),
                         time: clock.time, background: background)
         p.onLink = { [unowned self] in links.append("\($0.absoluteString) | \($1)") }
@@ -177,6 +179,18 @@ import XCTest
         XCTAssertEqual(stored, "undefined")
     }
 
+    /// #3695: WebKit writes the address into the log of this process, blanked out for all who read it from outside. So nothing here may read it.
+    func testNoProductSourceReadsTheLog() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var readers: [String] = []
+        for dir in ["Sources", "Keyboard", "Share", "Widgets", "SafariExtension"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: app.appendingPathComponent(dir), includingPropertiesForKeys: nil)).compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+            XCTAssertFalse(files.isEmpty, dir)
+            readers += try files.filter { try String(contentsOf: $0, encoding: .utf8).contains("OSLogStore") }.map(\.lastPathComponent)
+        }
+        XCTAssertEqual(readers, [])
+    }
+
     // MARK: The ways out (K6)
 
     func testThePageReachesNoOtherPort() async throws {
@@ -214,8 +228,11 @@ import XCTest
     func testThePageHasNoOtherWayOut() async throws {
         html("<iframe id=f srcdoc='x'></iframe>")
         let view = try await shown()
-        let names = await js(view, "return ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport'].map(n => typeof window[n] + typeof f.contentWindow[n]).join() + ('geolocation' in navigator)")
-        XCTAssertEqual(names, "undefinedundefined,undefinedundefined,undefinedundefinedfalse")
+        let names = await js(view, "return ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport', 'fetchLater'].map(n => typeof window[n] + typeof f.contentWindow[n]).join() + ('geolocation' in navigator)")
+        XCTAssertEqual(names, "undefinedundefined,undefinedundefined,undefinedundefined,undefinedundefinedfalse")
+        // #3695: not every iOS has each of them, so they are made up and the script runs once more.
+        let made = await js(view, "const all = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport', 'fetchLater']; for (const n of all) window[n] = 1; \(MacPage.script); return all.filter(n => n in window).join()")
+        XCTAssertEqual(made, "")
         let bridge = await js(view, "return Object.keys(window.webkit?.messageHandlers ?? {}).length")
         XCTAssertEqual(bridge, "0")
         let media = await js(view, "await navigator.mediaDevices.getUserMedia({audio: true, video: true}); return 'given'")
@@ -264,8 +281,14 @@ import XCTest
         page.tapped()
         await press("https://Example.com/a", "a.target = '_blank';")
         XCTAssertEqual(links, ["https://example.com/a | example.com"])
-        for url in ["http://127.0.0.1:1/", "http://localhost/", "http://[::1]/", "https://a@example.com/", "https://x.localhost./"] { await press(url) }
+        await press("https://example.com/second")
+        XCTAssertEqual(links.count, 1, "one tap, two links")
+        for url in ["http://127.0.0.1:1/", "http://localhost/", "http://[::1]/", "https://a@example.com/", "https://x.localhost./"] {
+            page.tapped()
+            await press(url)
+        }
         XCTAssertEqual(links.count, 1)
+        page.tapped()
         clock.jump(1.5)
         await press("https://example.com/late")
         XCTAssertEqual(links.count, 1)
@@ -338,6 +361,35 @@ import XCTest
             XCTAssertFalse(isHeld)
             taker.close()
         }
+    }
+
+    /// #3695: a slow way to the Mac does not cost the save.
+    func testASaveThatTakesASecondArrives() async throws {
+        // No connection is kept for the save, so it needs one of its own, and the Mac takes a second to say yes to it.
+        html("<script>addEventListener('pagehide', () => navigator.sendBeacon('/save', 'typed'))</script>", more: "Connection: close\r\n")
+        try await shown()
+        mac.holds.v = true
+        page.close()
+        try await until("the save on its way") { !mac.held.v.isEmpty }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertEqual(mac.held.v.count, 1)
+        XCTAssertEqual(mac.links.v.last?.state, .ready, "the save was cut")
+        mac.held.v.forEach { $0() }
+        try await until("the save") { site.paths.contains("/save") }
+        XCTAssertEqual(site.requests.v.last.map { String(decoding: $0.body, as: UTF8.self) }, "typed")
+        try await until("the end") { page.webView == nil && !isTaken }
+    }
+
+    /// #3695: a connection that is only kept open holds nothing up.
+    func testAnIdleConnectionDoesNotHoldTheEndUp() async throws {
+        try await shown()
+        page.close()
+        let from = Date()
+        try await until("the empty page") { page.webView?.url?.absoluteString == "about:blank" }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(mac.links.v.contains { $0.state == .ready }, "no idle connection")
+        try await until("the end") { page.webView == nil }
+        XCTAssertLessThan(Date().timeIntervalSince(from), 1.5)
     }
 
     /// L1: the port stays ours, and lets nobody in, until nobody came for a while.
@@ -463,16 +515,45 @@ import XCTest
 
     /// L3: the phone slept over the time.
     func testAfterASleepWithThePageLoadedItIsNotUsedAgain() async throws {
-        let view = try await shown(), old = await cookies
+        html(Self.polls)
+        for path in ["/wait", "/keep"] { site.answers.v[path] = { _, _ in } }
+        let view = try await shown(), old = await cookies, first = try XCTUnwrap(page.listener)
+        try await until("polls") { site.paths.filter { $0 == "/poll" }.count > 3 }
+        let taker = PageSocket(port, host: "*", reuse: true)
+        XCTAssertTrue(taker.isBound)
         page.leave()
         clock.jump(600)
         page.comeBack()
         XCTAssertFalse(page.webView === view)
         XCTAssertNil(view.superview)
+        // #3695: the old port stays, and lets nobody in, until nobody came for a while.
+        for _ in 0..<5 {
+            let c = PageClient(port)
+            c.send("GET / HTTP/1.1\r\n\r\n")
+            try await until("its end") { c.end != nil }
+            XCTAssertEqual(c.got.count, 0)
+            try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertEqual(first.listeners.count, 2, "closed before the quiet")
+        }
         try await until("the page") { page.webView?.url?.path == "/p" }
         XCTAssertFalse(page.webView === view)
         let new = await cookies
         XCTAssertNotEqual(new, old)
+        XCTAssertEqual(taker.taken(), 0)
+    }
+
+    /// #3695: closed and opened again while the old port gets its quiet: the second opening waits for it too.
+    func testOpenedTwiceAfterASleepWaitsForTheOldPort() async throws {
+        try await shown()
+        page.leave()
+        clock.jump(600)
+        page.comeBack()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(page.listener)
+        page.close()
+        page.open()
+        try await until("the page") { page.webView?.url?.path == "/p" || page.state == .failed }
+        XCTAssertEqual(page.state, .shown, "\(String(describing: page.trouble))")
     }
 
     /// L3: the system took the port, in front and at the back.
@@ -541,18 +622,22 @@ import XCTest
         XCTAssertTrue(taker.isBound)
         p?.leave()
         XCTAssertTrue(isHeld)
+        var wasFree: [Bool] = []
+        released = { [port] in wasFree.append(PageSocket(port, host: "::1").isBound) }
         p = nil
         try await until("let go") { old == nil && view.superview == nil }
-        XCTAssertFalse(isHeld)
         for _ in 0..<4 {
             let c = PageClient(port, v6: true)
             c.send("GET / HTTP/1.1\r\n\r\n")
             try await until("its end") { c.end != nil }
             XCTAssertEqual(c.got.count, 0)
             try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertTrue(isHeld, "the time went back before the quiet")
             XCTAssertFalse(PageSocket(port, host: "::1").isBound)
         }
         try await until("the port closed") { PageSocket(self.port, host: "::1").isBound }
+        try await until("the time given back") { !isHeld }
+        XCTAssertEqual(wasFree, [true], "the time went back before the port was closed")
         XCTAssertEqual(view.url?.absoluteString, "about:blank")
         XCTAssertEqual(taker.taken(), 0)
     }

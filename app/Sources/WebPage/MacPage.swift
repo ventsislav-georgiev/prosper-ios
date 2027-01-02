@@ -32,7 +32,7 @@ import WebKit
     enum State { case closed, opening, shown, away, failed }
 
     /// How long a page stays as it is after the app was left: a short look at another app costs nothing. What is left of iOS's time after
-    /// it is for the end, which takes up to 8 s.
+    /// it is for the end, which takes up to 9 s: the empty page 2, the last answers 2, the quiet 5.
     static let stay = 15.0, needed = 10.0
     /// For the empty page to come.
     static let blankTime = 2.0
@@ -77,12 +77,12 @@ import WebKit
         Task { @MainActor in
             listener.refuse()
             if let view { Self.empty(view) }
-            background.release()
             let before = Self.ending
             Self.ending = Task {
                 await before?.value
                 await listener.quiet()
                 await listener.close()
+                background.release()   // #3695: not sooner, or iOS could stop the app with the page half gone
             }
         }
     }
@@ -138,10 +138,14 @@ import WebKit
         func check() throws { if mine != turn { throw CancellationError() } }
         do {
             await Self.ending?.value
-            let kept = Self.kept
-            Self.kept = nil
-            await kept?.close()
             try check()
+            if let kept = Self.kept {
+                // #3695: the page thrown away may still send. As an end, so that an opening that comes meanwhile waits for it too.
+                Self.kept = nil
+                let before = Self.ending
+                Self.ending = Task { await before?.value; await kept.quiet(); await kept.close() }
+                await Self.ending?.value
+            }
             let known = address, first: PageAddress
             if let known { first = known } else { first = try await ask() }
             try check()
@@ -195,8 +199,9 @@ import WebKit
     }
 
     /// What no rule list sees: connections beside http, and the place of the phone. In every frame, before the page's own code.
+    /// Known limit (#3695): it does not run in a worker, which still has WebTransport (seen on iOS 26.5).
     static let script = """
-        for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) { delete window[name]; delete Window.prototype[name]; }
+        for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport', 'fetchLater']) { delete window[name]; delete Window.prototype[name]; }
         delete Navigator.prototype.geolocation;
         """
 
@@ -262,8 +267,8 @@ import WebKit
     /// port is still ours.
     private func end(_ listener: PageListener) async {
         let isGone = await blank()
-        // The page is gone, the port still ours: half a second for what it sent on leaving, to save what was typed.
-        if isGone { try? await time.nap(0.5) }
+        // The page is gone, the port still ours: time for what it sent on leaving, to save what was typed.
+        if isGone { await listener.answered() }
         listener.refuse()
         guard isGone, webView != nil else {
             Self.kept = listener
@@ -375,7 +380,10 @@ extension MacPage: WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelega
             return .cancel
         }
         if let frame = action.targetFrame, !frame.isMainFrame, ["about", "blob", "data"].contains(url.scheme) { return .allow }
-        if isLink, isTapped, let out = Self.outside(url) { onLink(out.url, out.host) }
+        if isLink, isTapped, let out = Self.outside(url) {
+            lastTap = nil   // one tap, one link
+            onLink(out.url, out.host)
+        }
         return .cancel
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 
 /// #3517: the clock. Settable for tests, so that none waits.
 struct PageTime: Sendable {
@@ -40,6 +41,8 @@ struct PageTime: Sendable {
         /// It has shown the cookie.
         var isKnown = false
         private(set) var isCut = false
+        /// #3695: a request went up and nothing of its answer came yet.
+        let asks = OSAllocatedUnfairLock(initialState: false)
 
         init(_ nw: NWConnection) { self.nw = nw }
 
@@ -118,6 +121,15 @@ struct PageTime: Sendable {
         all.forEach { $0.turn.resume(returning: false) }
     }
 
+    /// #3695: until no connection waits for an answer, 2 s at most. Half a second at least: what a page sends on leaving comes a little
+    /// after it is gone. WebKit keeps idle connections open, so those do not count.
+    func answered() async {
+        for _ in 0..<4 {
+            try? await time.nap(0.5)
+            if !peers.contains(where: { $0.asks.withLock { $0 } }) { return }
+        }
+    }
+
     /// From now on nobody is let in; the port stays ours, so nobody else gets what still comes.
     func refuse() {
         if phase != .closed { phase = .refusing }
@@ -184,12 +196,13 @@ struct PageTime: Sendable {
             return peer.cut()
         }
         peer.isKnown = true
+        peer.asks.withLock { $0 = true }
         guard await place() else { return peer.cut() }
         defer { leavePlace() }
         do {
             guard let (link, buf) = try await begin(peer, first.prefix(PageWire.piece)) else { return }
             onTrouble(nil)
-            await Self.pump(nw, link, gate, first.dropFirst(PageWire.piece), buf, time) { [weak self] error in
+            await Self.pump(nw, link, gate, first.dropFirst(PageWire.piece), buf, peer.asks, time) { [weak self] error in
                 Task { @MainActor in if !peer.isCut { self?.linkGone(error) } }
             }
         } catch {
@@ -248,10 +261,10 @@ struct PageTime: Sendable {
     // MARK: The two ways, off the main thread
 
     /// Both ways until both have ended. One piece is under way each way: nothing more is read before the other side took the last.
-    private nonisolated static func pump(_ nw: NWConnection, _ link: NWConnection, _ gate: PageGate, _ rest: Data, _ buf: Data, _ time: PageTime,
-                                         lost: @escaping @Sendable (any Error) -> Void) async {
+    private nonisolated static func pump(_ nw: NWConnection, _ link: NWConnection, _ gate: PageGate, _ rest: Data, _ buf: Data, _ asks: OSAllocatedUnfairLock<Bool>,
+                                         _ time: PageTime, lost: @escaping @Sendable (any Error) -> Void) async {
         let isWhole = await withTaskGroup(of: Bool.self) { group in
-            for way in [{ try await up(nw, link, gate, rest, time) }, { try await down(link, nw, buf, time, lost) }] as [@Sendable () async throws -> Void] {
+            for way in [{ try await up(nw, link, gate, rest, asks, time) }, { try await down(link, nw, buf, asks, time, lost) }] as [@Sendable () async throws -> Void] {
                 group.addTask {
                     do { try await way(); return true } catch {
                         nw.forceCancel()
@@ -265,7 +278,8 @@ struct PageTime: Sendable {
         if isWhole { link.cancel(); nw.cancel() }
     }
 
-    private nonisolated static func up(_ nw: NWConnection, _ link: NWConnection, _ start: PageGate, _ rest: Data, _ time: PageTime) async throws {
+    private nonisolated static func up(_ nw: NWConnection, _ link: NWConnection, _ start: PageGate, _ rest: Data, _ asks: OSAllocatedUnfairLock<Bool>,
+                                       _ time: PageTime) async throws {
         var gate = start, rest = rest
         while true {
             while !rest.isEmpty {
@@ -278,10 +292,12 @@ struct PageTime: Sendable {
                 await forbid(nw, time)
                 throw error
             }
+            if !rest.isEmpty { asks.withLock { $0 = true } }
         }
     }
 
-    private nonisolated static func down(_ link: NWConnection, _ nw: NWConnection, _ start: Data, _ time: PageTime, _ lost: @Sendable (any Error) -> Void) async throws {
+    private nonisolated static func down(_ link: NWConnection, _ nw: NWConnection, _ start: Data, _ asks: OSAllocatedUnfairLock<Bool>, _ time: PageTime,
+                                         _ lost: @Sendable (any Error) -> Void) async throws {
         var buf = start
         while true {
             let frame: (type: UInt8, payload: Data)
@@ -291,7 +307,9 @@ struct PageTime: Sendable {
                 throw error
             }
             switch frame.type {
-            case ProsperTransport.F.data: try await put(frame.payload, on: nw, time)
+            case ProsperTransport.F.data:
+                asks.withLock { $0 = false }   // before it goes on: the page's next request can come right after
+                try await put(frame.payload, on: nw, time)
             case PageWire.end where frame.payload.isEmpty: return try await put(nil, on: nw, time)
             default: throw TransportError.protocolError("not a carried page's frame")
             }
