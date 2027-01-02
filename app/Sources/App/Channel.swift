@@ -69,15 +69,15 @@ struct ChannelSession: Equatable, Hashable {
         return String(kept).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// A sign drawn like the "·" that parts a line: U+00B7, its twin U+0387 (the same once composed), and three more.
+    /// A sign drawn like the "·" that parts a line: U+00B7, its twin U+0387 (the same once composed), and the like.
     private static func dotted(_ s: String) -> Bool {
-        s.precomposedStringWithCanonicalMapping.unicodeScalars.contains { "\u{B7}\u{2027}\u{2219}\u{22C5}".unicodeScalars.contains($0) }
+        s.precomposedStringWithCanonicalMapping.unicodeScalars.contains { "\u{B7}\u{1427}\u{2027}\u{2219}\u{22C5}\u{2E31}\u{FF65}".unicodeScalars.contains($0) }
     }
 
-    /// A name as it is; one that could pass for another (a dot, a space at an end, a sign nobody sees) in quotes,
+    /// A name as it is; one that could pass for another (a dot, a quote, a space at an end, a sign nobody sees) in quotes,
     /// with the code in the place of each such sign.
     private static func drawn(_ name: String) -> String {
-        guard clean(name) != name || dotted(name) else { return name }
+        guard clean(name) != name || dotted(name) || name.contains(where: { "“”".contains($0) }) else { return name }
         return "“" + name.unicodeScalars.map {
             clean("a\($0)a") == "a\($0)a" ? String($0) : "<U+" + String($0.value, radix: 16, uppercase: true) + ">"
         }.joined() + "”"

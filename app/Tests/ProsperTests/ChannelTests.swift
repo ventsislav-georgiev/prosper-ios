@@ -689,7 +689,7 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(named("o\u{115F}ne\u{FE0F}", beside: other), "one", "ignorable, but no format character")
         XCTAssertEqual(named("\u{200B} \n", beside: other), "x", "nothing left")
         XCTAssertEqual(named("web \u{B7} default", beside: other), "x", "the sign that parts a line")
-        for dot in ["\u{387}", "\u{2027}", "\u{2219}", "\u{22C5}", "\u{B7}\u{301}"] {
+        for dot in ["\u{387}", "\u{2027}", "\u{2219}", "\u{22C5}", "\u{B7}\u{301}", "\u{1427}", "\u{2E31}", "\u{FF65}"] {
             XCTAssertEqual(named("web \(dot) default", beside: other), "x", "a sign drawn like it")
         }
         XCTAssertEqual(named("\u{30A2}\u{30FB}\u{30A4}", beside: other), "\u{30A2}\u{30FB}\u{30A4}", "not the Japanese one")
@@ -699,7 +699,7 @@ final class ChannelTests: XCTestCase {
     func testANameThatCouldPassForAnotherIsQuoted() {
         for (name, drawn) in [("docs", "docs"), ("my docs", "my docs"), ("caf\u{E9}", "caf\u{E9}"), ("docs ", "“docs ”"),
                               ("docs\u{200B}", "“docs<U+200B>”"), ("do\u{202E}cs", "“do<U+202E>cs”"), ("my\u{A0}docs", "“my<U+A0>docs”"),
-                              ("web \u{B7} default", "“web \u{B7} default”"), ("web \u{387} default", "“web \u{387} default”"), ("\u{200B}", "“<U+200B>”")] {
+                              ("web \u{B7} default", "“web \u{B7} default”"), ("web \u{387} default", "“web \u{387} default”"), ("\u{200B}", "“<U+200B>”"), ("“docs ”", "““docs ””")] {
             let s = ChannelSession(name: name)
             XCTAssertEqual(ChannelSession.label(of: name, in: []), drawn, "who asks")
             XCTAssertEqual(Channel.target(picked: name, defaultName: nil, in: [s]), "@" + drawn, "the button")
