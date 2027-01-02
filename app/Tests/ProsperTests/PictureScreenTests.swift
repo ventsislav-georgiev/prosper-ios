@@ -636,6 +636,24 @@ import XCTest
         XCTAssertTrue(field.isFirstResponder)
     }
 
+    /// Not left to its removal from the screen: in the back that leaves a password's keyboard standing with no field.
+    func testTheKeyboardGoesWithTheField() async throws {
+        for (name, leave) in [("the back", { [self] in inactive(); back() }), ("closed", { [self] in open.close() })] {
+            open.close()
+            (mac.acts.v, mac.looks.v, mac.picture.v, lists) = ([], [], payload(1), 0)
+            open = make()
+            try await shown()
+            try await tap(done("password"))
+            window.makeKey()
+            let field = field()
+            XCTAssertTrue(field.isFirstResponder, name)
+            leave()
+            XCTAssertFalse(field.isFirstResponder, name)
+            field.removeFromSuperview()
+            if name == "the back" { front() }
+        }
+    }
+
     func testTheLineGivesItBackAndThePageStays() async throws {
         try await taken()
         open.give()

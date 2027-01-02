@@ -477,7 +477,8 @@ final class PictureField: UITextField, UITextFieldDelegate {
         delegate = self
         addTarget(self, action: #selector(edited), for: .editingChanged)
         open.$text.sink { [weak self] in if self?.text != $0 { self?.text = $0 } }.store(in: &watches)
-        open.$kind.sink { [weak self] in if let kind = $0 { self?.take(kind) } }.store(in: &watches)
+        // Without a field it gives the keyboard up itself: taken away while the app is in the back, iOS leaves the secure one on the screen.
+        open.$kind.sink { [weak self] in if let kind = $0 { self?.take(kind) } else { self?.resignFirstResponder() } }.store(in: &watches)
         open.$calls.dropFirst().sink { [weak self] _ in self?.becomeFirstResponder() }.store(in: &watches)
     }
 
