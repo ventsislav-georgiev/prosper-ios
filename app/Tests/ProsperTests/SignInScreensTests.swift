@@ -630,6 +630,10 @@ import XCTest
         XCTAssertEqual(face(.question, .notStored), ["iPhone could not store the question. Nothing was opened.", "Try Again", "Refuse"])
         XCTAssertEqual(world.opened, [])
         world.box.refusesAdd = false
+        try await until("Try Again stands") { button("Try Again", card) != nil }
+        world.now += .milliseconds(499)
+        try await tap("Try Again", card)
+        XCTAssertEqual(world.opened, [], "#3683: it has just come")
         try await press("Try Again")
         XCTAssertEqual(world.opened.count, 1, "the question is still open")
         XCTAssertEqual(world.model.face?.card, .inSafari)

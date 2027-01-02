@@ -114,6 +114,7 @@ enum SignInNote {
 
     /// #3683: it ended as signed in while its card was closed.
     struct Unseen: Identifiable, Equatable, Codable, PasskeyPrivate {
+        var id = UUID()
         let mac: UUID, target: String
         /// Of the request, to find the login. nil: iOS ended the app in between, and nobody knows them any more.
         let session: String?, asked: Int?
@@ -121,7 +122,6 @@ enum SignInNote {
         var login: String?
         /// The login's own end, as far as it is known.
         var until: Date
-        var id: String { "\(mac) \(target) \(session ?? "") \(asked ?? 0)" }
         var sizes: KeyValuePairs<String, Int> { [:] }
     }
 

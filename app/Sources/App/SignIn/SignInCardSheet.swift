@@ -151,7 +151,7 @@ struct SignInCardSheet: View {
         if case .shown(let shown) = source, model.shown != shown { return }   // a tap on what is not there any more
         let isSettled = model.now - changed >= Self.settles
         switch action {
-        case .open where !isSettled, .signIn where !isSettled: break
+        case .open where !isSettled, .signIn where !isSettled, .tryAgain where !isSettled: break   // what can open Safari
         case .open: if let asked { model.open(asked.request, of: asked.mac) }
         case .refuse(let quiet): if let asked { model.refuse(asked.request, of: asked.mac, quiet) } else { model.refuse(quiet) }
         case .stop: model.refuse()

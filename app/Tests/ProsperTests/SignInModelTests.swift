@@ -1133,6 +1133,17 @@ private typealias World = SignInWorld
         XCTAssertEqual(world.model.face?.card.choices.map(\.action), [.done])
     }
 
+    /// Two of the same target on the same Mac, both after a restart in the middle: a tap is for one.
+    func testTwoRowsThatSayTheSame() async throws {
+        let (world, _) = try await listed()
+        let two = (0..<2).map { _ in SignInModel.Unseen(mac: world.studio, target: "work-vault", session: nil, asked: nil, until: world.date + 100) }
+        world.defaults.set(try JSONEncoder().encode(two), forKey: SignInModel.unseenKey)
+        world.make()
+        XCTAssertEqual(world.model.unseen, two)
+        world.model.look(two[0])
+        XCTAssertEqual(world.model.unseen, [two[1]])
+    }
+
     /// iOS ended the app while the person was in Safari: the session is not known any more, and the row comes all the same.
     func testARowAfterARestartInTheMiddle() async throws {
         let (world, request) = try await listed()
