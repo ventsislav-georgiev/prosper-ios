@@ -169,6 +169,22 @@ import XCTest
         }
     }
 
+    /// Coming back from the home screen, or a turn of the phone, can leave the picture no height for one layout.
+    func testAMomentWithoutRoomDoesNotZoomIn() {
+        for (empty, next) in [(CGSize(width: 400, height: 0), CGSize(width: 400, height: 240)), (.zero, CGSize(width: 400, height: 700)),
+                              (CGSize(width: 800, height: 0), CGSize(width: 400, height: 700))] {
+            var p = PicturePlace()
+            p.resize(to: CGSize(width: 400, height: 700))
+            p.take(page: 1, dots: CGSize(width: 1200, height: 2000), scale: 3)
+            let wide = p.rect.width
+            p.resize(to: empty)
+            p.resize(to: next)
+            XCTAssertEqual(p.rect.width, wide, accuracy: 0.001, "\(empty) \(next)")
+            p.resize(to: CGSize(width: 400, height: 700))
+            XCTAssertTrue(p.isWhole, "\(empty) \(next)")
+        }
+    }
+
     func testTheKeyboardDoesNotMakeThePictureSmallerNorHideWhatWasTapped() {
         var p = PicturePlace()
         p.resize(to: CGSize(width: 800, height: 300))

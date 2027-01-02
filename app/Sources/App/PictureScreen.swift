@@ -38,7 +38,7 @@ struct PicturePlace: Equatable {
 
     /// Where the keyboard comes, the width stays: then the size does too, and `spot` of the page stays to be seen.
     mutating func resize(to new: CGSize, spot: CGPoint? = nil) {
-        guard new != room else { return }
+        guard new != room, new.width > 0, new.height > 0 else { return }   // no room for a moment while the screen is laid out: no size to keep
         let old = perDot, isSameWidth = new.width == room.width
         room = new
         if isSameWidth { size = old }
