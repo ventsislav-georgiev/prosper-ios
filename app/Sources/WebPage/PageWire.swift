@@ -55,6 +55,8 @@ struct PageBlock: Equatable, Identifiable, Sendable {
     let state: State
     var isStrict = false, isMine = false, isTaken = false
 
+    var spot: PageSpot? { PageSpot(URL(string: address)) }
+
     /// nil: a row this version cannot read. A word it does not know is a page that cannot be opened.
     init?(_ row: [String: Any]) {
         guard let id = row["block"] as? String else { return nil }
@@ -65,6 +67,21 @@ struct PageBlock: Equatable, Identifiable, Sendable {
         state = (row["state"] as? String).flatMap(State.init) ?? .failed
         (isStrict, isMine, isTaken) = (row["strict"] as? Bool ?? false, row["mine"] as? Bool ?? false, row["taken"] as? Bool ?? false)
     }
+}
+
+/// #3660: where a page is, as far as it is shown and compared: never a path.
+struct PageSpot: Equatable, Sendable {
+    let scheme, host: String, port: UInt16
+
+    init?(_ url: URL?) {
+        guard let parts = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: true) }), let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.encodedHost?.lowercased(), !host.isEmpty, let port = UInt16(exactly: parts.port ?? (scheme == "http" ? 80 : 443)) else { return nil }
+        (self.scheme, self.host, self.port) = (scheme, host, port)
+    }
+
+    /// On the Mac it means the Mac, here it would mean the phone.
+    var isLocal: Bool { ["127.0.0.1", "localhost", "[::1]"].contains(host) }
+    var text: String { port == (scheme == "http" ? 80 : 443) ? host : "\(host):\(port)" }
 }
 
 /// #3517: the address `open` gave, checked: http, this device by one of its three names, no user part. It can hold a key, so it

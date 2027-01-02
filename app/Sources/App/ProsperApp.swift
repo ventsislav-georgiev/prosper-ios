@@ -606,7 +606,7 @@ struct SessionListView: View {
                 // Tracked so that session's own "needs you" alert doesn't banner over it.
                 TerminalScreen(transport: transport, session: open, live: open.live(in: sessions),   // #2081
                                pastesImages: SessionVerb.pasteImage.allowed(server: liveMachine?.server, ops: ops),
-                               ops: ops)   // #2083
+                               ops: ops, mac: title)   // #2083, #3660
                     .onAppear {
                         LiveStatus.shared.attached = LiveTarget(macId: liveMachine?.serverDeviceId, session: open.name)
                         if let machine {

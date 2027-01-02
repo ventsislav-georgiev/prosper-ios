@@ -21,18 +21,20 @@ struct TerminalScreen: View {
     @State private var inbox: [XrayTab: [XrayItem]] = [:]
     @StateObject private var conn: SessionConnection
     @StateObject private var handle: TermHandle
+    @StateObject private var pages: PagesModel   // #3660
     @State private var editingShortcuts = false
     @State private var confirmKill = false
     @Environment(\.dismiss) private var dismiss
 
     init(transport: SessionTransport, session: DchSession, live: DchSession? = nil, pastesImages: Bool = true,
-         ops: Set<SessionVerb> = []) {
+         ops: Set<SessionVerb> = [], mac: String = "the Mac") {
         self.transport = transport
         self.session = session
         self.ops = ops
         _live = State(initialValue: live ?? session)
         _conn = StateObject(wrappedValue: SessionConnection(transport: transport, session: session, pastesImages: pastesImages))
         _handle = StateObject(wrappedValue: TermHandle(voice: .live(session: live ?? session, ops: ops, over: transport)))   // #3332
+        _pages = StateObject(wrappedValue: PagesModel(mac: mac, session: session.name, transport: transport))
     }
 
     /// #2197: the one decision: claude and codex sessions only; a shell gets no bar and no drawer.
@@ -59,6 +61,15 @@ struct TerminalScreen: View {
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if !pages.blocks.isEmpty {   // #3660
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { pages.pressed() } label: {
+                        HStack(spacing: 2) { Image(systemName: "globe"); Text(verbatim: "\(pages.blocks.count)").font(.footnote.monospacedDigit()) }
+                    }
+                    .disabled(pages.isAsking)
+                    .accessibilityLabel(Text(verbatim: "Browser pages, \(pages.blocks.count)"))
+                }
+            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 // Kill the session from inside the terminal — `exit` alone can't
                 // end it when the server predates the exit frame.
@@ -83,6 +94,18 @@ struct TerminalScreen: View {
         .sheet(isPresented: $editingShortcuts, onDismiss: { handle.vc?.reloadShortcuts() }) {
             ShortcutEditor()
         }
+        .sheet(isPresented: $pages.isListShown, onDismiss: { pages.listGone() }) { PagesList(model: pages) }
+        .fullScreenCover(item: Binding(get: { pages.open }, set: { if $0 == nil { pages.open?.close() } }), onDismiss: {
+            pages.pageGone()
+            if conn.state == .ended { dismiss() }
+        }) { PageScreen(open: $0) }
+        .task { [handle, pages] in
+            pages.say = { [weak handle] in handle?.vc?.showToast($0, for: 4) }
+            pages.onCover = { [weak handle] in $0 ? handle?.lowerKeyboard() : handle?.drawerClosed() }
+            pages.isFree = { [weak handle] in handle?.vc?.viewIfLoaded?.window?.rootViewController?.presentedViewController == nil }
+            handle.opensPage = { [weak pages] in pages?.tapped($0) ?? false }
+            await pages.appeared()
+        }
         .alert("Stop \(session.title)?", isPresented: $confirmKill) {
             Button("Stop", role: .destructive) {
                 Task {
@@ -96,7 +119,7 @@ struct TerminalScreen: View {
         .onReceive(conn.$state) { state in
             // Remote process finished (`exit`) — pop back to the session list
             // instead of reattaching (which would recreate the session).
-            if state == .ended { dismiss() }
+            if state == .ended, pages.open == nil { dismiss() }   // #3660: not from under a page; then when it is closed
             if state == .connected { ClipboardSync.kick() }   // #621
         }
         // #2086: the row over the device's watch stream while it's wanted, else the #2081 list
@@ -132,7 +155,7 @@ struct TerminalScreen: View {
         .onChange(of: live) { _, row in handle.voice?.session = row }
         .onChange(of: live.barQuestions(polled: XrayLists.openCount(inbox[.questions])), initial: true) { _, n in handle.voice?.questions = n ?? 0 }
         .onAppear { conn.deliver(ShareInbox.take(for: session.name)) }   // Share › Prosper (#610)
-        .onDisappear { conn.close() }
+        .onDisappear { conn.close(); pages.end() }
     }
 
     /// #2086: keeps the row live until cancelled: each list the watch stream pushes while
@@ -212,6 +235,9 @@ final class TermHandle: ObservableObject {
 
     init(voice: VoiceMode? = nil) { self.voice = voice }
 
+    /// #3660: a tapped link that is to the Mac itself; false: it is not.
+    var opensPage: (URL) -> Bool = { _ in false }
+
     /// #2197: false for shells: no path opens the drawer. Set by the screen.
     var offersXray = false
 
@@ -219,10 +245,15 @@ final class TermHandle: ObservableObject {
         guard offersXray, !drawerShown else { return }
         self.group = group
         self.tab = tab
+        lowerKeyboard()
+        drawerShown = true
+    }
+
+    /// Until `drawerClosed`.
+    func lowerKeyboard() {
         MainActor.assumeIsolated { voice?.stopListening() }   // #3332: never the mic on under it; an answer is still said
         keyboardBeforeDrawer = keyboardShown
         if keyboardShown { vc?.toggleKeyboard() }
-        drawerShown = true
     }
 
     func drawerClosed() {
@@ -1497,8 +1528,8 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
         return out
     }
 
-    /// A pill under the nav bar that fades out by itself; 0 `lines`: as many as the text takes.
-    private func showToast(_ text: String, lines: Int = 0) {
+    /// A pill under the nav bar that fades out by itself after `seconds`; 0 `lines`: as many as the text takes.
+    func showToast(_ text: String, lines: Int = 0, for seconds: Double = 1.5) {
         toast?.removeFromSuperview()   // a quick second hold replaces the pill, not stacks on it
         let label = UILabel()
         label.text = text
@@ -1525,7 +1556,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             pill.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32),
         ])
         UIAccessibility.post(notification: .announcement, argument: text)
-        UIView.animate(withDuration: 0.3, delay: 1.5, options: []) { pill.alpha = 0 } completion: { _ in
+        UIView.animate(withDuration: 0.3, delay: seconds, options: []) { pill.alpha = 0 } completion: { _ in
             pill.removeFromSuperview()
         }
     }
@@ -1570,7 +1601,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     func tap(at p: CGPoint) {
         clearSelection()
         scrollThumb?.show()
-        if let url = link(at: p) { return openURL(url) }
+        if let url = link(at: p) { return follow(url) }
         let term = tv.getTerminal()
         let (row, col) = gridPos(p, term)
         let caret = term.getCursorLocation()
@@ -1583,6 +1614,9 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
             _ = tv.becomeFirstResponder()
         }
     }
+
+    /// #3660: one to the Mac itself would mean the phone in the browser here.
+    private func follow(_ url: URL) { if !handle.opensPage(url) { openURL(url) } }
 
     /// The web link under `p` (`tv` coordinates), if any: an OSC 8 hyperlink (SwiftTerm's),
     /// else a plain-text URL (`TerminalMath.webLink`: joined across wrapped rows, trailing
@@ -2130,7 +2164,7 @@ final class TerminalHostVC: UIViewController, TerminalViewDelegate, UIGestureRec
     /// call it, and taps go through `link(at:)`. The filter stays so a SwiftTerm update
     /// that calls it again can't open file: or javascript: links (QA mutant M286).
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        Self.webURL(link).map(openURL)
+        Self.webURL(link).map(follow)
     }
     func bell(source: TerminalView) {}
     func clipboardCopy(source: TerminalView, content: Data) {}

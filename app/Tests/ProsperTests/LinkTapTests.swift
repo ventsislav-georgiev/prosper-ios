@@ -56,6 +56,20 @@ final class LinkTapTests: XCTestCase {
         XCTAssertNil(vc.link(at: point(tv, row: 0, col: b + 21)), "the closing parenthesis is not the link")
     }
 
+    /// #3660: one that is to the Mac itself is not for the browser here.
+    func testALinkThatOpensAPageGoesNoFurther() async throws {
+        let (vc, tv, _, opened) = try await makeVC()
+        var asked: [String] = []
+        vc.handle.opensPage = { asked.append($0.absoluteString); return $0.host() == "localhost" }
+        tv.feed(text: "\u{1b}[2J\u{1b}[Hhttp://localhost:3000/a https://example.com/b\r\n")
+        vc.tap(at: point(tv, row: 0, col: 3))
+        vc.requestOpenLink(source: tv, link: "http://localhost:3000/c", params: [:])
+        XCTAssertEqual(opened.urls, [])
+        vc.tap(at: point(tv, row: 0, col: try col(of: "https://example", row: 0, tv) + 3))
+        XCTAssertEqual(opened.urls.map(\.absoluteString), ["https://example.com/b"])
+        XCTAssertEqual(asked, ["http://localhost:3000/a", "http://localhost:3000/c", "https://example.com/b"])
+    }
+
     /// A URL longer than the row soft-wraps; a tap on either half opens the whole thing.
     func testAURLWrappedAcrossTwoRowsOpensWhole() async throws {
         let (vc, tv, _, _) = try await makeVC()

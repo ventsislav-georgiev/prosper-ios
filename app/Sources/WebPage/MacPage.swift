@@ -40,6 +40,8 @@ import WebKit
     @Published private(set) var state = State.closed
     /// Why it failed, or, while it is shown, why its last connection was not carried.
     @Published private(set) var trouble: PageTrouble?
+    /// #3660: where the page is that was asked for last, before its port is taken: what the screen shows and its texts name.
+    @Published private(set) var spot: PageSpot?
     /// Not @Published: `deinit` has to read it.
     private(set) var webView: WKWebView? { willSet { objectWillChange.send() } }
     /// A link out of the page that the person tapped, http or https, and its host as it is to be shown. Nothing here opens it.
@@ -63,6 +65,10 @@ import WebKit
     private var lastTap: ContinuousClock.Instant?
 
     /// Of all pages: the last port that is closing, and one that stays open because its page did not go in time. The next page waits for both.
+    /// #3660: `kept` holds one port, so the screen keeps one MacPage at a time and closes it before it opens another (`OpenPage.start`). With
+    /// two, at two ports: the phone slept, both come back, and both are thrown away; the second takes the place of the first here, whose port
+    /// then closes with its page perhaps still sending. Whoever takes that port gets nothing today only because nobody replaces `kept`. Who
+    /// ever sets it over another has to end that one first as an ending, `quiet()` then `close()`, with a test.
     private static var ending: Task<Void, Never>?
     private(set) static var kept: PageListener?
 
@@ -156,6 +162,7 @@ import WebKit
                 }
             } while Self.ending != last || Self.kept != nil
             let first = asked!
+            spot = PageSpot(first.url)
             let cookie = PageGate.newCookie(), transport = transport
             let listener = try PageListener(first, block: block.id, session: session, cookie: cookie, time: time) { try await transport.link().conn }
             listener.onLost = { [weak self, unowned listener] in self?.lost(listener) }

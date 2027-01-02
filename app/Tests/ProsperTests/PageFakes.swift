@@ -97,6 +97,8 @@ final class PageClock: @unchecked Sendable {
     /// Sent right behind the yes to a `carry`.
     let behind = Box(Data())
     let asked = Box<[String]>([])
+    /// #3660: every request as it came, and the connections of a terminal.
+    let requests = Box<[[String: Any]]>([]), attached = Box<[NWConnection]>([])
     /// The pieces that the phone's link took from us.
     let sent = Box(0)
     var number: UInt16 { listener.port?.rawValue ?? 0 }
@@ -104,6 +106,7 @@ final class PageClock: @unchecked Sendable {
     init(_ site: PageSite, tls: NWProtocolTLS.Options? = nil) throws {
         let (accepted, ops, blocks, address, page, refuses, heard, carried, links) = (accepted, ops, blocks, address, page, refuses, heard, carried, links)
         let (holds, held, behind, asked, sent) = (holds, held, behind, asked, sent)
+        let (requests, attached) = (requests, attached)
         listener = try loopbackServer(tls: tls) { c in
             accepted.v += 1
             var buf = Data(), port: NWConnection?, row: Int?, early: [(UInt8, Data)] = [], up = false, down = false
@@ -136,6 +139,7 @@ final class PageClock: @unchecked Sendable {
             func ask(_ o: [String: Any]) {
                 let word = o["do"] as? String ?? "?"
                 asked.v.append(word)
+                requests.v.append(o)
                 heard.v(o)
                 if let code = refuses.v[word] {
                     c.send(content: FrameCodec.encode(0x13, Data(#"{"message":"m","code":"\#(code)"}"#.utf8)), completion: .contentProcessed { _ in c.cancel() })
@@ -171,7 +175,10 @@ final class PageClock: @unchecked Sendable {
                             if port == nil { early.append((type, payload)) } else { take(type, payload) }
                         } else if type == 0x08 {
                             c.send(content: FrameCodec.encode(0x18, Data(#"{"device_id":"d1","ops":\#(ops.v)}"#.utf8)), completion: .idempotent)
-                        } else if type == 0x39 { ask((try? JSONSerialization.jsonObject(with: payload) as? [String: Any]) ?? [:]) }
+                        } else if type == 0x39 { ask((try? JSONSerialization.jsonObject(with: payload) as? [String: Any]) ?? [:]) } else if type == 0x01 {
+                            attached.v.append(c)
+                            c.send(content: FrameCodec.encode(0x10, Data("$ ".utf8)), completion: .idempotent)
+                        }
                     }
                     if done || e != nil { if row != nil { cut() } } else { read() }
                 }
