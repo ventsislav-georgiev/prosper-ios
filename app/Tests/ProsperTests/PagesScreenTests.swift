@@ -283,14 +283,35 @@ import XCTest
     func testTheHeadNamesThePageAndNeverItsPath() async throws {
         let one = try await shown()
         XCTAssertEqual(one.title, "Review")
-        XCTAssertEqual(one.site, "127.0.0.1:\(port) · Page from Studio")
+        XCTAssertEqual(one.address, "127.0.0.1:\(port)")
         _ = try await one.page.webView!.evaluateJavaScript("document.title = 'Second'")
         try await until("the title") { one.title == "Second" }
         // An address that only waits is not shown.
         site.answers.v["/slow"] = { _, _ in }
         _ = try await one.page.webView!.evaluateJavaScript("location.href = '/slow?WAITS'; 1")
         try await until("asked") { site.paths.contains("/slow?WAITS") }
-        for text in [one.title, one.site, one.trouble ?? "", one.notice ?? ""] { for secret in ["MARK", "secret", "WAITS"] { XCTAssertFalse(text.contains(secret)) } }
+        for text in [one.title, one.address, one.trouble ?? "", one.notice ?? ""] { for secret in ["MARK", "secret", "WAITS"] { XCTAssertFalse(text.contains(secret)) } }
+    }
+
+    /// #3736: the end of an address says whose page it is. Cut, it is the start that goes, and a long name of the Mac takes nothing of it.
+    func testALongAddressKeepsItsEnd() throws {
+        func drawn(_ address: String?, mac: String = "Studio") throws -> Data {
+            let r = ImageRenderer(content: PageName(title: "Sign in", address: address, mac: mac).frame(width: 200))
+            r.scale = 2
+            return try XCTUnwrap(r.uiImage?.pngData())
+        }
+        let long = String(repeating: "a-long-name.", count: 8), mac = String(repeating: "Studio ", count: 8)
+        XCTAssertNotEqual(try drawn("accounts.example.\(long)one.test"), try drawn("accounts.example.\(long)two.test"), "the end is seen")
+        XCTAssertEqual(try drawn("accounts.example.\(long)one.test"), try drawn("other.example.\(long)one.test"), "the start is not")
+        XCTAssertNotEqual(try drawn("one.test", mac: mac), try drawn("two.test", mac: mac))
+        XCTAssertNotEqual(try drawn("127.0.0.1:5173", mac: mac), try drawn("127.0.0.1:5174", mac: mac))
+        XCTAssertNotEqual(try drawn("one.pages.of.the.example.test", mac: mac), try drawn("two.pages.of.the.example.test", mac: mac), "an address that fits is whole")
+        XCTAssertNotEqual(try drawn("one.test"), try drawn(nil))
+        if let dir = ProcessInfo.processInfo.environment["PAGE_SHOTS"] {
+            for (n, a, m) in [("name-long", "accounts.example.\(long)one.test", "Studio"), ("name-mac", "127.0.0.1:5173", mac), ("name", "127.0.0.1:5173", "Studio")] {
+                try drawn(a, mac: m).write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(n).png"))
+            }
+        }
     }
 
     /// As the list's titles: nothing that turns the text around, and none that cannot be seen.
@@ -513,7 +534,7 @@ import XCTest
         try await until("the old one gone") { one.page.webView !== before }
         try await loaded(one)
         XCTAssertNotEqual(port, old)
-        XCTAssertEqual(one.site, "127.0.0.1:\(port) · Page from Studio")
+        XCTAssertEqual(one.address, "127.0.0.1:\(port)")
     }
 
     func testAPageThatCannotOpenSaysWhyAndTriesAgain() async throws {

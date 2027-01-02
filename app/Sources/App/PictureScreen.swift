@@ -228,7 +228,7 @@ extension PageText {
     // MARK: What the screen shows
 
     var title: String { row.map(PageText.title) ?? "Page" }
-    var site: String { [row?.spot?.text, "Page from \(mac)"].compactMap { $0 }.joined(separator: " · ") }
+    var address: String? { row?.spot?.text }
     /// Of the picture, as VoiceOver says it.
     var spoken: String { "Picture of the page \(title). VoiceOver cannot read this page here yet." }
     var trouble: String? {
@@ -308,7 +308,7 @@ struct PictureScreen: View {
                 if let kind = open.kind { bar(kind) }
             }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { PageTop(title: open.title, site: open.site) { open.done() } }
+            .toolbar { PageTop(title: open.title, address: open.address, mac: open.mac) { open.done() } }
             .toolbarBackground(.visible, for: .navigationBar)
         }
         .tells(open.trouble).tells(open.said).tells(open.hasPage ? Self.taken : nil)

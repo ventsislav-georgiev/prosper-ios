@@ -348,10 +348,10 @@ import XCTest
     func testASiteIsNamedOnlyAsLongAsItsPageIsThere() async throws {
         mac.picture.v = payload(1)
         open.start()
-        XCTAssertEqual([open.title, open.site], ["Shop", "shop.example · Page from Studio"])
+        XCTAssertEqual([open.title, open.address], ["Shop", "shop.example"])
         try await until("the picture") { self.open.shown != nil && self.mac.looks.v.count == 1 }
         try await wait { self.open.title == "Shop" }
-        XCTAssertEqual([open.title, open.site], ["Shop", "shop.example · Page from Studio"])
+        XCTAssertEqual([open.title, open.address], ["Shop", "shop.example"])
         mac.show(payload(2))
         try await until("the next") { self.open.shown?.number == 2 }
         try await rest()
@@ -360,16 +360,16 @@ import XCTest
         (holds, listed) = (true, [block("Pay", at: "https://pay.example/MARK")])
         mac.show(payload(3, page: 2))
         try await until("another page") { self.open.shown?.number == 3 }
-        XCTAssertEqual([open.title, open.site], ["Page", "Page from Studio"])
+        XCTAssertEqual([open.title, open.address], ["Page", nil])
         holds = false
         try await wait { self.open.title == "Pay" }
-        XCTAssertEqual([open.title, open.site], ["Pay", "pay.example · Page from Studio"])
+        XCTAssertEqual([open.title, open.address], ["Pay", "pay.example"])
         for (n, rows) in [(4, nil), (5, [])] as [(Int, [PageBlock]?)] {
             listed = rows
             mac.show(payload(n, page: n))
             try await until("its list") { self.lists == n - 1 }
             try await rest()
-            XCTAssertEqual([open.title, open.site], ["Page", "Page from Studio"], "\(n)")
+            XCTAssertEqual([open.title, open.address], ["Page", nil], "\(n)")
         }
     }
 

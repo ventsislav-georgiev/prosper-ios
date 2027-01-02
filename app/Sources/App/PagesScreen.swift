@@ -311,7 +311,7 @@ enum PageText {
 
     var title: String { DchSession.Block.text(page.webView?.title) ?? PageText.title(block) }
     /// Never the path; and never `webView.url`, which can be an address that only waits.
-    var site: String { "\((page.spot ?? block.spot)?.text ?? "") · Page from \(mac)" }
+    var address: String { (page.spot ?? block.spot)?.text ?? "" }
     var trouble: String? { page.trouble.map { PageText.line($0, mac: mac, port: page.spot?.port, isShown: page.state == .shown) } }
     /// What the button beside it says; nil: nothing helps here.
     var remedy: String? {
@@ -460,18 +460,32 @@ extension View {
 }
 
 struct PageTop: ToolbarContent {
-    let title, site: String, done: () -> Void
+    let title: String, address: String?, mac: String, done: () -> Void
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .cancellationAction) { Button("Done", action: done) }
-        ToolbarItem(placement: .principal) {
-            VStack(spacing: 0) {
-                Text(verbatim: title).font(.subheadline.weight(.semibold))
-                Text(verbatim: site).font(.caption2).foregroundStyle(.secondary).minimumScaleFactor(0.8)
+        ToolbarItem(placement: .principal) { PageName(title: title, address: address, mac: mac) }
+    }
+}
+
+struct PageName: View {
+    let title: String, address: String?, mac: String
+
+    private var from: String { (address == nil ? "" : " · ") + "Page from \(mac)" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(verbatim: title).font(.subheadline.weight(.semibold))
+            HStack(spacing: 0) {
+                // #3736: the end of an address says whose page it is: a long one is cut at its start, and the Mac's name goes first.
+                if let address { Text(verbatim: address).truncationMode(.head).layoutPriority(1) }
+                Text(verbatim: from)
             }
-            .lineLimit(1)
-            .accessibilityElement(children: .combine)
+            .font(.caption2).foregroundStyle(.secondary).minimumScaleFactor(0.8)
         }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: "\(title), \(address ?? "")\(from)"))
     }
 }
 
@@ -564,7 +578,7 @@ struct PageScreen: View {
     }
 
     @ToolbarContentBuilder private var bars: some ToolbarContent {
-        PageTop(title: open.title, site: open.site) { open.done() }
+        PageTop(title: open.title, address: open.address, mac: open.mac) { open.done() }
         ToolbarItemGroup(placement: .bottomBar) {
             Button { web?.goBack() } label: { Image(systemName: "chevron.backward") }
                 .disabled(web?.canGoBack != true).accessibilityLabel("Back")
