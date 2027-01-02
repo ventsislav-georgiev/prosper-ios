@@ -576,6 +576,39 @@ final class ProsperVoiceTests: XCTestCase {
         XCTAssertFalse(speaker.speaking, "nothing starts again by itself")
     }
 
+    /// #3743: the news comes to Apple's voice, which has the audio session for both.
+    func testHeadphonesTakenAwayStopIt() async throws {
+        let sound = NoSession(LiveVoice(center: center, defaults: defaults) { VoiceSpeechTests.FakeSynthesizer() })
+        sound.note = { [unowned self] in log.append($0) }
+        voice = ProsperVoice(apple: sound, player: player, defaults: defaults, center: center, onPhone: { true }, freeMemory: { 0 },
+                             open: { [engine] in try await engine.open() })
+        voice.patience = 60
+        speaker = VoiceSpeaker(sound: voice)
+        try await card()
+        speak("a", three)
+        speak("b", "Две добре.")
+        try await until("the first is made") { engine.asked.count == 1 }
+        try await settle()
+        player.pass(100)
+        FakeRoute.post(center, .newDeviceAvailable, from: [.builtInSpeaker])
+        FakeRoute.post(center, .categoryChange)
+        FakeRoute.post(center, from: [.builtInSpeaker])
+        try await settle()
+        XCTAssertEqual(log, ["take", "own 1"])
+        FakeRoute.post(center)
+        FakeRoute.post(center)
+        try await until("it stopped") { !speaker.speaking }
+        XCTAssertEqual(log, ["take", "own 1", "own stop", "give"])
+        XCTAssertEqual(ends, ["a interrupted", "b interrupted"])
+        FakeRoute.post(center, .newDeviceAvailable, from: [.builtInSpeaker])
+        try await settle()
+        XCTAssertFalse(speaker.speaking, "nothing starts again by itself")
+        XCTAssertEqual(log.count, 4, "and Apple's voice does not take over")
+        speak("c", three)
+        try await toTheEnd("c")
+        XCTAssertEqual(log.suffix(5), ["take", "own 1", "own 2", "own 3", "give"], "from its first word")
+    }
+
     // MARK: The tape
 
     private func read(_ tape: VoiceTape, _ count: Int) -> [Float] {
@@ -641,7 +674,7 @@ final class ProsperVoiceTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
     }
 
-    func testThePlayerGoesOnWhenHeadphonesAreTakenAway() async throws {
+    func testThePlayerGoesOnWhenTheRouteChanges() async throws {
         var made: [AVAudioEngine] = []
         let center = NotificationCenter()
         let player = SpeakerPlayer(center: center, make: engines { made.append($0) })
@@ -650,11 +683,11 @@ final class ProsperVoiceTests: XCTestCase {
         let first = try render(made[0], 1000)
         XCTAssertEqual(first[999], 999 / 4000, accuracy: 0.001)
         center.post(name: .AVAudioEngineConfigurationChange, object: made[0])
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(made.count, 1, "it still runs")
         made[0].stop()
         center.post(name: .AVAudioEngineConfigurationChange, object: AVAudioEngine())
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(made.count, 1, "another's")
         center.post(name: .AVAudioEngineConfigurationChange, object: made[0])
         try await until("a new engine") { made.count == 2 }
@@ -668,8 +701,24 @@ final class ProsperVoiceTests: XCTestCase {
         XCTAssertFalse(made[1].isRunning)
         XCTAssertEqual(player.begun, 0)
         center.post(name: .AVAudioEngineConfigurationChange, object: made[1])
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(made.count, 2, "nothing starts after a stop")
+    }
+
+    /// #3743: iOS may stop the engine before it tells that the headphones are gone.
+    func testNoEngineStartsBeforeTheStopThatHeadphonesBring() async throws {
+        var made: [AVAudioEngine] = []
+        let center = NotificationCenter()
+        let player = SpeakerPlayer(center: center, make: engines { made.append($0) })
+        try player.play(VoicePiece(samples: [Float](repeating: 1, count: 4000)))
+        _ = try render(made[0], 1000)
+        made[0].stop()
+        center.post(name: .AVAudioEngineConfigurationChange, object: made[0])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(made.count, 1, "the speaker stays silent")
+        player.stop()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(made.count, 1, "and nothing starts after the stop")
     }
 
     func testThePlayersStopWaitsForTheFade() throws {

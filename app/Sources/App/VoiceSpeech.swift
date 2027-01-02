@@ -254,7 +254,7 @@ private extension String {
 protocol VoiceSound: AnyObject {
     /// The sentence with this id is over: said to its end, or cut.
     var onEnded: ((Int) -> Void)? { get set }
-    /// A call or Siri took the sound, or no voice can say the rest.
+    /// A call or Siri took the sound, the headphones were taken away (#3743), or no voice can say the rest.
     var onInterrupted: (() -> Void)? { get set }
     func hasVoice(_ language: VoiceText.Language) -> Bool
     /// #3698: `text` in the pieces `say` gets one by one; none when it has nothing to say.
@@ -446,6 +446,7 @@ final class LiveVoice: NSObject, VoiceSound, AVSpeechSynthesizerDelegate {
         self.defaults = defaults
         super.init()
         center.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
+        center.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
     }
 
     /// #3470: read for each sentence (0.2 ms), so a change in Settings counts from the next one.
@@ -510,6 +511,18 @@ final class LiveVoice: NSObject, VoiceSound, AVSpeechSynthesizerDelegate {
 
     @objc nonisolated private func interrupted(_ n: Notification) {
         guard n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue else { return }
+        Task { @MainActor in self.onInterrupted?() }
+    }
+
+    /// #3743: what only its wearer hears, or the people in one car. iOS names no port for hearing aids: Bluetooth LE.
+    nonisolated private static let privateOutputs: Set<AVAudioSession.Port> = [.headphones, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .usbAudio, .carAudio]
+
+    /// #3743: one of those went away, and the speaker would read the rest to others: as a call. It comes on iOS's own thread.
+    /// Our own changes of the category have another reason.
+    @objc nonisolated private func routeChanged(_ n: Notification) {
+        guard n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
+              let old = n.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription,
+              old.outputs.contains(where: { Self.privateOutputs.contains($0.portType) }) else { return }
         Task { @MainActor in self.onInterrupted?() }
     }
 }

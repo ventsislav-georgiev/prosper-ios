@@ -50,7 +50,8 @@ final class VoiceModeRig {
     var stops: [CheckedContinuation<InterruptResult, Never>] = []
     var moments: [CheckedContinuation<Void, Never>] = []
 
-    init(_ session: DchSession = DchSession(name: "s", state: "idle", agent: "claude"), ops: Set<SessionVerb> = VoiceModeRig.ops, fresh: Bool = true, ear own: VoiceEar? = nil) {
+    init(_ session: DchSession = DchSession(name: "s", state: "idle", agent: "claude"), ops: Set<SessionVerb> = VoiceModeRig.ops, fresh: Bool = true, ear own: VoiceEar? = nil,
+         sound other: VoiceSound? = nil) {
         defer { Self.all.append(self) }
         if fresh { defaults.removePersistentDomain(forName: "voice-tests") }
         sound.note = { [unowned self] in log.append($0) }
@@ -63,7 +64,7 @@ final class VoiceModeRig {
         }, end: { [unowned self] _ in log.append("mic end") }, cancel: { [unowned self] _ in log.append("mic cancel") },
         state: { [unowned self] in state }, ending: { [unowned self] in ending }, changed: changed.eraseToAnyPublisher(),
         keep: { [unowned self] in kept.append($0) })
-        voice = VoiceMode(session: session, ops: ops, parts: .init(ear: own ?? ear, speaker: VoiceSpeaker(sound: sound), follow: { [unowned self] in
+        voice = VoiceMode(session: session, ops: ops, parts: .init(ear: own ?? ear, speaker: VoiceSpeaker(sound: other ?? sound), follow: { [unowned self] in
             log.append("follow")
             let (events, c) = AsyncStream<VoiceEvent>.makeStream()
             follows.append(c)
@@ -567,6 +568,41 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(r.voice.answer, "Готово е.")
         XCTAssertFalse(r.sound.said.contains("Готово е."))
         XCTAssertEqual(r.voice.status, VoiceLine.noVoice)
+    }
+
+    /// #3743: from iOS's news to the card.
+    func testHeadphonesTakenAwayLeaveTheAnswerToPlay() async throws {
+        let center = NotificationCenter()
+        let sound = NoSession(LiveVoice(center: center) { VoiceSpeechTests.FakeSynthesizer() })
+        var said: [String] = []
+        sound.note = { said.append($0) }
+        let r = VoiceModeRig(sound: sound)
+        func lose() async throws { FakeRoute.post(center); try await Task.sleep(nanoseconds: 50_000_000) }
+        r.voice.press(); r.hear("go")
+        let log = r.log
+        try await lose()
+        XCTAssertEqual(r.voice.phase, .listening, "the mic's own end is the dictation's")
+        XCTAssertEqual(r.log, log)
+        XCTAssertEqual(said, [])
+        r.voice.release(); await r.end("go"); await r.told()
+        await r.on(.arrived(id: r.id), .reply(answer("One. Two.")), .answered(id: r.id, offset: 1))
+        try await lose()
+        XCTAssertFalse(r.voice.speaking)
+        XCTAssertEqual(r.voice.answer, "One. Two.")
+        XCTAssertTrue(r.voice.playable)
+        said = []
+        FakeRoute.post(center, .newDeviceAvailable, from: [.builtInSpeaker])
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(said, [], "nor when they are back")
+        r.voice.play()
+        XCTAssertEqual(said, ["take", "en One."])
+        XCTAssertFalse(r.voice.playable)
+        try await lose()
+        XCTAssertTrue(r.voice.playable)
+        said = []
+        await r.on(.response(answer("Three.", 2)), .ended(id: r.id, offset: 2))
+        XCTAssertEqual(said, ["take", "en Three."], "the next answer is read, as after a call")
+        r.voice.close()
     }
 
     func testMuteIsRememberedAndShowsTheText() async {

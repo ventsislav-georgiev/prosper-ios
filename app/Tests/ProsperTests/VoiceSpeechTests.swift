@@ -2,6 +2,43 @@ import AVFoundation
 import XCTest
 @testable import Prosper
 
+/// #3743: a route of made-up outputs, and the news that it is no longer the phone's.
+final class FakeRoute: AVAudioSessionRouteDescription, @unchecked Sendable {
+    private final class Port: AVAudioSessionPortDescription, @unchecked Sendable {
+        private let type: AVAudioSession.Port
+        init(_ type: AVAudioSession.Port) { self.type = type; super.init() }
+        override var portType: AVAudioSession.Port { type }
+    }
+
+    private let ports: [AVAudioSessionPortDescription]
+    init(_ types: [AVAudioSession.Port]) { ports = types.map(Port.init); super.init() }
+    override var outputs: [AVAudioSessionPortDescription] { ports }
+
+    static func post(_ center: NotificationCenter, _ reason: AVAudioSession.RouteChangeReason = .oldDeviceUnavailable, from old: [AVAudioSession.Port] = [.headphones]) {
+        center.post(name: AVAudioSession.routeChangeNotification, object: nil,
+                    userInfo: [AVAudioSessionRouteChangeReasonKey: reason.rawValue, AVAudioSessionRouteChangePreviousRouteKey: FakeRoute(old)])
+    }
+}
+
+/// #3743: another voice without the phone's audio session, and with every language.
+@MainActor
+final class NoSession: VoiceSound {
+    private let voice: VoiceSound
+    var note: (String) -> Void = { _ in }
+    init(_ voice: VoiceSound) { self.voice = voice }
+    var onEnded: ((Int) -> Void)? { get { voice.onEnded } set { voice.onEnded = newValue } }
+    var onInterrupted: (() -> Void)? { get { voice.onInterrupted } set { voice.onInterrupted = newValue } }
+    func hasVoice(_ language: VoiceText.Language) -> Bool { true }
+    func takeSession() throws { note("take") }
+    func giveSessionBack() { note("give") }
+    func say(_ sentence: String, _ language: VoiceText.Language, id: Int) {
+        note((language == .bulgarian ? "bg " : "en ") + sentence)
+        voice.say(sentence, language, id: id)
+    }
+    func stopAtWord() -> Bool { voice.stopAtWord() }
+    func stopNow() { note("stop"); voice.stopNow() }
+}
+
 /// #3330: an answer made into text for the ear, and the speaker on a silent voice (`FakeVoice`).
 @MainActor
 final class VoiceSpeechTests: XCTestCase {
@@ -425,10 +462,78 @@ final class VoiceSpeechTests: XCTestCase {
         XCTAssertEqual(calls, 1)
     }
 
-    private final class FakeSynthesizer: AVSpeechSynthesizer, @unchecked Sendable {
+    final class FakeSynthesizer: AVSpeechSynthesizer, @unchecked Sendable {
         var said: [AVSpeechUtterance] = [], stops = 0
         override func speak(_ utterance: AVSpeechUtterance) { said.append(utterance) }
         override func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool { stops += 1; return true }
+    }
+
+    // MARK: The headphones are taken away (#3743)
+
+    func testOnlyAPrivateOutputThatWentAwayCounts() async throws {
+        let center = NotificationCenter(), live = LiveVoice(center: center)
+        var calls = 0
+        live.onInterrupted = { calls += 1 }
+        func check(_ expected: Int, _ what: String, _ post: () -> Void) async throws {
+            calls = 0
+            post()
+            try await Task.sleep(nanoseconds: 30_000_000)
+            XCTAssertEqual(calls, expected, what)
+        }
+        for port: AVAudioSession.Port in [.headphones, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .usbAudio, .carAudio] {
+            try await check(1, "\(port.rawValue) went away") { FakeRoute.post(center, from: [port]) }
+        }
+        try await check(1, "one of two") { FakeRoute.post(center, from: [.builtInSpeaker, .headphones]) }
+        for port: AVAudioSession.Port in [.builtInSpeaker, .builtInReceiver, .airPlay, .HDMI, .lineOut] {
+            try await check(0, "\(port.rawValue) went away") { FakeRoute.post(center, from: [port]) }
+        }
+        try await check(0, "no output") { FakeRoute.post(center, from: []) }
+        for reason: AVAudioSession.RouteChangeReason in [.unknown, .newDeviceAvailable, .categoryChange, .override, .wakeFromSleep,
+                                                         .noSuitableRouteForCategory, .routeConfigurationChange] {
+            try await check(0, "reason \(reason.rawValue)") { FakeRoute.post(center, reason) }
+        }
+        try await check(0, "no route named") {
+            center.post(name: AVAudioSession.routeChangeNotification, object: nil,
+                        userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        }
+        try await check(0, "nothing named") { center.post(name: AVAudioSession.routeChangeNotification, object: nil) }
+    }
+
+    func testHeadphonesTakenAwayStopApplesVoice() async throws {
+        let center = NotificationCenter()
+        var made: [FakeSynthesizer] = [], log: [String] = []
+        let sound = NoSession(LiveVoice(center: center) { made.append(FakeSynthesizer()); return made.last! })
+        sound.note = { log.append($0) }
+        speaker = VoiceSpeaker(sound: sound)
+        func settle() async throws { try await Task.sleep(nanoseconds: 50_000_000) }
+        FakeRoute.post(center)
+        try await settle()
+        XCTAssertEqual(log, [], "nothing is read: the session is not ours to give back")
+        speak("a", "One. Two.")
+        speak("b", "Three.")
+        FakeRoute.post(center, .newDeviceAvailable, from: [.builtInSpeaker])
+        FakeRoute.post(center, .categoryChange)
+        try await settle()
+        XCTAssertTrue(speaker.speaking)
+        XCTAssertEqual(made.map(\.stops), [0])
+        await Task.detached { FakeRoute.post(center) }.value   // not on the main thread, as iOS does
+        FakeRoute.post(center)   // twice in a row
+        try await settle()
+        XCTAssertEqual(made[0].stops, 1)
+        XCTAssertEqual(log, ["take", "en One.", "stop", "give"])
+        XCTAssertEqual(ends, ["a interrupted", "b interrupted"], "the texts that wait are dropped too, as for a call")
+        FakeRoute.post(center, .newDeviceAvailable, from: [.builtInSpeaker])
+        try await settle()
+        XCTAssertFalse(speaker.speaking, "nothing starts again by itself")
+        XCTAssertEqual(log.count, 4)
+        speak("c", "Four.")
+        XCTAssertEqual(log.suffix(2), ["take", "en Four."])
+        // A text that comes between the news and the main thread is stopped too.
+        speaker.stop()
+        FakeRoute.post(center)
+        speak("d", "Five.")
+        try await settle()
+        XCTAssertEqual(ends.suffix(2), ["c stopped", "d interrupted"])
     }
 
     func testASentenceStoppedBeforeItStartedIsStoppedAgain() async throws {

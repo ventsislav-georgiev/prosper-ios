@@ -136,8 +136,9 @@ final class SpeakerPlayer: VoicePlayer {
          wait: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
         self.make = make
         self.wait = wait
-        // Headphones came or went: iOS stopped the engine. A new one goes on where the tape is.
-        sub = center.publisher(for: .AVAudioEngineConfigurationChange).receive(on: DispatchQueue.main).sink { [weak self] n in
+        // The route changed: iOS stopped the engine. A new one goes on where the tape is. #3743: a little later, for when
+        // headphones went away `stop` comes too, and nothing may reach the speaker before it.
+        sub = center.publisher(for: .AVAudioEngineConfigurationChange).delay(for: .seconds(0.2), scheduler: DispatchQueue.main).sink { [weak self] n in
             MainActor.assumeIsolated {
                 guard let self, let engine = self.engine, n.object as? AVAudioEngine === engine, !engine.isRunning else { return }
                 self.engine = nil
