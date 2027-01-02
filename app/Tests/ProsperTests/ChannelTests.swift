@@ -37,11 +37,19 @@ final class ChannelTests: XCTestCase {
 
     private var defaults: UserDefaults!
     private var stub: Stub!
+    private var names: (() -> UserDefaults?)!
     private let mac = String(repeating: "a", count: 64)
 
     override func setUp() {
         defaults = UserDefaults(suiteName: "ChannelTests-\(UUID().uuidString)")
         stub = Stub()
+        names = MacNames.defaults   // the app's own are in the App Group
+        let d = defaults
+        MacNames.defaults = { d }
+    }
+
+    override func tearDown() {
+        MacNames.defaults = names
     }
 
     private func model(turnOn: @escaping () async -> Bool = { true }) -> ChannelModel {
@@ -325,7 +333,7 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(m.state.afterDown, 4)
         XCTAssertEqual(m.state.afterUp, 7)
         guard case .send(_, _, _, let waiting, false) = m.rows.first else { return XCTFail("\(m.rows)") }
-        XCTAssertEqual(waiting, "waiting for the Mac (last checked in just now)")
+        XCTAssertEqual(waiting, "waiting for the Mac, which checks every 5 min: next in about 4 min")
 
         stub.answers["/channel/feed"] = [(Data(feed([env("u_2", 8, "up", "receipt", at: 1290,
                                                          ["origin_ts": 1, "for": "m_1", "status": "not_delivered", "reason": "interrupt_failed"])]).utf8), 200)]
@@ -341,10 +349,52 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(status, "not delivered: couldn't interrupt the session")
     }
 
-    /// Row 1: no receipt, the Mac's last pull against the server clock.
-    func testWaitingShowsTheMacsLastPull() {
-        XCTAssertEqual(Channel.waiting(lastPull: 1000, serverNow: 1300), "waiting for the Mac (last checked in 5 min ago)")
+    /// Row 1 and #3750: no receipt: when the Mac asks next, by its last pull and the server's clock; over a minute
+    /// late, or with no clock, when it last asked.
+    func testWaitingSaysWhenTheMacChecksNext() {
+        let next = "waiting for the Mac, which checks every 5 min: next in "
+        for (age, line) in [(0.0, next + "about 5 min"), (29, next + "about 5 min"), (31, next + "about 4 min"), (180, next + "about 2 min"),
+                            (240, next + "about 1 min"), (241, next + "under a minute"), (300, next + "under a minute"), (360, next + "under a minute"),
+                            (361, "waiting for the Mac (last checked in 6 min ago)"), (420, "waiting for the Mac (last checked in 7 min ago)")] {
+            XCTAssertEqual(Channel.waiting(lastPull: 1000, serverNow: 1000 + age), line, "\(age) s")
+        }
         XCTAssertEqual(Channel.waiting(lastPull: nil, serverNow: 1300), "waiting for the Mac (it hasn't checked in yet)")
+        XCTAssertEqual(Channel.waiting(lastPull: 1000, serverNow: nil), "waiting for the Mac (last checked in just now)")
+    }
+
+    /// The line goes on with this phone's clock between answers, also after a new start; a clock set back adds nothing,
+    /// and a new answer starts from the server's clock again.
+    func testTheWaitingLineMovesWithTimeBetweenAnswers() async throws {
+        stub.on("/channel/macs", 200, macs())
+        stub.on("/channel/feed", 200, feed([env("m_1", 1, "down", "send", ["text": "hi"])], lastPull: 1120))
+        let m = model()
+        await m.open(macId: nil)
+        let asked = stub.requests.count, at = try XCTUnwrap(m.state.serverNowAt)
+        func status(_ m: ChannelModel, _ after: TimeInterval) -> String {
+            if case .send(_, _, _, let s, _)? = m.rows(at: at + after).first { s } else { "no row" }
+        }
+        let next = "waiting for the Mac, which checks every 5 min: next in "
+        XCTAssertEqual(status(m, 0), next + "about 2 min")
+        XCTAssertEqual(status(m, 70), next + "under a minute")
+        XCTAssertEqual(status(m, 240), "waiting for the Mac (last checked in 7 min ago)")
+        XCTAssertEqual(status(m, -3600), next + "about 2 min", "the phone's clock was set back")
+        XCTAssertEqual(stub.requests.count, asked, "nothing asked of the server")
+        stub.offline = true
+        defaults.removeObject(forKey: ChannelStore.macsKey)   // its last_pull is an older one
+        let later = model()
+        await later.open(macId: nil)
+        XCTAssertEqual(status(later, 240), "waiting for the Mac (last checked in 7 min ago)", "offline, a day-old answer is not new")
+        var s = m.state
+        s.heard(1400, at: at + 100)
+        XCTAssertEqual(s.moved(to: at + 110).serverNow, 1410)
+    }
+
+    /// A state saved by an older Prosper has no such time: it still opens, and its clock stands.
+    func testAStateWithoutTheTimeOfItsClockStillLoads() throws {
+        defaults.set(Data(#"{"afterUp":3,"afterDown":4,"serverNow":1300,"lastPull":1120,"messages":[],"outbox":[]}"#.utf8), forKey: ChannelStore.prefix + mac)
+        let s = ChannelStore.load(mac, defaults: defaults)
+        XCTAssertEqual(s.afterUp, 3)
+        XCTAssertEqual(s.moved(to: Date()).serverNow, 1300)
     }
 
     /// Row 6: delivered, no reply: "delivered <time>, no reply yet"; a reply clears it.
@@ -417,7 +467,7 @@ final class ChannelTests: XCTestCase {
     }
 
     func testAHugeLastPullStillReads() {
-        XCTAssertEqual(Channel.waiting(lastPull: 1e300, serverNow: 1300), "waiting for the Mac (last checked in just now)")
+        XCTAssertEqual(Channel.waiting(lastPull: 1e300, serverNow: 1300), "waiting for the Mac, which checks every 5 min: next in about 5 min")
         XCTAssertTrue(Channel.waiting(lastPull: -1e300, serverNow: 1300).hasSuffix(" d ago)"))
     }
 
@@ -437,8 +487,8 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(ChannelRow.rows(s).map(\.id), ["m_1", "u_2", "u_3"])
         guard case .sessions(_, let defaultName, let list, _) = ChannelRow.rows(s)[1] else { return XCTFail("\(ChannelRow.rows(s))") }
         XCTAssertEqual(defaultName, "api")
-        XCTAssertEqual(list.map { $0.line(defaultName: defaultName) }, ["API · idle · default", "web"])
-        XCTAssertEqual(list.map { $0.line() }, ["API · idle", "web"], "the menu's lines")
+        XCTAssertEqual(list.map { $0.line(defaultName: defaultName, in: list) }, ["API · idle · default", "web"])
+        XCTAssertEqual(list.map { $0.line(in: list) }, ["API · idle", "web"], "the menu's lines")
     }
 
     /// The Mac sends no receipt for a list request: the list after it is the answer.
@@ -582,6 +632,219 @@ final class ChannelTests: XCTestCase {
         let list = ChannelRow.sessions(s)
         XCTAssertEqual(list.defaultName, "a")
         XCTAssertEqual(list.sessions.map(\.name), ["a", "b"])
+    }
+
+    // MARK: names as the person gave them (#3751)
+
+    /// The Mac's own name in the app, by the same id; the server's without one; a rename at once.
+    func testTheMacIsCalledWhatThePersonCallsIt() async {
+        stub.on("/channel/macs", 200, #"{"server_now":1,"macs":[{"mac_id":"\#(mac)","name":"host-1","enabled":true},{"mac_id":"other","name":"host-2","enabled":true}]}"#)
+        MacNames.save([(mac, "Studio")])
+        let m = model()
+        await m.open(macId: nil)
+        XCTAssertEqual(m.macName, "Studio")
+        XCTAssertEqual(m.macs.map(m.name), ["Studio", "host-2"], "the choice of Macs")
+        MacNames.save([(mac, "Desk")])
+        let again = model()
+        await again.open(macId: nil)
+        XCTAssertEqual(again.macName, "Desk")
+    }
+
+    /// The title; the name without a title, with one another session shares (or has as its name), or when not listed.
+    func testASessionIsCalledByItsTitleWhenThatTellsItApart() {
+        let list = [ChannelSession(name: "api-2", title: "API"), .init(name: "web", title: ""), .init(name: "docs"),
+                    .init(name: "x-1", title: "Same"), .init(name: "x-2", title: "Same"), .init(name: "y", title: "docs")]
+        let table = ["api-2": "API", "web": "web", "docs": "docs", "x-1": "x-1", "x-2": "x-2", "y": "y", "gone": "gone", "API": "API"]
+        for (name, label) in table { XCTAssertEqual(ChannelSession.label(of: name, in: list), label, name) }
+        XCTAssertEqual(list[3].line(in: list), "x-1", "the menu tells them apart too")
+    }
+
+    func testThePickersButtonSaysWhoGetsTheNextMessage() {
+        let list = [ChannelSession(name: "api-2", title: "API"), .init(name: "web")]
+        XCTAssertEqual(Channel.target(picked: "api-2", defaultName: "web", in: list), "@API")
+        XCTAssertEqual(Channel.target(picked: nil, defaultName: "api-2", in: list), "Default: API")
+        XCTAssertEqual(Channel.target(picked: nil, defaultName: "gone", in: list), "Default: gone")
+        XCTAssertEqual(Channel.target(picked: nil, defaultName: nil, in: list), "Default")
+        XCTAssertEqual(Channel.defaultChoice("api-2", in: list), "Default session (API)")
+        XCTAssertEqual(Channel.defaultChoice(nil, in: list), "Default session")
+    }
+
+    /// The Mac sends "" when it has no default, and answers "Make … the default" with a receipt, no new list.
+    func testTheDefaultIsTheNewestTheMacTold() {
+        var s = ChannelState()
+        func receipt(_ seq: Int, _ name: String, status: String = "delivered", via: String = "set_default") -> ChannelEnvelope {
+            ChannelEnvelope(id: "u_\(seq)", seq: seq, dir: "up", kind: "receipt", createdAt: Double(seq),
+                            bodyJSON: Self.body(["for": "m", "status": status, "via": via, "session": ["name": name]]))
+        }
+        let all: [[String: Any]] = [["name": "api"], ["name": "web"]]
+        s.add([sessions("u_1", 1, at: 1, ["default": "", "sessions": all])])
+        XCTAssertNil(ChannelRow.sessions(s).defaultName)
+        s.add([receipt(2, "web", via: "say")])
+        XCTAssertNil(ChannelRow.sessions(s).defaultName, "a plain delivery sets no default")
+        s.add([receipt(3, "web", status: "not_delivered")])
+        XCTAssertNil(ChannelRow.sessions(s).defaultName)
+        s.add([receipt(4, "api"), receipt(5, "web")])
+        XCTAssertEqual(ChannelRow.sessions(s).defaultName, "web")
+        XCTAssertEqual(ChannelRow.sessions(s).sessions.map(\.name), ["api", "web"])
+        guard case .sessions(_, let marked, _, _)? = ChannelRow.rows(s).first else { return XCTFail("\(ChannelRow.rows(s))") }
+        XCTAssertEqual(marked, "web", "the list in the feed marks the same one")
+        s.add([sessions("u_6", 6, at: 6, ["default": "api", "sessions": all])])
+        XCTAssertEqual(ChannelRow.sessions(s).defaultName, "api", "a newer list wins")
+    }
+
+    /// Over a sent and a queued message the title, also for a name typed by hand; the Mac gets the name.
+    func testMessagesShowTheTitleAndSendTheName() async {
+        let list = env("u_1", 1, "up", "sessions", ["default": "web", "sessions": [["name": "api-2", "title": "API"], ["name": "web"]]])
+        stub.on("/channel/macs", 200, macs())
+        stub.on("/channel/feed", 200, feed([list, env("m_1", 1, "down", "send", at: 1201, ["text": "hi", "session": "api-2"]),
+                                            env("m_2", 2, "down", "send", at: 1202, ["text": "hi", "session": "gone"])]))
+        let m = model()
+        await m.open(macId: nil)
+        stub.offline = true
+        await m.send("one", picked: "api-2")
+        await m.send("@api-2 two", picked: nil)
+        await m.send("@API three", picked: nil)
+        await m.send("@typed four", picked: nil)
+        await m.send("Set as default", picked: "api-2", setDefault: true)
+        await m.send("five", picked: nil)
+        XCTAssertEqual(m.rows.compactMap { row -> String? in if case .send(_, _, let s, _, _) = row { s ?? "-" } else { nil } },
+                       ["API", "gone", "API", "API", "API", "typed", "API", "-"])
+        stub.offline = false
+        stub.requests = []
+        stub.on("/channel/send", 200, "{}")
+        await m.sync()
+        let bodies = stub.posts.map { ChannelContent(kind: "send", bodyJSON: $0["body_json"] as? String) }
+        XCTAssertEqual(bodies, [.send(text: "one", session: "api-2", setDefault: false), .send(text: "two", session: "api-2", setDefault: false),
+                                .send(text: "three", session: "API", setDefault: false), .send(text: "four", session: "typed", setDefault: false),
+                                .send(text: "Set as default", session: "api-2", setDefault: true), .send(text: "five", session: nil, setDefault: false)])
+    }
+
+    // MARK: the screen with names (#3750, #3751)
+
+    private var shown: ChannelModel!   // the model of the last `named` screen
+    private static let long = "A very long title that says all the work of this session at once"
+
+    /// The real screen with one waiting message, in a window of `size`.
+    private func named(picked: String? = nil, title: String = "API", text: UIContentSizeCategory = .large, size: CGSize? = nil,
+                       lastPull: Int = 1120, tick: Duration = .seconds(15)) async throws -> UIWindow {
+        MacNames.save([(mac, "Studio")])
+        stub.answers = [:]
+        stub.on("/channel/macs", 200, #"{"server_now":1300,"macs":[{"mac_id":"\#(mac)","name":"studio","enabled":true,"last_pull":\#(lastPull)},{"mac_id":"other","name":"laptop","enabled":true}]}"#)
+        stub.on("/channel/feed", 200, feed([
+            env("u_1", 1, "up", "sessions", at: 1200, ["default": "web-1", "sessions": [["name": "api-2", "title": title, "state": "idle"], ["name": "web-1", "title": "Web"]]]),
+            env("m_1", 1, "down", "send", at: 1201, ["text": "ping", "session": "api-2"])], lastPull: lastPull))
+        let m = model()
+        shown = m
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        if let size { window.frame = CGRect(origin: .zero, size: size) }
+        window.traitOverrides.preferredContentSizeCategory = text
+        window.rootViewController = UIHostingController(rootView: NavigationStack { ChannelScreen(macId: mac, model: m, tick: tick, picked: picked) })
+        window.isHidden = false
+        try await settle { !m.rows.isEmpty }
+        return window
+    }
+
+    /// Every spoken label on the screen; SwiftUI builds them only for an assistive client.
+    private func labels(_ root: NSObject, _ depth: Int = 0) -> [String] {
+        if root.isAccessibilityElement { return [root.accessibilityLabel ?? "", root.accessibilityValue ?? ""] }
+        guard depth < 60 else { return [] }
+        var kids = (root.accessibilityElements as? [NSObject]) ?? []
+        let n = root.accessibilityElementCount()
+        if n > 0, n != NSNotFound { kids += (0..<n).compactMap { root.accessibilityElement(at: $0) as? NSObject } }
+        if let v = root as? UIView { kids += v.subviews }
+        return kids.flatMap { labels($0, depth + 1) }
+    }
+
+    private func spoken() throws -> (Bool) -> Void {
+        let sym = try XCTUnwrap(dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled"))
+        return unsafeBitCast(sym, to: (@convention(c) (Bool) -> Void).self)
+    }
+
+    func testTheScreenUsesTheNamesEverywhere() async throws {
+        let automation = try spoken()
+        automation(true)
+        defer { automation(false) }
+        for (picked, button) in [("api-2", "@API"), (nil, "Default: Web")] {
+            let window = try await named(picked: picked)
+            defer { window.isHidden = true }
+            let all = labels(window)
+            XCTAssertTrue(all.contains(button), "\(all)")
+            XCTAssertTrue(all.contains("Studio"), "the title: \(all)")
+            XCTAssertTrue(all.contains { $0.hasPrefix("Mac") && $0.contains("Studio") } || all.filter { $0 == "Studio" }.count > 1, "the choice of Macs: \(all)")
+            XCTAssertTrue(all.contains { $0.hasPrefix("Reaches a session on Studio ") }, "the header: \(all)")
+            XCTAssertTrue(all.contains { $0.contains("@API") && $0 != button } || all.filter { $0 == "@API" }.count > (picked == nil ? 0 : 1), "over the message: \(all)")
+            let targets = UIWindow(windowScene: try XCTUnwrap(window.windowScene))   // the menu's lines, outside the menu
+            targets.rootViewController = UIHostingController(rootView: VStack { ChannelTargets(model: shown, picked: .constant(picked)) })
+            targets.isHidden = false
+            defer { targets.isHidden = true }
+            try await settle { true }
+            let choices = labels(targets)
+            XCTAssertTrue(choices.contains("Default session (Web)"), "\(choices)")
+            XCTAssertTrue(choices.contains("API · idle"), "\(choices)")
+            XCTAssertEqual(choices.contains("Make API the default"), picked != nil, "\(choices)")
+            XCTAssertFalse(all.contains { $0.contains("api-2") || $0.contains("studio") }, "\(all)")
+        }
+    }
+
+    /// The open screen moves the line by itself and asks the server nothing for it.
+    func testTheOpenScreenMovesTheWaitingLine() async throws {
+        let automation = try spoken()
+        automation(true)
+        defer { automation(false) }
+        let window = try await named(lastPull: 1064, tick: .milliseconds(200))   // 64 s left
+        defer { window.isHidden = true }
+        let asked = stub.requests.count
+        let has = { (s: String) in self.labels(window).contains { $0.contains(s) } }
+        XCTAssertTrue(has("next in about 1 min"), "\(labels(window))")
+        for _ in 0..<80 where !has("next in under a minute") { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(has("next in under a minute"), "\(labels(window))")
+        XCTAssertEqual(stub.requests.count, asked)
+    }
+
+    /// One question to the server each time the Mac was due, only while a send has no receipt.
+    func testTheFeedIsAskedOnceAfterTheMacWasDue() async throws {
+        let m = model(), sent = env("m_1", 1, "down", "send", at: 1201, ["text": "ping"])
+        stub.on("/channel/macs", 200, #"{"server_now":1300,"macs":[{"mac_id":"\#(mac)","name":"studio","enabled":true,"last_pull":1200}]}"#)
+        stub.on("/channel/feed", 200, feed([sent], lastPull: 1200))
+        await m.open(macId: mac)
+        let at = try XCTUnwrap(m.state.serverNowAt), age = try XCTUnwrap(m.state.serverNow) - 1200
+        func asks(after s: Double) async -> Int { let n = stub.feeds.count; await m.refreshIfDue(at: at + (s - age)); return stub.feeds.count - n }
+        stub.offline = true
+        for (after, asked) in [(300.0, 0), (319, 0), (321, 1), (340, 0), (600, 0), (622, 1)] {
+            let n = await asks(after: after)
+            XCTAssertEqual(n, asked, "\(after) s after the Mac asked")
+        }
+        stub.offline = false
+        stub.answers = [:]
+        stub.on("/channel/feed", 200, feed([env("u_9", 9, "up", "receipt", at: 1300, ["for": "m_1", "status": "delivered"])], lastPull: 1200))
+        await m.refresh()
+        let after = await asks(after: 5000)
+        XCTAssertEqual(after, 0, "delivered: nothing to wait for")
+    }
+
+    /// A long title is cut; the field keeps a width to type in, inside the screen, also at the largest text.
+    func testALongTitleLeavesTheFieldItsPlace() async throws {
+        func field(_ v: UIView) -> UIView? { v is UITextView || v is UITextField ? v : v.subviews.lazy.compactMap(field).first }
+        for text in [UIContentSizeCategory.large, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge] {
+            let window = try await named(picked: "api-2", title: Self.long, text: text, size: CGSize(width: 320, height: 568))
+            defer { window.isHidden = true }
+            let f = try XCTUnwrap(field(window)), frame = f.convert(f.bounds, to: window)
+            XCTAssertGreaterThanOrEqual(frame.minX, 0, text.rawValue)
+            XCTAssertLessThanOrEqual(frame.maxX, 320 - 44, "the send button fits after it: \(text.rawValue)")
+            XCTAssertGreaterThanOrEqual(frame.width, text.isAccessibilityCategory ? 150 : 70, text.rawValue)
+        }
+    }
+
+    /// In the folder TEST_RUNNER_CHANNEL_SHOTS names, for a person to look at.
+    func testPictures() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["CHANNEL_SHOTS"] else { throw XCTSkip("no folder") }
+        for (name, picked, title, text) in [("picked", "api-2", "API", UIContentSizeCategory.large), ("default", nil, "API", .large), ("long", "api-2", Self.long, .large),
+                                            ("largest", "api-2", "API", .accessibilityExtraExtraExtraLarge), ("largest-long", "api-2", Self.long, .accessibilityExtraExtraExtraLarge)] {
+            let window = try await named(picked: picked, title: title, text: text, size: CGSize(width: 402, height: 874))
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+            try image.pngData()?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+            window.isHidden = true
+        }
     }
 
     // MARK: @name

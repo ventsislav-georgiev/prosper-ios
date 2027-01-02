@@ -61,9 +61,17 @@ struct ChannelSession: Equatable, Hashable {
     var state: String?
     var label: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? name }
 
+    /// #3751: how the screen names a session: its title in `list`, or the name itself when it has none there, is
+    /// not listed, or another listed session reads the same. What goes to the Mac is always the name.
+    static func label(of name: String, in list: [ChannelSession]) -> String {
+        guard let label = list.first(where: { $0.name == name })?.label,
+              !list.contains(where: { $0.name != name && $0.label == label }) else { return name }
+        return label
+    }
+
     /// One line in the picker menu and in the feed's list, which also marks the default.
-    func line(defaultName: String? = nil) -> String {
-        [label, state, name == defaultName ? "default" : nil].compactMap { $0 }.joined(separator: " · ")
+    func line(defaultName: String? = nil, in list: [ChannelSession]) -> String {
+        [Self.label(of: name, in: list), state, name == defaultName ? "default" : nil].compactMap { $0 }.joined(separator: " · ")
     }
 
     init(name: String, title: String? = nil, state: String? = nil) {
@@ -183,6 +191,8 @@ struct ChannelState: Codable, Equatable {
     var afterUp = 0
     var afterDown = 0
     var serverNow: Double?
+    /// #3750: this phone's clock when `serverNow` came, so the ages go on without asking the server again.
+    var serverNowAt: Date?
     var lastPull: Double?
     var messages: [ChannelEnvelope] = []
     var outbox: [ChannelOutboxItem] = []
@@ -192,9 +202,21 @@ struct ChannelState: Codable, Equatable {
     /// Adds a feed page: by id, cursors to the highest seq per direction, and an outbox
     /// entry the relay already holds (its answer was lost) leaves the outbox.
     mutating func merge(_ page: ChannelFeedPage) {
-        if let n = page.serverNow { serverNow = n }
+        if let n = page.serverNow { heard(n) }
         if let p = page.lastPull { lastPull = p }
         add(page.messages)
+    }
+
+    mutating func heard(_ now: Double, at: Date = Date()) {
+        serverNow = now
+        serverNowAt = at
+    }
+
+    /// The same state with the server's clock moved on to `date`.
+    func moved(to date: Date) -> ChannelState {
+        var s = self
+        if let n = serverNow, let at = serverNowAt { s.serverNow = n + max(0, date.timeIntervalSince(at)) }
+        return s
     }
 
     mutating func add(_ envelopes: [ChannelEnvelope]) {
@@ -318,6 +340,9 @@ struct ChannelClient {
 
 enum Channel {
     static let maxTextBytes = 8000
+    /// #3750: how often a quiet Mac asks the server, in seconds: ChannelClient.idleInterval in Prosper for Mac.
+    /// After traffic it asks every few seconds for 2 minutes, so a message may go sooner than the line says.
+    static let macChecksEvery = 300.0
 
     static func number(_ any: Any?) -> Double? {
         // JSON true/false arrive as NSNumber too, and `is Bool` matches 0 and 1: check the CF type.
@@ -386,10 +411,24 @@ enum Channel {
             : d.formatted(date: .abbreviated, time: .shortened)
     }
 
-    /// Failure row 1: when the Mac last pulled, against the server clock.
+    /// Failure row 1: when the Mac asks next, against the server clock (#3750); over a minute late it may be
+    /// asleep or offline, so then when it last pulled.
     static func waiting(lastPull: Double?, serverNow: Double?) -> String {
         guard let lastPull else { return "waiting for the Mac (it hasn't checked in yet)" }
-        return "waiting for the Mac (last checked in \(ago((serverNow ?? lastPull) - lastPull)))"
+        let age = max(0, (serverNow ?? lastPull) - lastPull), left = macChecksEvery - age
+        guard serverNow != nil, left >= -60 else { return "waiting for the Mac (last checked in \(ago(age)))" }
+        return "waiting for the Mac, which checks every \(Int(macChecksEvery / 60)) min: next in "
+            + (left < 60 ? "under a minute" : "about \(Int((left / 60).rounded())) min")
+    }
+
+    /// #3751: who gets the next message, on the picker's button.
+    static func target(picked: String?, defaultName: String?, in list: [ChannelSession]) -> String {
+        if let picked { return "@" + ChannelSession.label(of: picked, in: list) }
+        return defaultName.map { "Default: " + ChannelSession.label(of: $0, in: list) } ?? "Default"
+    }
+
+    static func defaultChoice(_ defaultName: String?, in list: [ChannelSession]) -> String {
+        "Default session" + (defaultName.map { " (\(ChannelSession.label(of: $0, in: list)))" } ?? "")
     }
 
     /// One send's line, from its newest receipt (a later receipt wins) and any reply to it.
@@ -460,11 +499,13 @@ enum ChannelRow: Identifiable, Equatable {
     static func rows(_ state: ChannelState) -> [ChannelRow] {
         let sendIds = Set(state.messages.filter { $0.dir == "down" }.map(\.id))
         let newestList = state.messages.lastIndex { $0.dir == "up" && $0.kind == "sessions" }
+        let known = sessions(state)
+        let label = { (name: String?) in name.map { ChannelSession.label(of: $0, in: known.sessions) } }
         var rows: [ChannelRow] = []
         for (i, e) in state.messages.enumerated() {
             switch e.content {
             case .send(let text, let session, _) where e.dir == "down":
-                rows.append(.send(id: e.id, text: text, session: session, status: Channel.status(for: e.id, in: state), queued: false))
+                rows.append(.send(id: e.id, text: text, session: label(session), status: Channel.status(for: e.id, in: state), queued: false))
             case .listRequest where e.dir == "down":
                 // The Mac answers with the list itself, no receipt.
                 rows.append(.send(id: e.id, text: "Asked for the session list", session: nil,
@@ -473,8 +514,8 @@ enum ChannelRow: Identifiable, Equatable {
                 rows.append(.reply(id: e.id, r, time: Channel.time(e.createdAt)))
             case .prompt(let p) where e.dir == "up":
                 rows.append(.prompt(id: e.id, p))
-            case .sessions(let defaultName, let list) where i == newestList:
-                rows.append(.sessions(id: e.id, defaultName: defaultName, list, time: Channel.time(e.createdAt)))
+            case .sessions(_, let list) where i == newestList:
+                rows.append(.sessions(id: e.id, defaultName: known.defaultName, list, time: Channel.time(e.createdAt)))
             case .receipt(let r) where e.dir == "up" && !(r.forId.map(sendIds.contains) ?? false):
                 rows.append(.note(id: e.id, "Receipt: \(r.status)" + (r.session.map { " (\($0.label))" } ?? "")))
             default: break
@@ -484,7 +525,7 @@ enum ChannelRow: Identifiable, Equatable {
             let content = ChannelContent(kind: item.kind, bodyJSON: item.bodyJSON)
             let status = item.failure.map { "not sent: \($0)" } ?? "not sent yet"
             if case .send(let text, let session, _) = content {
-                rows.append(.send(id: item.clientId, text: text, session: session, status: status, queued: true))
+                rows.append(.send(id: item.clientId, text: text, session: label(session), status: status, queued: true))
             } else {
                 rows.append(.send(id: item.clientId, text: "Asked for the session list", session: nil, status: status, queued: true))
             }
@@ -492,20 +533,22 @@ enum ChannelRow: Identifiable, Equatable {
         return rows
     }
 
-    /// The newest `sessions` list (latest wins), for the picker.
+    /// The newest `sessions` list (latest wins), for the picker. #3751: the Mac answers "Make … the default" with a
+    /// receipt and no new list, so a newer such receipt names the default; an empty name is a Mac with none.
     static func sessions(_ state: ChannelState) -> (defaultName: String?, sessions: [ChannelSession]) {
+        var chosen: String?, inline: [ChannelSession]?
         for e in state.messages.reversed() where e.dir == "up" {
             switch e.content {
-            case .sessions(let d, let list): return (d, list)
+            case .sessions(let d, let list):
+                return (chosen ?? d.flatMap { $0.isEmpty ? nil : $0 }, inline ?? list)
             case .receipt(let r) where r.status == "no_such_session" && !r.sessions.isEmpty:
-                for o in state.messages.reversed() where o.dir == "up" {
-                    if case .sessions(let d, _) = o.content { return (d, r.sessions) }
-                }
-                return (nil, r.sessions)
+                if inline == nil { inline = r.sessions }
+            case .receipt(let r) where r.status == "delivered" && r.via == "set_default":
+                if chosen == nil { chosen = r.session?.name }
             default: break
             }
         }
-        return (nil, [])
+        return (chosen, inline ?? [])
     }
 }
 
@@ -537,10 +580,15 @@ final class ChannelModel: ObservableObject {
         self.turnOn = turnOn
     }
 
+    private var dueAsked: Date?
     /// Why the last Mac-list fetch failed; nil after a good answer.
     @Published private(set) var macsFailure: ChannelMacsFailure?
 
-    var macName: String { macs.first { $0.id == macId }?.name ?? "Message a Session" }
+    var macName: String { macs.first { $0.id == macId }.map(name) ?? "Message a Session" }
+
+    /// #3751: the name the user gave that Mac, as in the sessions list; the server's only without one. `mac_id` is
+    /// the device id of the Mac's handshake, which MacNames is keyed by.
+    func name(_ mac: ChannelMac) -> String { MacNames.name(macId: mac.id, fallback: mac.name) }
 
     /// The header text while no Mac is selected.
     var emptyText: String {
@@ -551,6 +599,7 @@ final class ChannelModel: ObservableObject {
         }
     }
     var rows: [ChannelRow] { ChannelRow.rows(state) }
+    func rows(at date: Date) -> [ChannelRow] { ChannelRow.rows(state.moved(to: date)) }
 
     /// The channel screen opened (or a channel alert tapped for `macId`): the Macs, then the
     /// outbox in order, then the feed. Offline, the cached state and the queued sends stay.
@@ -564,7 +613,7 @@ final class ChannelModel: ObservableObject {
             macsFailure = nil
             macs = list.macs
             defaults.set(try? JSONEncoder().encode(list.macs), forKey: ChannelStore.macsKey)
-            if let n = list.serverNow { state.serverNow = n }
+            if let n = list.serverNow { state.heard(n) }
             // The alert's or the saved Mac (already selected above) while the account still has it.
             let pick = macId.flatMap { id in list.macs.contains { $0.id == id } ? id : nil }
                 ?? list.macs.first { $0.enabled }?.id ?? list.macs.first?.id
@@ -577,6 +626,7 @@ final class ChannelModel: ObservableObject {
         macId = id
         defaults.set(id, forKey: ChannelStore.selectedKey)
         state = ChannelStore.load(id, defaults: defaults)
+        dueAsked = nil
         if let p = macs.first(where: { $0.id == id })?.lastPull { state.lastPull = p }
         needsNotifications = false
     }
@@ -657,6 +707,20 @@ final class ChannelModel: ObservableObject {
             persist()
             if page.messages.count < Self.pageLimit || (state.afterUp, state.afterDown) == before { return }
         }
+    }
+
+    /// #3750: while a send waits for the Mac and the screen is open, the feed once after each time the Mac was due,
+    /// so the line doesn't call a Mac late that has asked: the server tells of a delivery, not of a pull.
+    func refreshIfDue(at date: Date = Date()) async {
+        let s = state.moved(to: date), answered = Set(s.messages.compactMap { e -> String? in
+            if case .receipt(let r) = e.content { return r.forId }
+            return nil
+        })
+        guard let now = s.serverNow, let pull = s.lastPull, now - pull >= Channel.macChecksEvery + 20,
+              dueAsked.map({ date.timeIntervalSince($0) >= Channel.macChecksEvery }) ?? true,
+              s.messages.contains(where: { $0.dir == "down" && $0.kind == "send" && !answered.contains($0.id) }) else { return }
+        dueAsked = date
+        await refresh()
     }
 
     /// "Turn on notifications", then the same sends again with the same client_ids.

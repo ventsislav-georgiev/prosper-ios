@@ -5,17 +5,20 @@ import SwiftUI
 struct ChannelScreen: View {
     let macId: String?
     @StateObject var model = ChannelModel()   // tests pass their own
+    var tick = Duration.seconds(15)           // the waiting line's pace (#3750)
     @ObservedObject private var live = LiveStatus.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var draft = ""
-    @State private var picked: String?   // nil: `@name ` in the text, else the Mac's default
+    @State var picked: String?   // nil: `@name ` in the text, else the Mac's default
+    @State private var now = Date()
 
     var body: some View {
         ScrollViewReader { proxy in
             List {
                 header
                 if model.needsNotifications { notificationsCard }
-                ForEach(model.rows) { row in
+                ForEach(model.rows(at: now)) { row in
                     rowView(row)
                         .swipeActions {
                             if case .send(let id, _, _, _, true) = row {
@@ -41,6 +44,13 @@ struct ChannelScreen: View {
             }
         }
         .task { await model.open(macId: macId) }
+        .task {
+            while !Task.isCancelled {
+                now = Date()
+                if scenePhase == .active { await model.refreshIfDue() }
+                try? await Task.sleep(for: tick)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await model.sync() } } }
         .onReceive(live.$channelPing.compactMap { $0 }) { ping in
             if ping.macId == model.macId { Task { await model.refresh() } }
@@ -52,7 +62,7 @@ struct ChannelScreen: View {
             if model.macs.count > 1 {
                 Picker("Mac", selection: Binding(get: { model.macId ?? "" },
                                                  set: { model.select($0); Task { await model.sync() } })) {
-                    ForEach(model.macs) { Text($0.name).tag($0.id) }
+                    ForEach(model.macs) { Text(model.name($0)).tag($0.id) }
                 }
             }
             if model.macId == nil {
@@ -80,7 +90,7 @@ struct ChannelScreen: View {
         switch row {
         case .send(_, let text, let session, let status, let queued):
             VStack(alignment: .trailing, spacing: 4) {
-                if let session { Text("@\(session)").font(.caption).foregroundStyle(.secondary) }
+                if let session { Text("@\(session)").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
                 Text(text).padding(10)
                     .background(Color.accentColor.opacity(queued ? 0.08 : 0.18), in: RoundedRectangle(cornerRadius: 14))
                 Text(status).font(.caption).foregroundStyle(queued ? .orange : .secondary)
@@ -117,7 +127,7 @@ struct ChannelScreen: View {
                 if sessions.isEmpty { Text("No sessions on this Mac.").font(.callout).padding(.top, 4) }
                 ForEach(sessions, id: \.name) { s in
                     Button { picked = s.name } label: {
-                        Text(s.line(defaultName: defaultName)).font(.callout).multilineTextAlignment(.leading)
+                        Text(s.line(defaultName: defaultName, in: sessions)).font(.callout).multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
@@ -132,42 +142,57 @@ struct ChannelScreen: View {
     private var composer: some View {
         let list = ChannelRow.sessions(model.state)
         let tooLong = draft.utf8.count > Channel.maxTextBytes
+        // The largest text leaves a name no room beside the field: then it goes above.
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
         return VStack(alignment: .leading, spacing: 6) {
             if tooLong { Text("This message is too long (8000 bytes at most).").font(.footnote).foregroundStyle(.red) }
-            HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button("Default session" + (list.defaultName.map { " (\($0))" } ?? "")) { picked = nil }
-                    ForEach(list.sessions, id: \.name) { s in
-                        Button(s.line()) { picked = s.name }
-                    }
-                    Divider()
-                    if let picked {
-                        Button("Make \(picked) the default") {
-                            Task { await model.send("Set as default", picked: picked, setDefault: true) }
-                        }
-                    }
-                    Button("Refresh session list") { Task { await model.requestList() } }
-                } label: {
-                    Label(picked.map { "@\($0)" } ?? "Default", systemImage: "person.crop.circle")
-                        .font(.callout).lineLimit(1)
+            layout {
+                Menu { ChannelTargets(model: model, picked: $picked) } label: {
+                    Label(Channel.target(picked: picked, defaultName: list.defaultName, in: list.sessions),
+                          systemImage: "person.crop.circle")
+                        .font(.callout).lineLimit(1).truncationMode(.middle)
                         .frame(minHeight: 36)
                 }
-                TextField("Message", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
-                Button {
-                    let text = draft
-                    draft = ""
-                    Task { await model.send(text, picked: picked) }
-                } label: { Image(systemName: "arrow.up.circle.fill").font(.title).frame(minHeight: 36) }
-                    .accessibilityLabel("Send")
-                    .disabled(tooLong || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("Message", text: $draft, axis: .vertical)
+                        .lineLimit(1...6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+                    Button {
+                        let text = draft
+                        draft = ""
+                        Task { await model.send(text, picked: picked) }
+                    } label: { Image(systemName: "arrow.up.circle.fill").font(.title).frame(minHeight: 36) }
+                        .accessibilityLabel("Send")
+                        .disabled(tooLong || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+/// The picker's menu: who gets the next message, and the Mac's default.
+struct ChannelTargets: View {
+    @ObservedObject var model: ChannelModel
+    @Binding var picked: String?
+
+    var body: some View {
+        let list = ChannelRow.sessions(model.state)
+        Button(Channel.defaultChoice(list.defaultName, in: list.sessions)) { picked = nil }
+        ForEach(list.sessions, id: \.name) { s in
+            Button(s.line(in: list.sessions)) { picked = s.name }
+        }
+        Divider()
+        if let picked {
+            Button("Make \(ChannelSession.label(of: picked, in: list.sessions)) the default") {
+                Task { await model.send("Set as default", picked: picked, setDefault: true) }
+            }
+        }
+        Button("Refresh session list") { Task { await model.requestList() } }
     }
 }
