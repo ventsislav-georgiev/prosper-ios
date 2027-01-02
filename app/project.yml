@@ -4,6 +4,8 @@ options:
   deploymentTarget:
     # FluidAudio (#2413) needs iOS 17.
     iOS: "17.0"
+  # #3696: fetches ONNX Runtime, pinned by checksum, into Frameworks/.
+  preGenCommand: ../scripts/onnxruntime.sh
 # Project-wide so the app and the keyboards always carry the same version: App Store
 # validation rejects an extension whose version drifts from its container.
 settings:
@@ -40,6 +42,10 @@ targets:
     dependencies:
       - package: SwiftTerm
       - package: FluidAudio
+      # #3696: the Bulgarian voice (VoiceEngine). A static library; the Mac app has no voice mode.
+      - framework: Frameworks/onnxruntime.xcframework
+        embed: false
+        platformFilter: iOS
       # Live Activities need a widget extension to draw them (Dynamic Island + Lock
       # Screen). Catalyst has no Live Activities, so the extension compiles to a stub
       # there (see Widgets/ProsperWidgets.swift), and is an iPhone-only dependency like
@@ -83,6 +89,7 @@ targets:
         # INFOPLIST_KEY_ (the `prosper` URL scheme the keyboard opens it by, background audio
         # to keep the mic ready) is in Sources/Info.plist, merged into the generated one.
         INFOPLIST_FILE: Sources/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Prosper-Bridging-Header.h
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "Prosper turns the mic on when you dictate with a Prosper mic key, in the keyboard or the terminal's bar, or talk to a session. After dictation it keeps the mic ready for the time you choose in Settings."
         INFOPLIST_KEY_NSCameraUsageDescription: "Prosper opens the camera when you tap the camera key, so you can paste a photo into the terminal, and to scan the pairing code on your Mac."
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Prosper turns what you dictate with a Prosper mic key, in the keyboard or the terminal's bar, or say to a session, into text."

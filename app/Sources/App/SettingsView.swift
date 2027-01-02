@@ -450,6 +450,13 @@ struct SettingsView: View {
             } footer: {
                 Text("Tests signing in on this device for a command on your Mac, and connecting through Tailscale only.")
             }
+
+            // #3696: how fast does this device make the Bulgarian voice?
+            Section {
+                NavigationLink("Voice Trial") { VoiceTrialView() }
+            } footer: {
+                Text("Tests a Bulgarian voice made on this device.")
+            }
             #endif
 
             if let error { Section { Text(error).foregroundStyle(.red).font(.callout) } }

@@ -8,6 +8,8 @@ DerivedData/
 
 # XcodeGen output (regenerated from project.yml)
 *.xcodeproj/
+# ONNX Runtime (fetched by scripts/onnxruntime.sh when xcodegen runs)
+app/Frameworks/
 
 # Old throwaway spike (not part of the product)
 /spike/

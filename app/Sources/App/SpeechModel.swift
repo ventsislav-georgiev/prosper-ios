@@ -478,7 +478,7 @@ final class SpeechModel: ObservableObject {
     }
 
     /// One file into a temporary file beside it, its progress polled, then `accept`ed.
-    private static func fetch(_ url: URL, _ file: File, to destination: URL, progress: @escaping @MainActor (Int64) -> Void) async throws {
+    static func fetch(_ url: URL, _ file: File, to destination: URL, progress: @escaping @MainActor (Int64) -> Void) async throws {
         let watch = TaskWatch()
         let poll = Task { @MainActor in
             while !Task.isCancelled {
