@@ -6,6 +6,7 @@ struct ChannelScreen: View {
     let macId: String?
     @StateObject var model = ChannelModel()   // tests pass their own
     var tick = Duration.seconds(15)           // the waiting line's pace (#3750)
+    @State private var opened = false         // the first answer is there or failed: until then the stored state is old
     @ObservedObject private var live = LiveStatus.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -43,11 +44,12 @@ struct ChannelScreen: View {
                     .accessibilityLabel("Retry and refresh")
             }
         }
-        .task { await model.open(macId: macId) }
+        .task { await model.open(macId: macId); opened = true }
         .task {
             while !Task.isCancelled {
                 now = Date()
-                if scenePhase == .active { await model.refreshIfDue() }
+                // Not scenePhase: this task keeps the one it was started with (#3750).
+                if opened, UIApplication.shared.applicationState == .active { await model.refreshIfDue() }
                 try? await Task.sleep(for: tick)
             }
         }

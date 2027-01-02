@@ -12,6 +12,7 @@ final class ChannelTests: XCTestCase {
         var requests: [URLRequest] = []
         var answers: [String: [(Data, Int)]] = [:]
         var offline = false
+        var slow: String?   // the path whose answer takes a while
 
         func on(_ path: String, _ code: Int, _ json: String) { answers[path, default: []].append((Data(json.utf8), code)) }
 
@@ -19,6 +20,7 @@ final class ChannelTests: XCTestCase {
             requests.append(req)
             if offline { throw URLError(.notConnectedToInternet) }
             let path = req.url!.path
+            if path == slow { try await Task.sleep(for: .milliseconds(400)) }
             guard var queue = answers[path], !queue.isEmpty else { return (Data("{}".utf8), 200) }
             let a = queue.removeFirst()
             answers[path] = queue.isEmpty ? [(a.0, a.1)] : queue   // the last answer repeats
@@ -968,6 +970,43 @@ final class ChannelTests: XCTestCase {
         await m.refresh()
         let after = await asks(after: 5000)
         XCTAssertEqual(after, 0, "delivered: nothing to wait for")
+    }
+
+    /// Opened again after a while: one question, not two, and the next when the Mac is due by the new answer.
+    func testAnOldStateIsNoReasonToAskTwice() async throws {
+        stub.on("/channel/macs", 200, macs(lastPull: 1040))
+        stub.on("/channel/feed", 200, feed([env("m_1", 1, "down", "send", at: 1201, ["text": "ping"])], lastPull: 1040))
+        await model().open(macId: mac)
+        var old = ChannelStore.load(mac, defaults: defaults)
+        old.serverNowAt = Date(timeIntervalSinceNow: -1000)
+        ChannelStore.save(old, macId: mac, defaults: defaults)
+        stub.requests = []
+        stub.slow = "/channel/macs"   // several ticks before the opening's own question
+        let m = model(), window = try shown(ChannelScreen(macId: mac, model: m, tick: .milliseconds(100)))
+        defer { window.isHidden = true }
+        try await settle { !stub.feeds.isEmpty }
+        XCTAssertEqual(stub.feeds.count, 1, "the opening's own")
+        await m.refreshIfDue(at: Date(timeIntervalSinceNow: 30))
+        XCTAssertEqual(stub.feeds.count, 1, "260 s and 30 s: not yet")
+        await m.refreshIfDue(at: Date(timeIntervalSinceNow: 61))
+        XCTAssertEqual(stub.feeds.count, 2, "due a minute after the opening")
+    }
+
+    /// A screen that a tap on an alert opened from the back: the task's scenePhase says so for ever.
+    func testAScreenOpenedFromTheBackAsksWhenTheMacWasDue() async throws {
+        stub.on("/channel/macs", 200, macs(lastPull: 981))
+        stub.on("/channel/feed", 200, feed([env("m_1", 1, "down", "send", at: 1201, ["text": "ping"])], lastPull: 981))
+        let m = model(), window = try shown(ChannelScreen(macId: mac, model: m, tick: .milliseconds(100)).environment(\.scenePhase, .background))
+        defer { window.isHidden = true }
+        try await settle { stub.feeds.count > 1 }
+        XCTAssertEqual(stub.feeds.count, 2, "at the opening, and once a second later, when the Mac was due")
+    }
+
+    private func shown(_ screen: some View) throws -> UIWindow {
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        window.rootViewController = UIHostingController(rootView: NavigationStack { screen })
+        window.isHidden = false
+        return window
     }
 
     /// A long title is cut; the field keeps a width to type in, inside the screen, also at the largest text.

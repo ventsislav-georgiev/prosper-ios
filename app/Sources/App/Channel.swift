@@ -609,7 +609,7 @@ final class ChannelModel: ObservableObject {
         self.turnOn = turnOn
     }
 
-    private var dueAsked: Date?
+    private var feedAsked: Date?   // for the selected Mac
     /// Why the last Mac-list fetch failed; nil after a good answer.
     @Published private(set) var macsFailure: ChannelMacsFailure?
 
@@ -655,7 +655,7 @@ final class ChannelModel: ObservableObject {
         macId = id
         defaults.set(id, forKey: ChannelStore.selectedKey)
         state = ChannelStore.load(id, defaults: defaults)
-        dueAsked = nil
+        feedAsked = nil
         if let p = macs.first(where: { $0.id == id })?.lastPull { state.lastPull = p }
         needsNotifications = false
     }
@@ -725,9 +725,10 @@ final class ChannelModel: ObservableObject {
     }
 
     /// The feed after both cursors, page by page.
-    func refresh() async {
+    func refresh(at date: Date = Date()) async {
         guard !loading, let macId, let client = client() else { return }
         loading = true
+        feedAsked = date
         defer { loading = false }
         for _ in 0..<Self.maxPages {
             guard let page = await client.feed(macId: macId, afterUp: state.afterUp, afterDown: state.afterDown,
@@ -741,17 +742,17 @@ final class ChannelModel: ObservableObject {
     }
 
     /// #3750: while a send waits for the Mac and the screen is open, the feed once after each time the Mac was due,
-    /// so the line doesn't call a Mac late that has asked: the server tells of a delivery, not of a pull.
+    /// so the line doesn't call a Mac late that has asked: the server tells of a delivery, not of a pull. Any
+    /// question since that time counts; a Mac that stays away is asked about again after five minutes.
     func refreshIfDue(at date: Date = Date()) async {
         let s = state.moved(to: date), answered = Set(s.messages.compactMap { e -> String? in
             if case .receipt(let r) = e.content { return r.forId }
             return nil
         })
-        guard let now = s.serverNow, let pull = s.lastPull, now - pull >= Channel.macChecksEvery + 20,
-              dueAsked.map({ date.timeIntervalSince($0) >= Channel.macChecksEvery }) ?? true,
+        guard let now = s.serverNow, let pull = s.lastPull, case let late = now - pull - Channel.macChecksEvery - 20, late >= 0,
+              feedAsked.map({ date.timeIntervalSince($0) > min(late, Channel.macChecksEvery) }) ?? true,
               s.messages.contains(where: { $0.dir == "down" && $0.kind == "send" && !answered.contains($0.id) }) else { return }
-        dueAsked = date
-        await refresh()
+        await refresh(at: date)
     }
 
     /// "Turn on notifications", then the same sends again with the same client_ids.
