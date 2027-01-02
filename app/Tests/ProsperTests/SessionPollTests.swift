@@ -121,7 +121,7 @@ final class SessionPollTests: XCTestCase {
                                       return ready()
                                   },
                                   apply: { run.v.applied.append($0) }, refused: { run.v.refused.append($0.localizedDescription) },
-                                  down: down, redial: redial, listed: { run.v.listed += 1 },
+                                  down: { down() ? .hostUnreachable("x") : nil }, redial: redial, listed: { run.v.listed += 1 },
                                   sleep: { wait in
                                       run.v.waits.append(wait)
                                       if run.v.waits.count >= stop { withUnsafeCurrentTask { $0?.cancel() } }
@@ -228,16 +228,97 @@ final class SessionPollTests: XCTestCase {
         XCTAssertEqual(r.applied, [])
     }
 
-    /// #3626: a wrong key and no secure answer are dialled again at once, which shows the card; no other failure is.
+    /// #3626: a wrong key is dialled again at once, which shows the card; no other failure is. #3714: nor a refused port.
     @MainActor
     func testOnlyAKeyErrorIsDialledAgainAtOnce() async {
-        for (error, dials) in [(.wrongKey("m"), 1), (.noSecureAnswer, 1), (.hostUnreachable("x"), 0), (.notTailscale(.ownOutside), 0),
+        for (error, dials) in [(.wrongKey("m"), 1), (.noSecureAnswer, 0), (.hostUnreachable("x"), 0), (.notTailscale(.ownOutside), 0),
                                (.notConnected, 0), (.server("no"), 0)] as [(TransportError, Int)] {
             let mac = ScriptedMac([.success([a]), .failure(error), .success([a])]), redials = Box(0)
             let r = await loop(mac, first: nil, shown: [a], redial: { redials.v += 1 }, stop: 2)
             XCTAssertEqual(redials.v, dials, "\(error)")
-            XCTAssertEqual(r.waits, [5, SessionPoll.failureBackoff], "\(error)")
+            XCTAssertEqual(r.waits, [5, RefusedPort.isRefused(error) ? RefusedPort.patience : SessionPoll.failureBackoff], "\(error)")
             XCTAssertEqual(r.refused, [], "\(error)")
+        }
+    }
+
+    // MARK: #3714: a refused port
+
+    /// An open list over one of the loops, from `start` to `end` by a clock of its own. `mac` is asked with each ask's
+    /// number (from 0) and gives its failure, nil for a list, which takes a second. A redial sets the card as refresh() does.
+    private enum Loop: CaseIterable { case live, saver, stream }
+    @MainActor
+    private func openList(_ loop: Loop, card: TransportError? = nil, from start: TimeInterval = 0, to end: TimeInterval,
+                          _ mac: @escaping (Int) -> TransportError?) async -> (asked: [TimeInterval], dialled: [TimeInterval], card: TransportError?) {
+        let clock = Box(start), card = Box(card), listedAt = Box<Date?>(nil), asked = Box([TimeInterval]()), dialled = Box([TimeInterval]())
+        func now() -> Date { Date(timeIntervalSince1970: clock.v) }
+        let t = AskedMac {
+            asked.v.append(clock.v)
+            let failure = mac(asked.v.count - 1)
+            if failure == nil { clock.v += 1 }
+            return failure
+        }
+        func redial() {
+            dialled.v.append(clock.v)
+            card.v = mac(asked.v.count + dialled.v.count)
+            if card.v == nil { listedAt.v = now() }
+        }
+        func sleep(_ wait: TimeInterval) {
+            clock.v += wait
+            if clock.v > end || asked.v.count + dialled.v.count > 200 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        await Task { @MainActor in
+            if loop == .stream {
+                _ = await SessionWatch.run(t, device: nil, down: { card.v }, redial: { redial() }, listedAt: { listedAt.v }, now: now,
+                                           sleep: { sleep($0) }, apply: { _ in listedAt.v = now() })
+            } else {
+                await SessionPoll.run(t, mode: loop == .live ? .live : .saver, first: nil, shown: { [] }, ready: { true },
+                                      apply: { _ in listedAt.v = now() }, refused: { _ in }, down: { card.v }, redial: { redial() },
+                                      listedAt: { listedAt.v }, now: now, sleep: { sleep($0) })
+            }
+        }.value
+        return (asked.v, dialled.v, card.v)
+    }
+
+    /// Quiet at first, asked again in between, and said once it is refused 10 s after the first time.
+    @MainActor
+    func testARefusedPortIsSaidOnceItLasts() async {
+        for loop in Loop.allCases {
+            let r = await openList(loop, to: 12) { _ in .noSecureAnswer }
+            XCTAssertEqual(r.asked, loop == .stream ? [0, 1, 3, 7, 10] : [0, 10], "\(loop): asked")
+            XCTAssertEqual(r.dialled, [10], "\(loop): said")
+            let back = await openList(loop, to: 9.5) { _ in .noSecureAnswer }
+            XCTAssertEqual(back.dialled, [], "\(loop): quiet")
+        }
+    }
+
+    /// A list, another failure and a return to the list each start the count anew.
+    @MainActor
+    func testARefusedPortIsCountedAnew() async {
+        for loop in Loop.allCases {
+            let listed = await openList(loop, to: 140) { $0 == 1 ? nil : .noSecureAnswer }
+            XCTAssertEqual(listed.dialled.first, loop == .stream ? 12 : 41, "\(loop): after a list")
+            let failed = await openList(loop, to: 60) { $0 == 1 ? .hostUnreachable("x") : .noSecureAnswer }
+            XCTAssertEqual(failed.dialled.first, loop == .stream ? 13 : 40, "\(loop): after another failure")
+            let left = await openList(loop, to: 5) { _ in .noSecureAnswer }
+            XCTAssertEqual(left.dialled, [], "\(loop)")
+            let returned = await openList(loop, from: 60, to: 72) { _ in .noSecureAnswer }
+            XCTAssertEqual(returned.dialled, [70], "\(loop): after a return")
+        }
+    }
+
+    /// Its card is asked about every 5 s for 2 minutes, then every 20 s; every other card every 20 s.
+    @MainActor
+    func testTheRefusedPortsCardGoesSoon() async {
+        for loop in Loop.allCases {
+            let r = await openList(loop, card: .noSecureAnswer, to: 165) { _ in .noSecureAnswer }
+            XCTAssertEqual(r.dialled, Array(stride(from: 5, through: 115, by: 5)) + [140, 160], "\(loop)")
+            XCTAssertEqual(r.asked, [], "\(loop)")
+            let back = await openList(loop, card: .noSecureAnswer, to: 6) { _ in nil }
+            XCTAssertNil(back.card, "\(loop): gone")
+            for other in [.wrongKey("m"), .hostUnreachable("x")] as [TransportError] {
+                let r = await openList(loop, card: other, to: 65) { _ in other }
+                XCTAssertEqual(r.dialled, [20, 40, 60], "\(loop): \(other)")
+            }
         }
     }
 
@@ -305,6 +386,27 @@ private final class ScriptedMac: SessionTransport {
         lists += 1
         if lists == cancelAt || lists > script.count { withUnsafeCurrentTask { $0?.cancel() } }
         return try script[min(lists, script.count) - 1].get()
+    }
+    func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }
+    func kill(name: String) async throws {}
+    func rename(name: String, alias: String?) async throws {}
+}
+
+/// #3714: each list and each stream asks `ask`: its failure, or nil for a list. A stream is refused right after its list.
+private final class AskedMac: SessionTransport {
+    let ask: () -> TransportError?
+    init(_ ask: @escaping () -> TransportError?) { self.ask = ask }
+    func listSessions() async throws -> [DchSession] {
+        if let e = ask() { throw e }
+        return []
+    }
+    func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
+        let e = ask()
+        return AsyncThrowingStream {
+            if e == nil { $0.yield(.list([])) }
+            $0.finish(throwing: e ?? .noSecureAnswer)
+        }
     }
     func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw TransportError.notConnected }
     func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw TransportError.notConnected }

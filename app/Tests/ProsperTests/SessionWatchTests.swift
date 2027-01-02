@@ -243,9 +243,9 @@ final class SessionWatchTests: XCTestCase {
         XCTAssertEqual(mac.requests.v.count, 2, "the cut one opened again, the clean close not")
     }
 
-    /// #3626: the stream, as the poll: a key error is dialled again at once, and the next stream goes where that led.
+    /// #3626: the stream, as the poll: a wrong key is dialled again at once, and the next stream goes where that led.
     func testOnlyAKeyErrorIsDialledAgainAtOnce() async throws {
-        for (error, dials) in [(.wrongKey("m"), true), (.noSecureAnswer, true), (.hostUnreachable("x"), false), (.notConnected, false)] as [(TransportError, Bool)] {
+        for (error, dials) in [(.wrongKey("m"), true), (.noSecureAnswer, false), (.hostUnreachable("x"), false), (.notConnected, false)] as [(TransportError, Bool)] {
             let old = ShutMac(error), new = ShutMac(.hostUnreachable("x")), mac = Box(old), redials = Box(0)
             let task = Task { await SessionWatch.run(mac.v, device: nil, redial: { redials.v += 1; mac.v = new }) { _ in } }
             try await waitUntil("opened again") { old.opens + new.opens >= 2 }
@@ -264,7 +264,7 @@ final class SessionWatchTests: XCTestCase {
         let mac = ShutMac(.hostUnreachable("x")), down = Box(true), dials = Box<[Date]>([]), start = Date(), opened = Box<Date?>(nil)
         mac.onOpen = { if opened.v == nil { opened.v = Date() } }
         let task = Task {
-            await SessionWatch.run(mac, device: nil, down: { down.v }, redial: {
+            await SessionWatch.run(mac, device: nil, down: { down.v ? .hostUnreachable("x") : nil }, redial: {
                 XCTAssertEqual(mac.opens, 0, "no stream while down")
                 dials.v.append(Date())
                 if dials.v.count == 3 { down.v = false }

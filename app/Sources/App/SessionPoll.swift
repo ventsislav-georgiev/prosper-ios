@@ -67,16 +67,19 @@ enum SessionPoll {
     /// by `now`: one that lands in a wait (a refresh) pushes the next poll a full wait after it.
     /// #1034: while `down` (Can't reach) a poll is `redial` instead, at most once a failure backoff.
     /// #3626: so is a poll that found a wrong key or no secure answer: that one says so, every other failure is quiet.
+    /// #3714: a refused port by `RefusedPort`'s rule.
     /// `t` is read at each list: a redial may have found the Mac at another address.
     @MainActor
     static func run(_ t: @autoclosure () -> SessionTransport, mode: UpdateMode, first: TimeInterval?, shown: () -> [DchSession],
                     ready: () -> Bool, apply: ([DchSession]) -> Void, refused: (TransportError) -> Void,
-                    down: () -> Bool = { false }, redial: () async -> Void = {},
+                    down: () -> TransportError? = { nil }, redial: () async -> Void = {},
                     listed: () async -> Void = {}, listedAt: () -> Date? = { nil }, now: () -> Date = Date.init,
                     sleep: (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) async {
         var wait = first
         var last: [DchSession]? = nil   // #774: read `shown` at the first poll, after refresh()
+        var port = RefusedPort()
         while !Task.isCancelled {
+            if let gap = port.gap(down(), now: now()) { wait = gap }
             if let wait {
                 var from = now()
                 await sleep(wait)
@@ -93,19 +96,21 @@ enum SessionPoll {
                 wait = next(after: wait, changed: false, mode: mode)
                 continue
             }
-            if down() {
+            if let card = down() {
                 // #1034: an unreachable Mac is dialled again, never sooner than the backoff.
-                guard let w = wait, w >= failureBackoff else { wait = failed(after: wait); continue }
+                guard let w = wait, w >= port.gap(card, now: now()) ?? failureBackoff else { wait = failed(after: wait); continue }
                 await redial()
-                wait = down() ? failed(after: w) : fastest(mode)
+                wait = down() == nil ? fastest(mode) : failed(after: w)
                 continue
             }
             let list: [DchSession]
             do { list = try await t().listSessions() } catch {
                 // #827: refused: its message on the error line, which holds the poll until a refresh.
                 if let e = error as? TransportError, e.isRefusal, !Task.isCancelled { refused(e) }
-                wait = failed(after: wait)
-                if TransportError.keyCard(error, host: "") != nil { await redial() }
+                var w = failed(after: wait)
+                let redials = port.redials(error, wait: &w, listedAt: listedAt(), now: now())
+                wait = w
+                if redials { await redial() }
                 continue
             }
             guard !Task.isCancelled else { return }   // cancelled mid-list: not applied
@@ -114,6 +119,43 @@ enum SessionPoll {
             apply(list)
             await listed()
         }
+    }
+}
+
+/// #3714: the one rule of the poll and the stream for a Mac whose port is refused (`noSecureAnswer`): Prosper restarting
+/// there refuses for some seconds, so an open list says it only once it lasts. A value of each run: a return counts anew.
+struct RefusedPort {
+    /// How long it is quiet, from the first refusal in a row. Settable for tests, as the two below.
+    static var patience: TimeInterval = 10
+    /// With its card up the Mac is dialled again this often, for `retryFor`, then every failure backoff.
+    static var retry: TimeInterval = 5
+    static var retryFor: TimeInterval = 120
+
+    private var since: Date?, cardSince: Date?
+
+    static func isRefused(_ e: Error?) -> Bool {
+        if case TransportError.noSecureAnswer? = e { return true }
+        return false
+    }
+
+    /// Whether a list or a stream that failed is dialled again at once, which shows the card: a wrong key always, a
+    /// refused port after `patience`, until when `wait` is cut so that the Mac is asked again by then. A list since the
+    /// first refusal (`listedAt`) or another failure starts the count anew.
+    mutating func redials(_ error: Error, wait: inout TimeInterval, listedAt: Date?, now: Date) -> Bool {
+        guard Self.isRefused(error) else { since = nil; return TransportError.keyCard(error, host: "") != nil }
+        if let first = since, let at = listedAt, at > first { since = nil }
+        let first = since ?? now, left = Self.patience - now.timeIntervalSince(first)
+        since = first
+        if left > 0 { wait = min(wait, left) }
+        return left <= 0
+    }
+
+    /// The wait between two dials while the refused port's card is up; nil for no card and every other one.
+    mutating func gap(_ card: TransportError?, now: Date) -> TimeInterval? {
+        guard Self.isRefused(card) else { cardSince = nil; return nil }
+        let up = cardSince ?? now
+        cardSince = up
+        return now.timeIntervalSince(up) < Self.retryFor ? Self.retry : SessionPoll.failureBackoff
     }
 }
 
@@ -135,20 +177,25 @@ enum SessionWatch {
     /// Applies each list, adopts each sidekick pattern, and reopens a dead stream (silence, a
     /// dropped socket, an unreachable Mac) with backoff, never while `ready` is false. True when
     /// the Mac refused it (error 0x13) or closed it cleanly: the caller polls. False once cancelled.
-    /// #3626: `t`, `down` and `redial` as the poll's.
+    /// #3626: `t`, `down` and `redial` as the poll's. #3714: so are `listedAt`, `now` and `sleep`.
     static func run(_ t: @autoclosure () -> SessionTransport, device: String?, ready: () -> Bool = { true },
-                    down: () -> Bool = { false }, redial: () async -> Void = {},
+                    down: () -> TransportError? = { nil }, redial: () async -> Void = {},
+                    listedAt: () -> Date? = { nil }, now: () -> Date = Date.init,
+                    sleep: (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
                     apply: ([DchSession]) -> Void) async -> Bool {
         var wait: TimeInterval = 0
+        var port = RefusedPort()
         while !Task.isCancelled {
-            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            if let gap = port.gap(down(), now: now()) { wait = gap }
+            if wait > 0 { await sleep(wait) }
             guard !Task.isCancelled else { return false }
             let backoff = min(max(wait * 2, reopen), SessionPoll.failureBackoff)
             guard ready() else { wait = backoff; continue }
-            if down() {
-                guard wait >= SessionPoll.failureBackoff else { wait = SessionPoll.failureBackoff; continue }
+            if let card = down() {
+                let least = port.gap(card, now: now()) ?? SessionPoll.failureBackoff
+                guard wait >= least else { wait = least; continue }
                 await redial()
-                if !down() { wait = 0 }
+                wait = down() == nil ? 0 : SessionPoll.failureBackoff
                 continue
             }
             var heard = false
@@ -169,7 +216,7 @@ enum SessionWatch {
                 return true   // #827: the poll takes over, shows it and waits for a refresh
             } catch {
                 wait = heard ? reopen : backoff
-                if TransportError.keyCard(error, host: "") != nil { await redial() }
+                if port.redials(error, wait: &wait, listedAt: listedAt(), now: now()) { await redial() }
             }
         }
         return false

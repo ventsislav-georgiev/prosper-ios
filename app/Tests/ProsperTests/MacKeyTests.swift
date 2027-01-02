@@ -829,6 +829,78 @@ final class MacKeyTests: XCTestCase {
         }
     }
 
+    /// #3714: Prosper off on the Mac while the list is open: the card waits, and goes soon after Prosper is back. Refresh
+    /// says it at once, and its card goes as soon.
+    func testAnOpenListWaitsForAMacThatRestarts() async throws {
+        let times = (RefusedPort.patience, RefusedPort.retry)
+        defer { (RefusedPort.patience, RefusedPort.retry) = times }
+        RefusedPort.retry = 0.3
+        let key = try FakeKey(), title = "did not answer securely"
+        for ops in [#"["watch"]"#, "[]"] {
+            RefusedPort.patience = 1.5
+            let plain = try await port(), secure = try await port(key.options())
+            secure.info.v = #"{"device_id":"d1","server":"dch","ops":\#(ops)}"#
+            // In front of the Mac's port: with Prosper off no TLS answers there, which reads as the closed port does.
+            let off = Box<Date?>(nil), refused = Box<Date?>(nil), pairs = Box<[NWConnection]>([])
+            let front = try await port(raw: { phone in
+                guard off.v == nil else {
+                    if refused.v == nil { refused.v = Date() }
+                    return phone.send(content: Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8), completion: .idempotent)
+                }
+                let mac = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: secure.number)!, using: .tcp)
+                func pipe(_ a: NWConnection, _ b: NWConnection) {
+                    a.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, err in
+                        if let d { b.send(content: d, completion: .idempotent) }
+                        if done || err != nil { a.cancel(); b.cancel() } else { pipe(a, b) }
+                    }
+                }
+                mac.start(queue: .main)
+                pipe(phone, mac)
+                pipe(mac, phone)
+                pairs.v += [phone, mac]
+            })
+            func turn(off now: Bool) {
+                (off.v, refused.v) = (now ? Date() : nil, nil)
+                pairs.v.forEach { $0.forceCancel() }   // a reset: after a clean close the stream gives way to the poll
+                pairs.v = []
+            }
+            store.machines = [Machine(id: id, name: "Studio", addresses: [], keys: MacKeys(key: MacKey(hash: key.hash, state: .seen)))]
+            let window = try openList(transport(plain.number, front.number), Away())
+            SessionPoll.failureBackoff = 20
+            func card() -> Bool { labels(window).contains { $0.contains(title) } }
+            try await until("\(ops): open") { secure.types.contains(ops == "[]" ? 0x08 : 0x2e) }
+            try await Task.sleep(nanoseconds: 300_000_000)
+
+            // Refused once, then Refresh lists before the loop asks again: the count starts anew.
+            turn(off: true)
+            try await until("\(ops): refused", 12) { refused.v != nil }
+            turn(off: false)
+            func asked(_ type: UInt8) -> Int { secure.types.filter { $0 == type }.count }
+            let lists = asked(0x03), hellos = asked(0x08)
+            XCTAssertEqual(button("Refresh", window)?.accessibilityActivate(), true, ops)
+            try await until("\(ops): listed") { asked(0x03) > lists && asked(0x08) > hellos }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertFalse(card(), "\(ops): a restart is not said")
+
+            turn(off: true)
+            try await until("\(ops): the card", 12) { card() }
+            XCTAssertGreaterThan(Date().timeIntervalSince(try XCTUnwrap(refused.v)), 1.4, "\(ops): not before")
+            turn(off: false)
+            try await until("\(ops): the card goes", 3) { !card() }
+
+            RefusedPort.patience = 600
+            try await Task.sleep(nanoseconds: 300_000_000)
+            turn(off: true)
+            XCTAssertEqual(button("Refresh", window)?.accessibilityActivate(), true, ops)
+            try await until("\(ops): said at once", 3) { card() }
+            turn(off: false)
+            try await until("\(ops): that card goes", 3) { !card() }
+            XCTAssertEqual(plain.accepted.v, 0, ops)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+    }
+
     /// Forgotten on another page: each return to the list asks once, until the key is there.
     func testComingBackAfterForgetAsksOnce() async throws {
         let key = try FakeKey(), plain = try await port(), secure = try await port(key.options()), away = Away()

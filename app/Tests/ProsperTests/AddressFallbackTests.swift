@@ -566,7 +566,7 @@ final class TailnetRuleTests: XCTestCase {
         guard case .notTailscale(.ownOutside)? = down.v else { return XCTFail("\(String(describing: down.v))") }
         await Task { @MainActor in
             await SessionPoll.run(DownMac(error: .notConnected), mode: .live, first: SessionPoll.failureBackoff, shown: { [] }, ready: { true },
-                                  apply: { _ in }, refused: { XCTFail("\($0)") }, down: { down.v != nil }, redial: refresh, sleep: { wait in
+                                  apply: { _ in }, refused: { XCTFail("\($0)") }, down: { down.v }, redial: refresh, sleep: { wait in
                 waits.v.append(wait)
                 if waits.v.count == 2 { list.v = Self.on }
                 if down.v == nil || waits.v.count > 5 { withUnsafeCurrentTask { $0?.cancel() } }

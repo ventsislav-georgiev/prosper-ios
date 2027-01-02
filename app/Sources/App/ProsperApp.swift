@@ -839,7 +839,8 @@ struct SessionListView: View {
     private func watchStates() async {
         let refused = await SessionWatch.run(transport, device: SessionWatch.device,
                                              ready: { error == nil && !loading },
-                                             down: { unreachable != nil }, redial: { await refresh() }, apply: show)
+                                             down: { unreachable }, redial: { await refresh() },
+                                             listedAt: { listedAt }, apply: show)
         guard refused, !Task.isCancelled else { return }
         watchRetry = Date().addingTimeInterval(SessionWatch.retry)
         ops.remove(.watch)
@@ -874,7 +875,7 @@ struct SessionListView: View {
                               first: SessionPoll.first(connected: connected, listedAt: listedAt, mode: mode),
                               shown: { sessions }, ready: { error == nil && !loading },
                               apply: show, refused: { error = $0.localizedDescription },
-                              down: { unreachable != nil }, redial: { await refresh() }, listed: {
+                              down: { unreachable }, redial: { await refresh() }, listed: {
             if mode == .live, let due = watchRetry, Date() >= due { await recheckWatch() }
         }, listedAt: { listedAt })
     }
@@ -950,6 +951,8 @@ struct SessionListView: View {
             // Down on a real machine → the poll dials again, under the Wake card where waking can
             // help; other errors (protocol/rejected) are plain text and hold until a refresh.
             if e.isDown, machine != nil {
+                // #3714: Refresh can bring this card in the middle of a long wait: the next dial counts from the card.
+                if RefusedPort.isRefused(e), !RefusedPort.isRefused(unreachable) { pollRound += 1 }
                 unreachable = e
                 error = nil
             } else {
