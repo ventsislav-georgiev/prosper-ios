@@ -75,6 +75,7 @@ import WebKit
         guard let listener else { return }
         let view = webView, background = background
         Task { @MainActor in
+            _ = background.hold {}   // #3703: in front no time was held, and the app can go to the back right now
             listener.refuse()
             if let view { Self.empty(view) }
             let before = Self.ending
@@ -137,18 +138,24 @@ import WebKit
     private func show(_ mine: Int) async {
         func check() throws { if mine != turn { throw CancellationError() } }
         do {
-            await Self.ending?.value
-            try check()
-            if let kept = Self.kept {
-                // #3695: the page thrown away may still send. As an end, so that an opening that comes meanwhile waits for it too.
-                Self.kept = nil
-                let before = Self.ending
-                Self.ending = Task { await before?.value; await kept.quiet(); await kept.close() }
-                await Self.ending?.value
-            }
-            let known = address, first: PageAddress
-            if let known { first = known } else { first = try await ask() }
-            try check()
+            let known = address
+            var asked = known, last: Task<Void, Never>?
+            // #3703: until nothing is left to wait for: the end of another page can begin during each await here, and it may have the same port.
+            repeat {
+                last = Self.ending
+                await last?.value
+                try check()
+                if let kept = Self.kept {
+                    // #3695: the page thrown away may still send. As an end, so that an opening that comes meanwhile waits for it too.
+                    Self.kept = nil
+                    let before = Self.ending
+                    Self.ending = Task { await before?.value; await kept.quiet(); await kept.close() }
+                } else if asked == nil {
+                    asked = try await ask()
+                    try check()
+                }
+            } while Self.ending != last || Self.kept != nil
+            let first = asked!
             let cookie = PageGate.newCookie(), transport = transport
             let listener = try PageListener(first, block: block.id, session: session, cookie: cookie, time: time) { try await transport.link().conn }
             listener.onLost = { [weak self, unowned listener] in self?.lost(listener) }
@@ -242,7 +249,7 @@ import WebKit
             // Much too late: the phone slept, and the port may have been that of another app meanwhile.
             if time.now() < until + .seconds(1) { return begin(then) }
             throwAway(then)
-            background.release()
+            releaseWhenQuiet()
         }, until)
     }
 
@@ -273,6 +280,7 @@ import WebKit
         guard isGone, webView != nil else {
             Self.kept = listener
             if webView != nil { discard() }
+            await listener.quiet()   // #3703: the page is only asked to go, and `begin` gives the time back after this
             return
         }
         webView = nil
@@ -334,6 +342,13 @@ import WebKit
         self.listener = nil
     }
 
+    /// #3703: after `throwAway` the page is only asked to go. iOS can take the port of an app it stops, so its time is held until nobody came
+    /// for a while. As an end: the next opening waits for it, so it never gives back the time of a later `leave`.
+    private func releaseWhenQuiet() {
+        let before = Self.ending, kept = Self.kept, background = background
+        Self.ending = Task { await before?.value; await kept?.quiet(); background.release() }
+    }
+
     private func timeIsOver(_ then: State) {
         if let leaving { cutShort(leaving) } else if webView != nil { throwAway(then) }
     }
@@ -344,8 +359,9 @@ import WebKit
         guard one === listener, state == .opening || state == .shown else { return }
         if !isAway { trouble = .portLost }
         let now = isAway ? State.away : .failed
-        if state == .opening { drop(now) } else { throwAway(now) }
-        background.release()
+        if state == .opening { return drop(now) }   // no time is held while it opens
+        throwAway(now)
+        releaseWhenQuiet()
     }
 
     // MARK: Links

@@ -99,6 +99,24 @@ import XCTest
         try await Task.sleep(nanoseconds: 50_000_000)
     }
 
+    /// #3703: while somebody still comes to the port the time is held; then it is given back, once.
+    private func heldUntilQuiet(_ then: @escaping () -> Void = {}) async throws {
+        var times = 0
+        released = { times += 1; then() }
+        defer { released = {} }
+        for _ in 0..<4 {
+            XCTAssertTrue(isHeld, "the time went back before the quiet")
+            let c = PageClient(port)
+            c.send("GET / HTTP/1.1\r\n\r\n")
+            try await until("its end") { c.end != nil }
+            XCTAssertEqual(c.got.count, 0)
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertTrue(isHeld, "the time went back before the quiet")
+        try await until("the time given back") { !isHeld }
+        XCTAssertEqual(times, 1)
+    }
+
     /// Whether the port is held by anybody.
     private var isTaken: Bool { !PageSocket(port).isBound }
     private var cookies: [String] { get async { await page.webView?.configuration.websiteDataStore.httpCookieStore.allCookies().map { "\($0.domain) \($0.value)" } ?? [] } }
@@ -482,13 +500,16 @@ import XCTest
         let view = try await shown(), store = view.configuration.websiteDataStore
         view.evaluateJavaScript("while (true) {}", completionHandler: nil)
         try await Task.sleep(nanoseconds: 200_000_000)
-        given = nil
+        given = MacPage.needed   // so it ends at once
         page.leave()
         try await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertTrue(page.webView === view)
         clock.advance(MacPage.blankTime + 0.1)
         try await until("thrown away") { page.webView == nil }
         XCTAssertNil(view.superview)
+        try await heldUntilQuiet()
+        over?()   // the system's last word, too late: nothing more to do
+        XCTAssertEqual(page.state, .away)
         try await Task.sleep(nanoseconds: 800_000_000)
         XCTAssertTrue(isTaken)
         let c = PageClient(port)
@@ -556,6 +577,56 @@ import XCTest
         XCTAssertEqual(page.state, .shown, "\(String(describing: page.trouble))")
     }
 
+    /// #3703: an opening given up before it began leaves the old port to the next one.
+    func testAnOpeningGivenUpDoesNotTakeTheOldPort() async throws {
+        try await shown()
+        page.leave()
+        clock.jump(600)
+        page.comeBack()
+        page.close()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNotNil(MacPage.kept)
+        try await shown()
+    }
+
+    /// #3703: while an opening waits for the end of one page, that of another with its own port begins.
+    func testAnOpeningWaitsForAnEndThatBeganWhileItWaited() async throws {
+        let other = PageSocket.free(), first = make(), last = make()
+        (mac.page.v, mac.address.v) = (other, "http://127.0.0.1:\(other)/p")
+        try await shown(first)
+        (mac.page.v, mac.address.v) = (port, "http://127.0.0.1:\(port)/p")
+        try await shown()
+        first.close()
+        last.open()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        page.close()
+        try await until("the page") { last.webView?.url?.path == "/p" || last.state == .failed }
+        XCTAssertEqual(last.state, .shown, "\(String(describing: last.trouble))")
+        last.close()
+        try await until("closed") { last.webView == nil && !isTaken }
+    }
+
+    /// #3703: the same while the Mac is asked for the address; also when the other page is thrown away, with no end of its own.
+    func testAnOpeningWaitsForAnEndThatBeganWhileItAsked() async throws {
+        for isThrown in [false, true] {
+            try await shown()
+            let last = make()
+            var isFirst = true
+            mac.heard.v = { [unowned self] o in
+                guard isFirst, o["do"] as? String == "open" else { return }
+                isFirst = false
+                if isThrown { page.leave(); over?() } else { page.close() }
+            }
+            last.open()
+            try await until("the page") { last.webView?.url?.path == "/p" || last.state == .failed }
+            XCTAssertFalse(isFirst)
+            XCTAssertEqual(last.state, .shown, "\(isThrown) \(String(describing: last.trouble))")
+            last.close()
+            try await until("closed") { last.webView == nil && !isTaken }
+            page.close()
+        }
+    }
+
     /// L3: the system took the port, in front and at the back.
     func testALostPortThrowsThePageAway() async throws {
         for isAway in [false, true] {
@@ -564,10 +635,14 @@ import XCTest
             page.listener!.changed(.failed(.posix(.ECONNABORTED)), 1)
             XCTAssertNil(page.webView)
             XCTAssertNil(view.superview)
-            XCTAssertFalse(isHeld)
+            XCTAssertEqual(isHeld, isAway)
             XCTAssertEqual(page.state, isAway ? .away : .failed)
             if isAway {
+                // #3703: back at once. The opening waits, or the time of a later `leave` could be the one given back.
                 page.comeBack()
+                var hasWaited: [Bool] = []
+                try await heldUntilQuiet { hasWaited.append(MacPage.kept != nil) }
+                XCTAssertEqual(hasWaited, [true], "the opening went on before the time was given back")
                 try await until("the page") { page.webView?.url?.path == "/p" }
             } else if case .portLost? = page.trouble {} else { XCTFail("\(String(describing: page.trouble))") }
         }
@@ -583,7 +658,7 @@ import XCTest
         try await until("thrown away") { page.webView == nil }
         XCTAssertNil(view.superview)
         XCTAssertEqual(page.state, .away)
-        XCTAssertFalse(isHeld)
+        try await heldUntilQuiet()
         try await Task.sleep(nanoseconds: 1_200_000_000)
         XCTAssertTrue(isTaken)
         XCTAssertFalse(site.paths.contains("/save"))
@@ -616,30 +691,35 @@ import XCTest
     func testAPageThatIsForgottenEndsTheSameWay() async throws {
         html(Self.polls)
         for path in ["/wait", "/keep"] { site.answers.v[path] = { _, _ in } }
-        var p: MacPage? = make()
-        weak var old = p
-        let view = try await shown(p), taker = PageSocket(port, host: "*", reuse: true)
-        XCTAssertTrue(taker.isBound)
-        p?.leave()
-        XCTAssertTrue(isHeld)
-        var wasFree: [Bool] = []
-        released = { [port] in wasFree.append(PageSocket(port, host: "::1").isBound) }
-        p = nil
-        try await until("let go") { old == nil && view.superview == nil }
-        for _ in 0..<4 {
-            let c = PageClient(port, v6: true)
-            c.send("GET / HTTP/1.1\r\n\r\n")
-            try await until("its end") { c.end != nil }
-            XCTAssertEqual(c.got.count, 0)
-            try await Task.sleep(nanoseconds: 200_000_000)
-            XCTAssertTrue(isHeld, "the time went back before the quiet")
-            XCTAssertFalse(PageSocket(port, host: "::1").isBound)
+        for isLeft in [true, false] {
+            var p: MacPage? = make()
+            weak var old = p
+            let view = try await shown(p), taker = PageSocket(port, host: "*", reuse: true)
+            XCTAssertTrue(taker.isBound)
+            // #3703: in front no time is held yet, and the app can go to the back right then.
+            if isLeft { p?.leave() }
+            XCTAssertEqual(isHeld, isLeft)
+            var wasFree: [Bool] = []
+            released = { [port] in wasFree.append(PageSocket(port, host: "::1").isBound) }
+            p = nil
+            try await until("let go") { old == nil && view.superview == nil }
+            for _ in 0..<4 {
+                let c = PageClient(port, v6: true)
+                c.send("GET / HTTP/1.1\r\n\r\n")
+                try await until("its end") { c.end != nil }
+                XCTAssertEqual(c.got.count, 0)
+                try await Task.sleep(nanoseconds: 200_000_000)
+                XCTAssertTrue(isHeld, "the time went back before the quiet")
+                XCTAssertFalse(PageSocket(port, host: "::1").isBound)
+            }
+            try await until("the port closed") { PageSocket(self.port, host: "::1").isBound }
+            try await until("the time given back") { !isHeld }
+            XCTAssertEqual(wasFree, [true], "the time went back before the port was closed")
+            XCTAssertEqual(view.url?.absoluteString, "about:blank")
+            XCTAssertEqual(taker.taken(), 0)
+            taker.close()
+            released = {}
         }
-        try await until("the port closed") { PageSocket(self.port, host: "::1").isBound }
-        try await until("the time given back") { !isHeld }
-        XCTAssertEqual(wasFree, [true], "the time went back before the port was closed")
-        XCTAssertEqual(view.url?.absoluteString, "about:blank")
-        XCTAssertEqual(taker.taken(), 0)
     }
 
     func testAMovedPageDoesNotComeBackByItself() async throws {
