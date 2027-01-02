@@ -1,5 +1,8 @@
 import XCTest
 @testable import Prosper
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
+import ActivityKit
+#endif
 
 /// Live status by push (contract v1): the content-state the Worker pushes, the token
 /// requests the phone sends it, the install id, and where a tapped alert lands.
@@ -233,6 +236,26 @@ final class LiveStatusTests: XCTestCase {
         XCTAssertEqual(rec.body(1), ["device_id": "dev-12345678", "kind": "la_update", "activity_id": "act-1"])
     }
 
+    /// #3738: "why" as given, and only for one card's DELETE; without a reason the body is as before.
+    func testDeleteSaysWhyOnlyForOneCard() async {
+        let rec = Recorder()
+        let c = client(rec)
+        await c.delete(.laUpdate, activityId: "act-1", why: .ended)
+        await c.delete(.laUpdate, activityId: "act-1", why: .dismissed)
+        await c.delete(.laUpdate, activityId: "act-1")
+        await c.delete(.laUpdate, why: .ended)
+        await c.delete(.alert, activityId: "act-1", why: .ended)
+        await c.delete(activityId: "act-1", why: .ended)
+        let card = ["device_id": "dev-12345678", "kind": "la_update", "activity_id": "act-1"]
+        XCTAssertEqual(rec.body(0), card.merging(["why": "ended"]) { $1 })
+        XCTAssertEqual(rec.body(1), card.merging(["why": "dismissed"]) { $1 })
+        XCTAssertEqual(String(decoding: rec.requests[2].httpBody ?? Data(), as: UTF8.self),
+                       #"{"activity_id":"act-1","device_id":"dev-12345678","kind":"la_update"}"#, "no reason: byte for byte as before")
+        XCTAssertNil(rec.body(3)["why"], "no activity id")
+        XCTAssertNil(rec.body(4)["why"], "another kind")
+        XCTAssertNil(rec.body(5)["why"], "no kind")
+    }
+
     /// Sign-out waits on the DELETE, so a dead connection must give up in seconds.
     func testRequestsTimeOutQuickly() async {
         let rec = Recorder()
@@ -327,6 +350,11 @@ final class LiveStatusTests: XCTestCase {
             for _ in 0..<500 where !holding { try? await Task.sleep(nanoseconds: 2_000_000) }
         }
         var methods: [String?] { requests.map(\.httpMethod) }
+        var deletes: [[String: String]] {
+            requests.filter { $0.httpMethod == "DELETE" }.map {
+                (try? JSONSerialization.jsonObject(with: $0.httpBody ?? Data())) as? [String: String] ?? [:]
+            }
+        }
     }
 
     @MainActor
@@ -399,7 +427,7 @@ final class LiveStatusTests: XCTestCase {
         await ls.post(.laUpdate, token: tok, activityId: "act-2", macId: "mac-b")
         let rotated = String(repeating: "11", count: 16)
         await ls.post(.laUpdate, token: rotated, activityId: "act-2", macId: "mac-b")
-        await ls.ended("act-1")
+        await ls.ended("act-1", why: .ended)
         XCTAssertEqual(Array(liveStatus(gate, defaults: d).cache.entries.values),
                        [.init(kind: .laUpdate, token: rotated, activityId: "act-2", macId: "mac-b")])
         await ls.turnOff()
@@ -591,13 +619,73 @@ final class LiveStatusTests: XCTestCase {
         XCTAssertTrue(gate.requests.isEmpty)
     }
 
+    /// #3738: a card found gone, and the delete of everything, give no reason.
+    @MainActor
+    func testStaleCardsAndTheSwitchSayNoWhy() async {
+        let gate = Gate()
+        let ls = liveStatus(gate)
+        await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
+        await ls.dropStale()
+        await ls.turnOff()
+        XCTAssertEqual(gate.deletes, [["device_id": "dev-12345678", "kind": "la_update", "activity_id": "act-1"],
+                                      ["device_id": "dev-12345678"]])
+    }
+
+    /// #3738: the app opened just after a card ended finds it before its state is heard: iOS still knows that it ended.
+    @MainActor
+    func testACardFoundEndedSaysSo() async {
+        let gate = Gate()
+        let ls = liveStatus(gate)
+        ls.endedActivities = { ["act-1", "act-3"] }
+        await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
+        await ls.post(.laUpdate, token: tok, activityId: "act-2", macId: "mac-b")
+        await ls.dropStale()
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: gate.deletes.map { ($0["activity_id"], $0["why"]) }), ["act-1": "ended", "act-2": nil])
+    }
+
+    /// #3738: `ended` takes the token back once, with the reason, and forgets the card.
+    @MainActor
+    func testEndedSendsOneDeleteWithTheReason() async {
+        let gate = Gate()
+        let ls = liveStatus(gate)
+        await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
+        await ls.ended("act-1", why: .dismissed)
+        XCTAssertEqual(gate.deletes, [["device_id": "dev-12345678", "kind": "la_update", "activity_id": "act-1",
+                                       "why": "dismissed"]])
+        XCTAssertTrue(ls.cache.entries.isEmpty)
+    }
+
+    #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
+    /// #3738: the first end or dismissal decides, so an end followed by its own dismissal is
+    /// one "ended"; a card still up sends nothing.
+    @MainActor
+    func testTheFirstEndOrDismissalSaysWhy() async {
+        let rows: [([ActivityState], [String])] = [
+            ([.active, .stale, .ended, .dismissed], ["ended"]),
+            ([.active, .dismissed], ["dismissed"]),
+            ([.active, .stale], []),
+        ]
+        for (states, why) in rows {
+            let gate = Gate()
+            let ls = liveStatus(gate)
+            await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
+            await ls.follow(AsyncStream { c in
+                states.forEach { c.yield($0) }
+                c.finish()
+            }, of: "act-1")
+            XCTAssertEqual(gate.deletes.map { $0["why"] }, why, "\(states)")
+            XCTAssertEqual(ls.cache.entries.isEmpty, !why.isEmpty, "\(states)")
+        }
+    }
+    #endif
+
     /// An ended card's token is taken back and never reposted.
     @MainActor
     func testEndedActivityIsNotReposted() async {
         let gate = Gate()
         let ls = liveStatus(gate)
         await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
-        await ls.ended("act-1")
+        await ls.ended("act-1", why: .ended)
         await ls.foreground()
         XCTAssertEqual(gate.methods, ["POST", "DELETE"])
     }
@@ -611,9 +699,9 @@ final class LiveStatusTests: XCTestCase {
         let ls = liveStatus(gate)
         await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
         await ls.post(.laUpdate, token: tok, activityId: "act-2", macId: "mac-a")
-        await ls.ended("act-1")
+        await ls.ended("act-1", why: .ended)
         gate.status = 404
-        await ls.ended("act-1")
+        await ls.ended("act-1", why: .ended)
         XCTAssertEqual(gate.methods, ["POST", "POST", "DELETE", "DELETE"])
         XCTAssertEqual(ls.cache.entries.values.compactMap(\.activityId), ["act-2"])
     }
@@ -624,10 +712,10 @@ final class LiveStatusTests: XCTestCase {
         let gate = Gate()
         let ls = liveStatus(gate)
         await ls.post(.laUpdate, token: tok, activityId: "act-1", macId: "mac-a")
-        await ls.ended("never-seen")
+        await ls.ended("never-seen", why: .ended)
         XCTAssertEqual(gate.methods, ["POST", "DELETE"])
         XCTAssertEqual(ls.cache.entries.count, 1)
-        await ls.ended("bad id!")
+        await ls.ended("bad id!", why: .ended)
         XCTAssertEqual(gate.methods, ["POST", "DELETE"], "an invalid id sends nothing")
     }
 

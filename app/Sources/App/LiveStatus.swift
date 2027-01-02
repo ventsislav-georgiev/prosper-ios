@@ -75,15 +75,19 @@ struct PushTokens {
         return await call("POST", body, while: live)
     }
 
+    /// #3738: why a card's token is taken back; the Worker reads none as swiped away.
+    enum Why: String { case ended, dismissed }
+
     /// Without `kind`, every token of this device. A 404 means the Worker already dropped
     /// it (it clears a Mac's activity rows itself after an end), which is as good.
     @discardableResult
-    func delete(_ kind: PushKind? = nil, activityId: String? = nil) async -> Bool {
+    func delete(_ kind: PushKind? = nil, activityId: String? = nil, why: Why? = nil) async -> Bool {
         var body = ["device_id": deviceId]
         body["kind"] = kind?.rawValue
         if let activityId {
             guard Self.isValidActivityId(activityId) else { return false }
             body["activity_id"] = activityId
+            if kind == .laUpdate { body["why"] = why?.rawValue }
         }
         return await call("DELETE", body)
     }
@@ -338,6 +342,15 @@ final class LiveStatus: ObservableObject {
         #endif
         return nil
     }
+    /// #3738: cards that ended by themselves and still stand on the lock screen. Settable for tests.
+    var endedActivities: () -> Set<String> = {
+        #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
+        if #available(iOS 16.2, *) {
+            return Set(Activity<ProsperSessionsAttributes>.activities.filter { $0.activityState == .ended }.map(\.id))
+        }
+        #endif
+        return []
+    }
     /// #1078: re-apply each running card's own content (stale date kept), so it redraws and
     /// reads the new Mac name; nothing server-facing changes. Settable for tests.
     var redrawCards: () -> Void = {
@@ -423,10 +436,10 @@ final class LiveStatus: ObservableObject {
     /// second run under way finds nothing and sends nothing twice.
     func dropStale() async {
         guard enabled, let live = liveActivities() else { return }
-        let gone = cache.stale(live: live)
+        let gone = cache.stale(live: live), ended = endedActivities()
         for id in gone { tracked.remove(id); cache.forget(activityId: id) }
         guard let client = client() else { return }
-        for id in gone { await client.delete(.laUpdate, activityId: id) }
+        for id in gone { await client.delete(.laUpdate, activityId: id, why: ended.contains(id) ? .ended : nil) }
     }
 
     /// From the app delegate at launch, and after Turn On. The returned stale check is for tests.
@@ -544,12 +557,20 @@ final class LiveStatus: ObservableObject {
                 await dropStale()   // #1504: a token-rotation wake
             }
         })
-        observers.append(Task {
-            for await state in activity.activityStateUpdates where state == .ended || state == .dismissed {
-                await ended(id)
+        observers.append(Task { await follow(activity.activityStateUpdates, of: id) })
+    }
+
+    /// #3738: the first end or dismissal takes the token back, saying which; what follows it
+    /// (an ended card's own dismissal) is not read.
+    @available(iOS 16.2, *)
+    nonisolated func follow<States: AsyncSequence & Sendable>(_ states: States, of id: String) async
+        where States.Element == ActivityState {
+        do {
+            for try await state in states where state == .ended || state == .dismissed {
+                await ended(id, why: state == .ended ? .ended : .dismissed)
                 return
             }
-        })
+        } catch {}
     }
     #endif
 
@@ -559,10 +580,10 @@ final class LiveStatus: ObservableObject {
     }
 
     /// An ended card's token: no more reposts, and the Worker drops it.
-    func ended(_ id: String) async {
+    func ended(_ id: String, why: PushTokens.Why) async {
         tracked.remove(id)
         cache.forget(activityId: id)
-        if let client = client() { await client.delete(.laUpdate, activityId: id) }
+        if let client = client() { await client.delete(.laUpdate, activityId: id, why: why) }
     }
 
     private func stop() async {
