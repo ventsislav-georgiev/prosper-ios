@@ -59,14 +59,28 @@ struct ChannelSession: Equatable, Hashable {
     var name: String
     var title: String?
     var state: String?
-    var label: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? name }
 
-    /// #3751: how the screen names a session: its title in `list`, or the name itself when it has none there, is
-    /// not listed, or another listed session reads the same. What goes to the Mac is always the name.
-    static func label(of name: String, in list: [ChannelSession]) -> String {
-        guard let label = list.first(where: { $0.name == name })?.label,
-              !list.contains(where: { $0.name != name && $0.label == label }) else { return name }
-        return label
+    /// #3785: as drawn: no line breaks, direction or invisible characters, one space between words.
+    static func clean(_ s: String) -> String {
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: SessionMeta.plain(s).unicodeScalars.filter {
+            $0.properties.generalCategory != .format && !$0.properties.isDefaultIgnorableCodePoint
+        })
+        return String(kept).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// #3751, #3785: how the screen names a session: its title in `list`, else the `title` that came with it. The
+    /// name when there is none, another listed session reads the same by title or name, or it holds the "·" that
+    /// parts a line. What goes to the Mac is always the name.
+    static func label(of name: String, title: String? = nil, in list: [ChannelSession]) -> String {
+        let listed = list.first { $0.name == name }
+        let shown = clean((listed.map(\.title) ?? title) ?? "")
+        let key = { (s: String) in clean(s).folding(options: [.caseInsensitive, .widthInsensitive], locale: nil) }
+        let mine = key(shown)
+        guard !shown.isEmpty, !shown.unicodeScalars.contains("·"),
+              !list.contains(where: { $0.name != name && (key($0.name) == mine || key($0.title ?? "") == mine) })
+        else { return clean(name) }
+        return shown
     }
 
     /// One line in the picker menu and in the feed's list, which also marks the default.
@@ -445,7 +459,7 @@ enum Channel {
             }
         }
         guard let (e, r) = receipt else { return waiting(lastPull: state.lastPull, serverNow: state.serverNow) }
-        let to = r.session.map { " to \($0.label)" } ?? ""
+        let to = r.session.map { " to " + ChannelSession.label(of: $0.name, title: $0.title, in: ChannelRow.sessions(state).sessions) } ?? ""
         switch r.status {
         case "delivered", "delivered_unconfirmed":
             if r.via == "set_default" { return "default session set\(to)" }
@@ -468,7 +482,7 @@ enum Channel {
             let why = r.reason.map { phrases[$0] ?? $0 }
             return "not delivered: " + [why, r.detail].compactMap { $0 }.joined(separator: ", ")
         case "no_such_session":
-            let names = r.sessions.map(\.label).joined(separator: ", ")
+            let names = r.sessions.map { ChannelSession.label(of: $0.name, in: r.sessions) }.joined(separator: ", ")
             return (r.reason == "ambiguous" ? "more than one session matches" : "no such session")
                 + (names.isEmpty ? "" : ". Sessions: \(names)")
         default:
@@ -481,14 +495,14 @@ enum Channel {
 
 enum ChannelRow: Identifiable, Equatable {
     case send(id: String, text: String, session: String?, status: String, queued: Bool)
-    case reply(id: String, ChannelContent.Reply, time: String)
-    case prompt(id: String, ChannelContent.Prompt)
+    case reply(id: String, ChannelContent.Reply, from: String?, time: String)
+    case prompt(id: String, ChannelContent.Prompt, from: String?)
     case sessions(id: String, defaultName: String?, [ChannelSession], time: String)
     case note(id: String, String)
 
     var id: String {
         switch self {
-        case .send(let id, _, _, _, _), .reply(let id, _, _), .prompt(let id, _), .sessions(let id, _, _, _), .note(let id, _):
+        case .send(let id, _, _, _, _), .reply(let id, _, _, _), .prompt(let id, _, _), .sessions(let id, _, _, _), .note(let id, _):
             return id
         }
     }
@@ -501,6 +515,7 @@ enum ChannelRow: Identifiable, Equatable {
         let newestList = state.messages.lastIndex { $0.dir == "up" && $0.kind == "sessions" }
         let known = sessions(state)
         let label = { (name: String?) in name.map { ChannelSession.label(of: $0, in: known.sessions) } }
+        let from = { (s: ChannelSession?) in s.map { ChannelSession.label(of: $0.name, title: $0.title, in: known.sessions) } }
         var rows: [ChannelRow] = []
         for (i, e) in state.messages.enumerated() {
             switch e.content {
@@ -511,13 +526,13 @@ enum ChannelRow: Identifiable, Equatable {
                 rows.append(.send(id: e.id, text: "Asked for the session list", session: nil,
                                   status: newestList.map { $0 > i } == true ? "answered" : Channel.status(for: e.id, in: state), queued: false))
             case .reply(let r) where e.dir == "up":
-                rows.append(.reply(id: e.id, r, time: Channel.time(e.createdAt)))
+                rows.append(.reply(id: e.id, r, from: from(r.session), time: Channel.time(e.createdAt)))
             case .prompt(let p) where e.dir == "up":
-                rows.append(.prompt(id: e.id, p))
+                rows.append(.prompt(id: e.id, p, from: from(p.session)))
             case .sessions(_, let list) where i == newestList:
                 rows.append(.sessions(id: e.id, defaultName: known.defaultName, list, time: Channel.time(e.createdAt)))
             case .receipt(let r) where e.dir == "up" && !(r.forId.map(sendIds.contains) ?? false):
-                rows.append(.note(id: e.id, "Receipt: \(r.status)" + (r.session.map { " (\($0.label))" } ?? "")))
+                rows.append(.note(id: e.id, "Receipt: \(r.status)" + (from(r.session).map { " (\($0))" } ?? "")))
             default: break
             }
         }

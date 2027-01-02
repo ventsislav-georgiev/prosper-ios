@@ -135,7 +135,7 @@ struct ProsperVoiceSection: View {
             Text("Prosper")
         } footer: {
             VStack(alignment: .leading, spacing: 8) {
-                Text((files.phase == .ready ? "" : "A Bulgarian voice made on this device. Downloads over Wi-Fi or cellular data; keep Prosper open until it finishes.\n\n")
+                Text((files.phase == .ready ? "" : "A Bulgarian voice made on this device. Downloads from Hugging Face over Wi-Fi or cellular data; keep Prosper open until it finishes.\n\n")
                      + "Voice: bgmtts3-fast by Mony Dochev, under CC BY 4.0, used unchanged.")
                 NavigationLink { VoiceLicences() } label: { Text("Credits and Licenses").font(.footnote).multilineTextAlignment(.leading) }
             }

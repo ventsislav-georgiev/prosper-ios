@@ -97,16 +97,16 @@ struct ChannelScreen: View {
                     .multilineTextAlignment(.trailing)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-        case .reply(_, let reply, let time):
+        case .reply(_, let reply, let from, let time):
             VStack(alignment: .leading, spacing: 4) {
-                Text([reply.session?.label, time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([from, time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
                 Text(reply.text).textSelection(.enabled).padding(10)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
             }
-        case .prompt(_, let p):
+        case .prompt(_, let p, let from):
             VStack(alignment: .leading, spacing: 6) {
-                Label("\(p.session?.label ?? "A session") is asking", systemImage: "questionmark.bubble")
+                Label("\(from ?? "A session") is asking", systemImage: "questionmark.bubble")
                     .font(.subheadline.weight(.semibold))
                 if p.hidden {
                     Text("The question is hidden on the Mac.").font(.callout).foregroundStyle(.secondary)
@@ -121,13 +121,16 @@ struct ChannelScreen: View {
                 Text("Answer by sending a message.").font(.caption).foregroundStyle(.secondary)
             }
         case .sessions(_, let defaultName, let sessions, let time):
+            // #3785: named against the newest list (a later receipt can bring one) and this card's own.
+            let newest = ChannelRow.sessions(model.state).sessions
+            let known = newest + sessions.filter { s in !newest.contains { $0.name == s.name } }
             VStack(alignment: .leading, spacing: 0) {
                 Text(["Sessions", time].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
                 if sessions.isEmpty { Text("No sessions on this Mac.").font(.callout).padding(.top, 4) }
                 ForEach(sessions, id: \.name) { s in
                     Button { picked = s.name } label: {
-                        Text(s.line(defaultName: defaultName, in: sessions)).font(.callout).multilineTextAlignment(.leading)
+                        Text(s.line(defaultName: defaultName, in: known)).font(.callout).multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }

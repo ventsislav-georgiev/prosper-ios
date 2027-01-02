@@ -659,6 +659,135 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(list[3].line(in: list), "x-1", "the menu tells them apart too")
     }
 
+    // MARK: a title never passes for another session (#3785)
+
+    private func named(_ title: String?, beside other: ChannelSession) -> String {
+        ChannelSession.label(of: "x", in: [.init(name: "x", title: title), other])
+    }
+
+    func testATitleThatIsAnothersNameOrTitleGivesTheName() {
+        XCTAssertEqual(named("docs", beside: .init(name: "docs", title: "Docs site")), "x", "another's name")
+        XCTAssertEqual(named("Docs", beside: .init(name: "docs")), "x", "another's name, without case")
+        XCTAssertEqual(named("docs", beside: .init(name: "d\u{200B}ocs", title: "Site")), "x", "another's name, cleaned")
+        XCTAssertEqual(named("API", beside: .init(name: "y", title: "api")), "x", "without case")
+        XCTAssertEqual(named("API", beside: .init(name: "y", title: "API ")), "x", "trimmed")
+        XCTAssertEqual(named("API", beside: .init(name: "y", title: "A\u{200B}PI")), "x", "a zero-width sign")
+        XCTAssertEqual(named("A\u{200B}PI", beside: .init(name: "y", title: "API")), "x", "in one's own title")
+        XCTAssertEqual(named("API", beside: .init(name: "y", title: "\u{FF21}\u{FF30}\u{FF29}")), "x", "without width")
+        XCTAssertEqual(named("a b", beside: .init(name: "y", title: "a\u{A0} b")), "x", "spaces of any kind, as one")
+        XCTAssertEqual(named("cafe", beside: .init(name: "y", title: "caf\u{E9}")), "cafe", "an accent tells them apart")
+        XCTAssertEqual(named("Fix login", beside: .init(name: "y", title: "Fix logout")), "Fix login")
+    }
+
+    func testATitleIsShownCleaned() {
+        let other = ChannelSession(name: "y")
+        XCTAssertEqual(named("  one \n\t two\u{202E} ", beside: other), "one two", "a line break and a direction sign")
+        XCTAssertEqual(named("o\u{FFF9}ne", beside: other), "one", "a format character")
+        XCTAssertEqual(named("o\u{7}ne", beside: other), "one", "a control character")
+        XCTAssertEqual(named("o\u{115F}ne\u{FE0F}", beside: other), "one", "ignorable, but no format character")
+        XCTAssertEqual(named("\u{200B} \n", beside: other), "x", "nothing left")
+        XCTAssertEqual(named("web \u{B7} default", beside: other), "x", "the sign that parts a line")
+        XCTAssertEqual(ChannelSession.label(of: "we\u{202E}b", in: [.init(name: "we\u{202E}b")]), "web", "a name, cleaned")
+        XCTAssertEqual(ChannelSession.label(of: "go\u{200B}ne", in: []), "gone")
+    }
+
+    func testATitleThatCameWithAMessagePassesTheSameRules() {
+        let list = [ChannelSession(name: "x", title: "New"), .init(name: "y"), .init(name: "z", title: "API")]
+        XCTAssertEqual(ChannelSession.label(of: "x", title: "Old", in: list), "New", "the newest list's")
+        XCTAssertEqual(ChannelSession.label(of: "y", title: "Old", in: list), "y", "the newest list gives it none")
+        XCTAssertEqual(ChannelSession.label(of: "gone", title: "Fix", in: list), "Fix", "not listed")
+        XCTAssertEqual(ChannelSession.label(of: "gone", title: "api", in: list), "gone", "not listed, and taken")
+    }
+
+    private func up(_ id: String, _ seq: Int, _ kind: String, _ body: [String: Any]) -> ChannelEnvelope {
+        ChannelEnvelope(id: id, seq: seq, dir: "up", kind: kind, createdAt: Double(1000 + seq), bodyJSON: Self.body(body))
+    }
+
+    private static func same(_ name: String) -> [String: Any] { ["name": name, "title": "Same"] }
+
+    /// An older list tells the two apart; the newest gives both one title.
+    func testReceiptsRepliesAndQuestionsUseTheNewestList() {
+        var s = ChannelState()
+        let send = { (id: String, seq: Int) in
+            ChannelEnvelope(id: id, seq: seq, dir: "down", kind: "send", createdAt: Double(seq), bodyJSON: Self.body(["text": "hi", "session": "x-1"]))
+        }
+        s.add([up("u_1", 1, "sessions", ["sessions": [["name": "x-1", "title": "One"], ["name": "x-2", "title": "Two"]]]),
+               up("u_2", 2, "sessions", ["sessions": [Self.same("x-1"), Self.same("x-2")]]),
+               send("m_1", 1), send("m_2", 2),
+               up("u_3", 3, "receipt", ["for": "m_1", "status": "delivered", "session": Self.same("x-1")]),
+               up("u_4", 4, "receipt", ["for": "m_2", "status": "delivered", "via": "set_default", "session": Self.same("x-1")]),
+               up("u_5", 5, "reply", ["session": Self.same("x-2"), "text": "done"]),
+               up("u_6", 6, "prompt", ["session": Self.same("x-1"), "question": "Delete it?"]),
+               up("u_7", 7, "receipt", ["for": "elsewhere", "status": "delivered", "session": Self.same("x-2")]),
+               up("u_8", 8, "reply", ["session": Self.same("gone"), "text": "bye"]),
+               up("u_9", 9, "prompt", ["session": ["name": "other", "title": "Other"]])])
+        XCTAssertEqual(Channel.status(for: "m_1", in: s), "delivered to x-1 \(Channel.time(1003)), no reply yet")
+        XCTAssertEqual(Channel.status(for: "m_2", in: s), "default session set to x-1")
+        var from: [String: String] = [:]
+        for row in ChannelRow.rows(s) {
+            switch row {
+            case .reply(let id, _, let name, _), .prompt(let id, _, let name): from[id] = name
+            case .note(let id, let text): from[id] = text
+            default: break
+            }
+        }
+        XCTAssertEqual(from["u_5"], "x-2", "a reply")
+        XCTAssertEqual(from["u_6"], "x-1", "a question")
+        XCTAssertEqual(from["u_7"], "Receipt: delivered (x-2)", "a receipt without its send")
+        XCTAssertEqual(from["u_8"], "gone", "not listed, its title taken")
+        XCTAssertEqual(from["u_9"], "Other", "not listed, its title its own")
+    }
+
+    /// The receipt's sessions are told apart among themselves, whatever a newer list says.
+    func testNoSuchSessionNamesItsOwnList() {
+        var s = ChannelState()
+        s.add([up("u_1", 1, "receipt", ["for": "m_1", "status": "no_such_session",
+                                        "sessions": [Self.same("a"), Self.same("b"), ["name": "c", "title": "Solo"]]]),
+               up("u_2", 2, "sessions", ["sessions": [["name": "a", "title": "Ay"], ["name": "b", "title": "Bee"]]])])
+        XCTAssertEqual(Channel.status(for: "m_1", in: s), "no such session. Sessions: a, b, Solo")
+    }
+
+    /// On the screen: who asks, who replied, and a list card that a later receipt's list overtook.
+    func testTheScreenNamesWhoAsksAndWhoReplied() async throws {
+        let automation = try spoken()
+        automation(true)
+        defer { automation(false) }
+        stub.on("/channel/macs", 200, macs())
+        stub.on("/channel/feed", 200, feed([
+            env("u_1", 1, "up", "sessions", at: 1201, ["sessions": [["name": "a-1", "title": "Taken"], ["name": "b-1", "title": "Mine"]]]),
+            env("u_2", 2, "up", "receipt", at: 1202, ["for": "m_0", "status": "no_such_session",
+                                                      "sessions": [Self.same("x-1"), Self.same("x-2"), ["name": "c-1", "title": "Taken"]]]),
+            env("u_3", 3, "up", "prompt", at: 1203, ["session": Self.same("x-2"), "question": "Delete it?"]),
+            env("u_4", 4, "up", "reply", at: 1204, ["session": Self.same("x-1"), "text": "done"])]))
+        let m = model()
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        window.rootViewController = UIHostingController(rootView: NavigationStack { ChannelScreen(macId: mac, model: m) })
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await settle { !m.rows.isEmpty }
+        let all = labels(window)
+        XCTAssertTrue(all.contains { $0.contains("x-2 is asking") }, "\(all)")
+        XCTAssertTrue(all.contains("x-1 \u{B7} \(Channel.time(1204))"), "the reply's head: \(all)")
+        XCTAssertTrue(all.contains("a-1"), "a title the newest list gives another: \(all)")
+        XCTAssertTrue(all.contains("Mine"), "a title still its own: \(all)")
+    }
+
+    /// Cleaned on the screen, raw on the wire.
+    func testAnInvisibleSignInANameIsSentAsItIs() async {
+        stub.on("/channel/macs", 200, macs())
+        let m = model()
+        await m.open(macId: nil)
+        stub.offline = true
+        await m.send("one", picked: "a\u{200B}pi")
+        XCTAssertEqual(m.rows.compactMap { row -> String? in if case .send(_, _, let s, _, _) = row { s } else { nil } }, ["api"])
+        stub.offline = false
+        stub.requests = []
+        stub.on("/channel/send", 200, "{}")
+        await m.sync()
+        XCTAssertEqual(stub.posts.map { ChannelContent(kind: "send", bodyJSON: $0["body_json"] as? String) },
+                       [.send(text: "one", session: "a\u{200B}pi", setDefault: false)])
+    }
+
     func testThePickersButtonSaysWhoGetsTheNextMessage() {
         let list = [ChannelSession(name: "api-2", title: "API"), .init(name: "web")]
         XCTAssertEqual(Channel.target(picked: "api-2", defaultName: "web", in: list), "@API")

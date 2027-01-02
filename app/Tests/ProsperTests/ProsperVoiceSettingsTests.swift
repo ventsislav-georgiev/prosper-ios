@@ -572,6 +572,7 @@ final class ProsperVoiceSettingsTests: XCTestCase {
     func testTheCreditAndTheLicences() async throws {
         let w = try await open(files())
         XCTAssertTrue(has(w, "Voice: bgmtts3-fast by Mony Dochev, under CC BY 4.0, used unchanged."))
+        XCTAssertTrue(has(w, "Downloads from Hugging Face over Wi-Fi or cellular data"), "#3785: where the files come from")
         XCTAssertNotNil(find(w, "Credits and Licenses"))
         XCTAssertTrue(VoiceLicences.texts.contains("Permission is hereby granted, free of charge"))
         XCTAssertTrue(VoiceLicences.texts.contains("Carnegie Mellon University"))
