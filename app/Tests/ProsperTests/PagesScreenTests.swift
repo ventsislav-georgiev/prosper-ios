@@ -229,7 +229,7 @@ import XCTest
     // MARK: A tapped link
 
     func testALinkToTheMacItselfOpensItsPage() async throws {
-        mac.blocks.v = rows(row("b0", at: "http://127.0.0.1:1"), row("b1"), row("b2", at: "http://localhost:2", way: "none", state: "crashed"), row("b3", at: "http://localhost:3"), row("b4", at: "http://localhost:3"))
+        mac.blocks.v = rows(row("b0", at: "http://127.0.0.1:1"), row("b1"), row("b2", at: "http://localhost:2", way: "none", state: "crashed"), row("b3", at: "http://localhost:3"), row("b4", at: "http://localhost:3"), row("b5", at: "http://127.0.0.1:2"), row("b6", at: "http://shop.example:\(port)"))
         XCTAssertFalse(model.tapped(URL(string: "https://example.com:\(port)/a")!))
         XCTAssertFalse(model.tapped(URL(string: "http://localhost.example.com/")!))
         try await rest(0.1)
@@ -240,12 +240,18 @@ import XCTest
         try await loaded(model.open!)
         model.open?.close()
         model.pageGone()
-        for url in ["http://127.0.0.1:\(port + 1)/", "https://127.0.0.1:\(port)/", "http://LOCALHOST:\(port)/"] {
+        for url in ["http://127.0.0.1:\(port + 1)/", "https://127.0.0.1:\(port)/"] {
             said = []
             XCTAssertTrue(model.tapped(URL(string: url)!))
             try await until("the line") { !said.isEmpty }
             XCTAssertEqual(said, ["This page is on Studio. Open it in the browser pane there first."], url)
         }
+        // The same Mac by another of its names; the page's own name goes first.
+        XCTAssertTrue(model.tapped(URL(string: "http://LOCALHOST:\(port)/")!))
+        try await until("by another name") { model.open != nil }
+        XCTAssertEqual(model.open?.block.id, "b1")
+        model.open?.close()
+        model.pageGone()
         XCTAssertTrue(model.tapped(URL(string: "http://localhost:2")!))
         try await until("why") { said.count == 2 }
         XCTAssertEqual(said[1], "The page did not load on Studio. Reload it there.")
@@ -285,6 +291,33 @@ import XCTest
         _ = try await one.page.webView!.evaluateJavaScript("location.href = '/slow?WAITS'; 1")
         try await until("asked") { site.paths.contains("/slow?WAITS") }
         for text in [one.title, one.site, one.trouble ?? "", one.notice ?? ""] { for secret in ["MARK", "secret", "WAITS"] { XCTAssertFalse(text.contains(secret)) } }
+    }
+
+    /// As the list's titles: nothing that turns the text around, and none that cannot be seen.
+    func testTheHeadsTitleIsCleanedAsTheLists() async throws {
+        let one = try await shown()
+        _ = try await one.page.webView!.evaluateJavaScript("document.title = 'Sec\\u202Eond'")
+        try await until("the title") { one.page.webView?.title?.hasPrefix("Sec") == true }
+        XCTAssertEqual(one.title, "Second")
+        _ = try await one.page.webView!.evaluateJavaScript("document.title = '\\u200B\\u2060'")
+        try await until("the other") { one.page.webView?.title?.hasPrefix("Sec") == false }
+        XCTAssertEqual(one.title, "Review")
+    }
+
+    /// A press that comes while the screen goes away.
+    func testNothingOpensAClosedPage() async throws {
+        let presses: [(String, (OpenPage) -> Void)] = [("reload", { $0.reload() }), ("remedied", { $0.remedied() }), ("again", { $0.again() }), ("answered", { $0.answered(.again, true) }),
+                                                       ("link", { $0.answered(.link(URL(string: "https://a.example")!, host: "a.example"), true) })]
+        for (name, press) in presses {
+            let one = try await shown()
+            one.close()
+            model.pageGone()
+            press(one)
+            XCTAssertEqual(one.page.state, .closed, name)
+            try await until("the port") { PageSocket(port).isBound }
+        }
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(made.map(\.page.state), Array(repeating: .closed, count: presses.count))
     }
 
     /// The view that shows it hears of every change, WebKit's own too.

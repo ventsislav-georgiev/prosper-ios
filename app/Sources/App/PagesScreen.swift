@@ -113,7 +113,9 @@ enum PageText {
         guard list != nil, let spot = PageSpot(url), spot.isLocal else { return false }
         ask { [weak self] all in
             guard let self else { return }
-            let same = all.filter { $0.spot == spot }
+            // The Mac has three names for itself, and a server often prints another one than the page was opened with.
+            let exact = all.filter { $0.spot == spot }
+            let same = exact.isEmpty ? all.filter { $0.spot?.isLocal == true && $0.spot?.scheme == spot.scheme && $0.spot?.port == spot.port } : exact
             guard let one = same.first else { return say(PageText.openThere(mac)) }
             if same.count > 1 { return showList() }
             if let why = PageText.why(one, mac: mac) { say(why) } else { start(one) }
@@ -270,7 +272,7 @@ enum PageText {
 
     // MARK: What the screen shows
 
-    var title: String { page.webView?.title.flatMap { $0.isEmpty ? nil : $0 } ?? PageText.title(block) }
+    var title: String { DchSession.Block.text(page.webView?.title) ?? PageText.title(block) }
     /// Never the path; and never `webView.url`, which can be an address that only waits.
     var site: String { "\((page.spot ?? block.spot)?.text ?? "") · Page from \(mac)" }
     var trouble: String? { page.trouble.map { PageText.line($0, mac: mac, port: page.spot?.port, isShown: page.state == .shown) } }
@@ -287,6 +289,7 @@ enum PageText {
     // MARK: What the person does
 
     func remedied() {
+        guard !isClosed else { return }   // a press that comes while the screen goes away opens nothing, as in the next ones
         if case .mac(.moved) = page.trouble, page.state == .shown { return again() }
         if page.state == .shown { return reload() }
         (wasShown, isTyped) = (false, false)
@@ -314,6 +317,7 @@ enum PageText {
     }
 
     func answered(_ one: Question, _ isYes: Bool) {
+        guard question == one else { return }
         question = nil
         if isYes { does(one) }
     }
@@ -327,6 +331,7 @@ enum PageText {
     }
 
     private func reopen() {
+        guard !isClosed else { return }
         (wasShown, isTyped, notice) = (false, false, nil)
         page.close()
         page.open()

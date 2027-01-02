@@ -294,7 +294,7 @@ import XCTest
         try await until("the carry") { !self.mac.held.v.isEmpty }
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertEqual(mac.carried.v[0].map(\.type), [0x10])
-        XCTAssertEqual(mac.carried.v[0][0].size, PageWire.piece)
+        XCTAssertTrue((1...PageWire.piece).contains(mac.carried.v[0][0].size))   // one read may give less than a whole piece
         mac.held.v[0]()
         try await until("the answer") { c.text.hasSuffix("ok") }
         XCTAssertEqual(site.requests.v[0].body.count, 200_000)
