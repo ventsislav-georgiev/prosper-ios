@@ -470,6 +470,60 @@ final class VoiceCardTests: XCTestCase {
         XCTAssertLessThan(tv.contentOffset.y, tv.bounds.height, "near the oldest, not at the live screen")
     }
 
+    /// #3663: read at the oldest text while a long answer runs on, until the lines read are dropped. Then another size.
+    func testAReadingPlaceThatOutputDropped() async throws {
+        keepTextSize()
+        for (rows, size) in [(120, 8.2), (120, 13.2), (700, 8.2), (700, 13.2), (700, nil)] as [(Int, CGFloat?)] {
+            TerminalPrefs.fontSize = 11.7
+            let (vc, tv, _, write) = try bare(upright), t = tv.getTerminal(), name = "\(rows) rows, \(size.map { "\($0)" } ?? "a turn")"
+            write(long(1...400) + "\r\nend")
+            tv.scroll(toPosition: 0); tv.layoutIfNeeded()
+            let trimmed = t.buffer.totalLinesTrimmed
+            for n in 1...rows { write("\r\nmore \(n)") }
+            XCTAssertEqual(t.buffer.totalLinesTrimmed, trimmed + rows, name)
+            XCTAssertEqual(t.buffer.yDisp, 0, "\(name): still at the oldest")
+            if let size { try await textSize(vc, size) } else { resize(vc, side) }
+            XCTAssertEqual(t.buffer.yDisp, 0, "\(name): the oldest text kept")
+            XCTAssertEqual(tv.contentOffset.y, 0, accuracy: 0.5, "\(name): drawn there")
+        }
+    }
+
+    /// #3663: read some way below the oldest text of a full history; the larger text itself drops it.
+    func testAReadingPlaceThatALargerTextDropped() async throws {
+        keepTextSize()
+        for (up, size) in [(20, 14), (60, 16), (60, 20), (150, 20)] as [(Int, CGFloat)] {
+            TerminalPrefs.fontSize = 11.7
+            let (vc, tv, _, write) = try bare(upright), t = tv.getTerminal(), name = "row \(up), \(size)"
+            write(long(1...400) + "\r\nend")
+            tv.scrollTo(row: up); tv.layoutIfNeeded()
+            XCTAssertEqual(t.buffer.yDisp, up, name)
+            let before = lowest(tv).text
+            try await textSize(vc, size)
+            let kept = (0..<t.rows).compactMap { t.getScrollInvariantLine(row: t.buffer.totalLinesTrimmed + $0) }.filter { !$0.isWrapped }
+                .compactMap { Int($0.translateToString(trimRight: true).prefix(4)) }
+            XCTAssertGreaterThan(try XCTUnwrap(kept.first), before, "\(name): dropped")
+            XCTAssertEqual(t.buffer.yDisp, 0, "\(name): the oldest text kept")
+            XCTAssertEqual(tv.contentOffset.y, 0, accuracy: 0.5, "\(name): drawn there")
+        }
+    }
+
+    /// #3663: a larger text gives the line another number. Output that passes the old one has not dropped it.
+    func testAReadingPlaceThatOutputDidNotDrop() async throws {
+        keepTextSize()
+        TerminalPrefs.fontSize = 11.7
+        let (vc, tv, _, write) = try bare(upright), t = tv.getTerminal()
+        write(long(1...120) + "\r\nend")
+        tv.scrollUp(lines: 20); tv.layoutIfNeeded()
+        let before = lowest(tv), row = t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows - 1
+        try await textSize(vc, 16)
+        checkPlace(tv, before, "larger")
+        for _ in 0..<1500 where t.buffer.totalLinesTrimmed <= row { write("\r\nmore") }
+        XCTAssertGreaterThan(t.buffer.totalLinesTrimmed, row)
+        checkPlace(tv, before, "output")
+        try await textSize(vc, 11.7)
+        checkPlace(tv, before, "back")
+    }
+
     /// #3646: the text size in the Edit sheet, which closes: the same text is the lowest, and back at the old size the same row.
     private func textSize(_ vc: TerminalHostVC, _ size: CGFloat) async throws {
         TerminalPrefs.fontSize = size

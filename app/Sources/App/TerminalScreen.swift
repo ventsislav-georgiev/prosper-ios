@@ -2564,25 +2564,32 @@ private final class DchTerminalView: TerminalView {
 
     /// #3612: the lowest row shown while the person reads further up, as its text's first line and the cell in it where the
     /// row ends: a rewrap keeps that line object, not its number. Taken after a layout pass, for a later one's new size, and
-    /// again only once another row (`row`) is the lowest: turned there and back it is the same one.
-    private var place: (line: BufferLine, end: Int, row: Int)?
+    /// again only once another row (`row`) is the lowest: turned there and back it is the same one. `top`: the number of `line`.
+    private var place: (line: BufferLine, end: Int, row: Int, top: Int)?
     private var lowestRow: Int { let t = getTerminal(); return t.buffer.totalLinesTrimmed + t.buffer.yDisp + t.rows - 1 }
 
     private func takePlace() {
         let t = getTerminal()
         var row = lowestRow, end = t.cols - 1
         while t.getScrollInvariantLine(row: row)?.isWrapped == true { row -= 1; end += t.cols }
-        place = t.getScrollInvariantLine(row: row).map { ($0, end, lowestRow) }
+        place = t.getScrollInvariantLine(row: row).map { ($0, end, lowestRow, row) }
     }
 
     /// The row with that text is the lowest again. SwiftTerm doesn't count the lines a rewrap adds or takes above it, and
     /// goes to the live screen when the text gets shorter than the offset.
     private func showPlace() {
-        guard let (line, end, _) = place else { return }
+        guard let (line, end, _, top) = place else { return }
         let t = getTerminal(), first = t.buffer.totalLinesTrimmed
         var row = first
         while let l = t.getScrollInvariantLine(row: row), l !== line { row += 1 }
-        guard t.getScrollInvariantLine(row: row) != nil else { place = nil; return }   // no longer kept: where SwiftTerm is
+        // #3663: no longer kept: the oldest text is the nearest. SwiftTerm uses a dropped line again for new text, at the
+        // live screen, so the object alone does not tell: its old number does.
+        guard top >= first, t.getScrollInvariantLine(row: row) != nil else {
+            place = nil
+            scrollTo(row: 0)
+            return
+        }
+        place?.top = row
         for _ in 0..<(end / t.cols) where t.getScrollInvariantLine(row: row + 1)?.isWrapped == true { row += 1 }
         // Twice (#3646): a new text size rewraps before the scroll view has the new height. The first call sets it, and a
         // shorter one takes the view to the live screen.
