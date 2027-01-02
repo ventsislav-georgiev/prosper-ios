@@ -11,6 +11,7 @@ final class PageClock: @unchecked Sendable {
 
     var time: PageTime {
         PageTime(nap: { [self] s in
+            lock.withLock { all.append(s) }
             if s <= 0.5 { return try await Task.sleep(for: .seconds(s)) }
             let id = UUID()
             try await withTaskCancellationHandler {
@@ -38,6 +39,11 @@ final class PageClock: @unchecked Sendable {
 
     /// As when the phone slept: the time is another, and no timer ran.
     func jump(_ seconds: Double) { lock.withLock { at += .seconds(seconds) } }
+
+    /// #3521: every nap that was asked for, in seconds; and how many of the clock are not over.
+    private var all: [Double] = []
+    var asked: [Double] { lock.withLock { all } }
+    var naps: Int { lock.withLock { sleepers.count } }
 }
 
 /// #3517: the made-up server of a page on the Mac. What it says to a path is set by the test; anything else gets "ok".
@@ -101,12 +107,19 @@ final class PageClock: @unchecked Sendable {
     let requests = Box<[[String: Any]]>([]), attached = Box<[NWConnection]>([])
     /// The pieces that the phone's link took from us.
     let sent = Box(0)
+    /// #3521: the payload of the newest 0x3b. A `look` after another number gets it; one after the same waits in `looks`, as what answers it.
+    let picture = Box<Data?>(nil), looks = Box<[(UInt8, Data) -> Void]>([])
+    /// What an `act` is answered with, each once; with none left it waits in `acts`.
+    let answers = Box<[String]>([]), acts = Box<[(UInt8, Data) -> Void]>([])
+    /// The connections whose end came.
+    let gone = Box(0)
     var number: UInt16 { listener.port?.rawValue ?? 0 }
 
     init(_ site: PageSite, tls: NWProtocolTLS.Options? = nil) throws {
         let (accepted, ops, blocks, address, page, refuses, heard, carried, links) = (accepted, ops, blocks, address, page, refuses, heard, carried, links)
         let (holds, held, behind, asked, sent) = (holds, held, behind, asked, sent)
         let (requests, attached) = (requests, attached)
+        let (picture, looks, answers, acts, gone) = (picture, looks, answers, acts, gone)
         listener = try loopbackServer(tls: tls) { c in
             accepted.v += 1
             var buf = Data(), port: NWConnection?, row: Int?, early: [(UInt8, Data)] = [], up = false, down = false
@@ -163,6 +176,11 @@ final class PageClock: @unchecked Sendable {
                         back()
                     }
                     if holds.v { held.v.append(yes) } else { yes() }
+                case "look", "act":
+                    func tell(_ type: UInt8, _ payload: Data) { c.send(content: FrameCodec.encode(type, payload), completion: .contentProcessed { _ in if Self.ends(type, payload) { c.cancel() } }) }
+                    if word == "act" {
+                        if answers.v.isEmpty { acts.v.append(tell) } else { tell(0x14, Data(answers.v.removeFirst().utf8)) }
+                    } else if let now = picture.v, now[1..<5].reduce(0, { $0 << 8 | Int($1) }) != o["after"] as? Int ?? 0 { tell(0x3b, now) } else { looks.v.append(tell) }
                 default: say(0x13, ["message": "m", "code": "bad_request"])
                 }
             }
@@ -180,12 +198,25 @@ final class PageClock: @unchecked Sendable {
                             c.send(content: FrameCodec.encode(0x10, Data("$ ".utf8)), completion: .idempotent)
                         }
                     }
-                    if done || e != nil { if row != nil { cut() } } else { read() }
+                    if done || e != nil { gone.v += 1; if row != nil { cut() } } else { read() }
                 }
             }
             read()
         }
     }
+}
+
+extension PageMac {
+    /// #3521: the page looks another way now.
+    func show(_ payload: Data) {
+        picture.v = payload
+        let all = looks.v
+        looks.v = []
+        all.forEach { $0(0x3b, payload) }
+    }
+
+    /// Every refusal but `busy` closes the connection.
+    nonisolated static func ends(_ type: UInt8, _ payload: Data) -> Bool { type == 0x13 && !String(decoding: payload, as: UTF8.self).contains("busy") }
 }
 
 /// #3517: a program on the phone that talks to a port, as bytes.

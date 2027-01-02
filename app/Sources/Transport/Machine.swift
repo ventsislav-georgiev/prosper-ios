@@ -24,7 +24,7 @@ struct MachineInfo {
     var key: MacKey? = nil
     /// #3517: what `ops` lists of frame 0x39. No SessionVerb: no row of the app is for it.
     var pages: Set<PageWord> = []
-    enum PageWord: String { case blocks = "web_blocks", carry = "web_carry" }
+    enum PageWord: String { case blocks = "web_blocks", carry = "web_carry", look = "web_look" }
 
     /// #779: the newest protocol major this app speaks; a host on a newer one is refused.
     static let protoMajor = 1
