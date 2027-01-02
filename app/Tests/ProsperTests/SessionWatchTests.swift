@@ -243,6 +243,41 @@ final class SessionWatchTests: XCTestCase {
         XCTAssertEqual(mac.requests.v.count, 2, "the cut one opened again, the clean close not")
     }
 
+    /// #3626: the stream, as the poll: a key error is dialled again at once, and the next stream goes where that led.
+    func testOnlyAKeyErrorIsDialledAgainAtOnce() async throws {
+        for (error, dials) in [(.wrongKey("m"), true), (.noSecureAnswer, true), (.hostUnreachable("x"), false), (.notConnected, false)] as [(TransportError, Bool)] {
+            let old = ShutMac(error), new = ShutMac(.hostUnreachable("x")), mac = Box(old), redials = Box(0)
+            let task = Task { await SessionWatch.run(mac.v, device: nil, redial: { redials.v += 1; mac.v = new }) { _ in } }
+            try await waitUntil("opened again") { old.opens + new.opens >= 2 }
+            task.cancel()
+            _ = await task.value
+            XCTAssertEqual(redials.v, dials ? 1 : 0, "\(error)")
+            XCTAssertEqual(old.opens == 1, dials, "\(error): the stream after it")
+        }
+    }
+
+    /// #3626: with the card up no stream opens; the Mac is dialled once a backoff, and a good answer opens the stream at once.
+    func testTheStreamWaitsForAMacThatIsDown() async throws {
+        let backoff = SessionPoll.failureBackoff
+        SessionPoll.failureBackoff = 0.5
+        defer { SessionPoll.failureBackoff = backoff }
+        let mac = ShutMac(.hostUnreachable("x")), down = Box(true), dials = Box<[Date]>([]), start = Date(), opened = Box<Date?>(nil)
+        mac.onOpen = { if opened.v == nil { opened.v = Date() } }
+        let task = Task {
+            await SessionWatch.run(mac, device: nil, down: { down.v }, redial: {
+                XCTAssertEqual(mac.opens, 0, "no stream while down")
+                dials.v.append(Date())
+                if dials.v.count == 3 { down.v = false }
+            }) { _ in }
+        }
+        try await waitUntil("a stream") { opened.v != nil }
+        task.cancel()
+        _ = await task.value
+        XCTAssertEqual(dials.v.count, 3)
+        for (from, to) in zip([start] + dials.v, dials.v) { XCTAssertGreaterThanOrEqual(to.timeIntervalSince(from), 0.45, "a backoff apart") }
+        XCTAssertLessThan(try XCTUnwrap(opened.v).timeIntervalSince(try XCTUnwrap(dials.v.last)), 0.4, "at once")
+    }
+
     /// The list's task ending (background, a sheet, a pushed session) closes the socket: the
     /// Mac's cap of 4 streams per device never fills with dead ones.
     func testEndingTheTaskClosesTheSocket() async throws {
@@ -258,6 +293,23 @@ final class SessionWatchTests: XCTestCase {
         try await waitUntil("the Mac sees the close") { mac.closed.v == 1 }
         XCTAssertEqual(mac.requests.v.count, 1)
     }
+}
+
+/// Every stream ends with `error`.
+private final class ShutMac: SessionTransport {
+    let error: TransportError
+    var opens = 0, onOpen: () -> Void = {}
+    init(_ error: TransportError) { self.error = error }
+    func watch(device: String?) -> AsyncThrowingStream<WatchEvent, Error> {
+        opens += 1
+        onOpen()
+        return AsyncThrowingStream { $0.finish(throwing: error) }
+    }
+    func listSessions() async throws -> [DchSession] { throw error }
+    func attach(name: String, cols: Int, rows: Int) async throws -> TerminalStream { throw error }
+    func create(name: String?, command: [String], cols: Int, rows: Int, group: String?) async throws -> TerminalStream { throw error }
+    func kill(name: String) async throws {}
+    func rename(name: String, alias: String?) async throws {}
 }
 
 private func send(_ c: NWConnection, _ type: UInt8, _ json: String) {

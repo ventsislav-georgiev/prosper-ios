@@ -682,7 +682,7 @@ final class MacKeyTests: XCTestCase {
     }
 
     private func nodes(_ o: NSObject, _ depth: Int = 0) -> [NSObject] {
-        guard depth < 60 else { return [] }
+        guard depth < 60, (o as? UIView)?.isHidden != true else { return [] }
         var kids = (o.accessibilityElements as? [NSObject]) ?? []
         let n = o.accessibilityElementCount()
         if n > 0, n != NSNotFound { kids += (0..<n).compactMap { o.accessibilityElement(at: $0) as? NSObject } }
@@ -769,5 +769,109 @@ final class MacKeyTests: XCTestCase {
             XCTAssertFalse(all.contains { $0.contains("remote wake") || $0.contains("Forget") }, title)
         }
         XCTAssertEqual(plain.accepted.v, 0)
+    }
+
+    // MARK: #3626: an open list
+
+    /// The list on a screen, and a page to go away to. Put back at the end of the test.
+    private func openList(_ t: ProsperTransport, _ away: Away) throws -> UIWindow {
+        let dir = SessionsSnapshot.dir, pattern = SidekickSync.defaults, history = ClipboardSync.history, backoff = SessionPoll.failureBackoff
+        SessionsSnapshot.dir = { nil }
+        SidekickSync.defaults = defaults
+        ClipboardSync.history = { nil }
+        SessionPoll.failureBackoff = 0.3
+        try automation(true)
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        addTeardownBlock { @MainActor [self] in
+            window.isHidden = true
+            window.rootViewController = nil
+            try? automation(false)
+            SidekickSync.offer([], over: DemoTransport())
+            (SessionsSnapshot.dir, SidekickSync.defaults, ClipboardSync.history, SessionPoll.failureBackoff) = (dir, pattern, history, backoff)
+        }
+        window.rootViewController = UIHostingController(rootView: AwayStack(away: away, list: SessionListView(
+            transport: t, title: "Studio", machine: store.machines[0], store: store,
+            account: AccountStore(stored: .some(nil), channelDefaults: defaults))))
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    /// The card comes to an open list with no tap, stays while the key is wrong, and goes once it is right. Over the
+    /// stream, and over the poll.
+    func testAnOpenListSaysThatTheKeyIsWrong() async throws {
+        let key = try FakeKey(), other = try FakeKey().hash, title = "This is not the Mac you paired"
+        for ops in [#"["watch"]"#, "[]"] {
+            let plain = try await port(), secure = try await port(key.options())
+            secure.info.v = #"{"device_id":"d1","server":"dch","ops":\#(ops)}"#
+            store.machines = [Machine(id: id, name: "Studio", addresses: [], keys: MacKeys(key: MacKey(hash: key.hash, state: .seen)))]
+            let window = try openList(transport(plain.number, secure.number), Away())
+            func card() -> Bool { labels(window).contains { $0.contains(title) } }
+            try await until("\(ops): open") { secure.types.contains(ops == "[]" ? 0x08 : 0x2e) }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertFalse(card(), ops)
+
+            store.update(id) { $0.keys?.key?.hash = other }
+            let sent = secure.wire.bytes
+            try await until("\(ops): the card", 12) { card() }
+            let dials = secure.accepted.v, end = Date().addingTimeInterval(12)   // the poll waits 5 s
+            while secure.accepted.v < dials + 2, Date() < end {
+                XCTAssertTrue(card(), "\(ops): it stays")
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertGreaterThanOrEqual(secure.accepted.v, dials + 2, "\(ops): still asked")
+            XCTAssertEqual(secure.wire.bytes, sent, "\(ops): not one byte")
+
+            store.update(id) { $0.keys?.key?.hash = key.hash }
+            try await until("\(ops): the card goes", 12) { !card() }
+            XCTAssertEqual(plain.accepted.v, 0, ops)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+    }
+
+    /// Forgotten on another page: each return to the list asks once, until the key is there.
+    func testComingBackAfterForgetAsksOnce() async throws {
+        let key = try FakeKey(), plain = try await port(), secure = try await port(key.options()), away = Away()
+        secure.info.v = #"{"device_id":"d1","server":"dch","ops":["sidekick"]}"#
+        plain.info.v = secure.info.v
+        store.machines = [Machine(id: id, name: "127.0.0.1", addresses: [], keys: MacKeys(key: MacKey(hash: key.hash, state: .confirmed)))]
+        _ = try openList(transport(plain.number, secure.number), away)
+        func asked(_ p: Port) -> Int { p.types.filter { $0 == 0x08 }.count }
+        func goAndReturn(_ there: () -> Void = {}) async throws {
+            away.path = [1]
+            try await until("away") { away.shown }
+            try await Task.sleep(nanoseconds: 700_000_000)
+            there()
+            away.path = []
+            try await until("back") { !away.shown }
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        try await until("open") { secure.types.contains(0x2d) }
+        try await goAndReturn()
+        XCTAssertEqual(asked(secure), 1, "a known key: no second handshake")
+        try await goAndReturn { store.update(id) { $0.forgetKey() } }
+        XCTAssertEqual(asked(plain), 1, "once, not again and again")
+        XCTAssertFalse(plain.types.contains(0x2d), "held")
+        let synced = secure.types.filter { $0 == 0x2d }.count
+        try await goAndReturn { plain.info.v = #"{"device_id":"d1","server":"dch","ops":["sidekick"],"tls":"\#(key.hash)"}"# }
+        XCTAssertEqual(asked(plain), 2, "and once for the next return")
+        XCTAssertEqual(store.machines[0].keys, MacKeys(key: MacKey(hash: key.hash, state: .confirmed)))
+        try await until("the sync goes") { secure.types.filter { $0 == 0x2d }.count > synced }
+    }
+}
+
+/// #3626: a page over the session list, and back.
+private final class Away: ObservableObject {
+    @Published var path: [Int] = []
+    var shown = false
+}
+private struct AwayStack: View {
+    @ObservedObject var away: Away
+    let list: SessionListView
+    var body: some View {
+        NavigationStack(path: $away.path) {
+            list.navigationDestination(for: Int.self) { _ in Text("away").onAppear { away.shown = true }.onDisappear { away.shown = false } }
+        }
+        .environment(\.scenePhase, .active)   // a bare window has none, and the list asks only in front
     }
 }

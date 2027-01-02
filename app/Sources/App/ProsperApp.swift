@@ -481,6 +481,9 @@ struct SessionListView: View {
         return store.machines.first { $0.id == id }
     }
 
+    /// #3626: a person forgot its key, and none was seen since.
+    private var keyForgotten: Bool { liveMachine?.keys.map { $0.key == nil } ?? false }
+
     /// Name the address being dialed, so a machine with several addresses shows the
     /// fallback walking down the list instead of one silent spinner.
     private var connectLabel: String {
@@ -584,7 +587,8 @@ struct SessionListView: View {
         }
         // A `.task` reruns each time a pushed session pops back: that return is the poll's
         // cheap list, not a second handshake.
-        .task { if !connected { await refresh() } }
+        // #3626: but after Forget one refresh each time: its handshake learns the key and lets the syncs go.
+        .task { if !connected || keyForgotten { await refresh() } }
         .task(id: busyWait) { await retryBusy() }
         // Restarted (a list at once) on a return, a foreground, a sheet closing, a verb's
         // `relist`, a mode change, the watch stream offered or refused (#775). Off, nil, while the
@@ -834,7 +838,8 @@ struct SessionListView: View {
     /// the 0x2d sync goes back to its own triggers.
     private func watchStates() async {
         let refused = await SessionWatch.run(transport, device: SessionWatch.device,
-                                             ready: { unreachable == nil && error == nil && !loading }, apply: show)
+                                             ready: { error == nil && !loading },
+                                             down: { unreachable != nil }, redial: { await refresh() }, apply: show)
         guard refused, !Task.isCancelled else { return }
         watchRetry = Date().addingTimeInterval(SessionWatch.retry)
         ops.remove(.watch)

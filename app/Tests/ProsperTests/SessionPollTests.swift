@@ -228,6 +228,33 @@ final class SessionPollTests: XCTestCase {
         XCTAssertEqual(r.applied, [])
     }
 
+    /// #3626: a wrong key and no secure answer are dialled again at once, which shows the card; no other failure is.
+    @MainActor
+    func testOnlyAKeyErrorIsDialledAgainAtOnce() async {
+        for (error, dials) in [(.wrongKey("m"), 1), (.noSecureAnswer, 1), (.hostUnreachable("x"), 0), (.notTailscale(.ownOutside), 0),
+                               (.notConnected, 0), (.server("no"), 0)] as [(TransportError, Int)] {
+            let mac = ScriptedMac([.success([a]), .failure(error), .success([a])]), redials = Box(0)
+            let r = await loop(mac, first: nil, shown: [a], redial: { redials.v += 1 }, stop: 2)
+            XCTAssertEqual(redials.v, dials, "\(error)")
+            XCTAssertEqual(r.waits, [5, SessionPoll.failureBackoff], "\(error)")
+            XCTAssertEqual(r.refused, [], "\(error)")
+        }
+    }
+
+    /// #3626: the redial found the Mac at another address: the next list goes there.
+    @MainActor
+    func testThePollFollowsTheRedial() async {
+        let old = ScriptedMac([.failure(TransportError.wrongKey("m"))]), new = ScriptedMac([.success([a])]), mac = Box(old), waits = Box(0)
+        await Task { @MainActor in
+            await SessionPoll.run(mac.v, mode: .live, first: nil, shown: { [] }, ready: { true }, apply: { _ in }, refused: { _ in },
+                                  redial: { mac.v = new }, sleep: { _ in
+                waits.v += 1
+                if waits.v == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+        }.value
+        XCTAssertEqual([old.lists, new.lists], [1, 1])
+    }
+
     /// Cancelled while a list is in flight: it is not applied, and the loop ends with no wait
     /// and no further request.
     @MainActor

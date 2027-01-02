@@ -29,8 +29,8 @@ enum SessionPoll {
     static func fastest(_ mode: UpdateMode) -> TimeInterval { mode == .live ? 5 : 15 }
     /// The longest a still list waits: a state label at most this old while the user looks.
     static func slowest(_ mode: UpdateMode) -> TimeInterval { mode == .live ? 30 : 120 }
-    /// An asleep or unreachable Mac: stop hammering.
-    static let failureBackoff: TimeInterval = 20
+    /// An asleep or unreachable Mac: stop hammering. Settable for tests.
+    static var failureBackoff: TimeInterval = 20
 
     /// #774: whether a poll moved the list. `last` is nil before the loop's first poll, which
     /// compares against what is shown: the first appearance's refresh lands after the task starts.
@@ -66,8 +66,10 @@ enum SessionPoll {
     /// `sleep` is the wait itself, settable for tests. #1028: `listedAt` the screen's last list,
     /// by `now`: one that lands in a wait (a refresh) pushes the next poll a full wait after it.
     /// #1034: while `down` (Can't reach) a poll is `redial` instead, at most once a failure backoff.
+    /// #3626: so is a poll that found a wrong key or no secure answer: that one says so, every other failure is quiet.
+    /// `t` is read at each list: a redial may have found the Mac at another address.
     @MainActor
-    static func run(_ t: SessionTransport, mode: UpdateMode, first: TimeInterval?, shown: () -> [DchSession],
+    static func run(_ t: @autoclosure () -> SessionTransport, mode: UpdateMode, first: TimeInterval?, shown: () -> [DchSession],
                     ready: () -> Bool, apply: ([DchSession]) -> Void, refused: (TransportError) -> Void,
                     down: () -> Bool = { false }, redial: () async -> Void = {},
                     listed: () async -> Void = {}, listedAt: () -> Date? = { nil }, now: () -> Date = Date.init,
@@ -99,10 +101,11 @@ enum SessionPoll {
                 continue
             }
             let list: [DchSession]
-            do { list = try await t.listSessions() } catch {
+            do { list = try await t().listSessions() } catch {
                 // #827: refused: its message on the error line, which holds the poll until a refresh.
                 if let e = error as? TransportError, e.isRefusal, !Task.isCancelled { refused(e) }
                 wait = failed(after: wait)
+                if TransportError.keyCard(error, host: "") != nil { await redial() }
                 continue
             }
             guard !Task.isCancelled else { return }   // cancelled mid-list: not applied
@@ -132,7 +135,9 @@ enum SessionWatch {
     /// Applies each list, adopts each sidekick pattern, and reopens a dead stream (silence, a
     /// dropped socket, an unreachable Mac) with backoff, never while `ready` is false. True when
     /// the Mac refused it (error 0x13) or closed it cleanly: the caller polls. False once cancelled.
-    static func run(_ t: SessionTransport, device: String?, ready: () -> Bool = { true },
+    /// #3626: `t`, `down` and `redial` as the poll's.
+    static func run(_ t: @autoclosure () -> SessionTransport, device: String?, ready: () -> Bool = { true },
+                    down: () -> Bool = { false }, redial: () async -> Void = {},
                     apply: ([DchSession]) -> Void) async -> Bool {
         var wait: TimeInterval = 0
         while !Task.isCancelled {
@@ -140,9 +145,15 @@ enum SessionWatch {
             guard !Task.isCancelled else { return false }
             let backoff = min(max(wait * 2, reopen), SessionPoll.failureBackoff)
             guard ready() else { wait = backoff; continue }
+            if down() {
+                guard wait >= SessionPoll.failureBackoff else { wait = SessionPoll.failureBackoff; continue }
+                await redial()
+                if !down() { wait = 0 }
+                continue
+            }
             var heard = false
             do {
-                for try await e in t.watch(device: device) {
+                for try await e in t().watch(device: device) {
                     heard = true
                     switch e {
                     case .list(let list): apply(list)
@@ -158,6 +169,7 @@ enum SessionWatch {
                 return true   // #827: the poll takes over, shows it and waits for a refresh
             } catch {
                 wait = heard ? reopen : backoff
+                if TransportError.keyCard(error, host: "") != nil { await redial() }
             }
         }
         return false
