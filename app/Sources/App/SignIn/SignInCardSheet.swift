@@ -28,6 +28,9 @@ extension SignInModel {
         case .over: return .says(.over, names)
         case .unknownMac: return .unknownMac
         case .problem(let problem): return .says(problem, names)
+        case .signedIn(let one, let problem):
+            let names = SignInNames(mac: names.mac, target: one.target)
+            return problem.map { endFailed($0, names) } ?? .signedIn(names, hasEnd: one.login != nil)
         case .request(let asked):
             let names = SignInNames(mac: names.mac, target: asked.request.target, session: asked.request.session)
             switch asked.target {
@@ -44,7 +47,7 @@ extension SignInModel {
         switch (shown.step, shown.text) {
         case (.signedIn, _):
             guard let endProblem else { return .signedIn(names, hasEnd: signedIn != nil) }
-            return SignInCard.says(endProblem, names).with([.init("Try Again", .end), .init("Done", .done)])
+            return endFailed(endProblem, names)
         case (.question, .of(.question)): return question.map { .passkey($0, names) } ?? .waiting
         // The question is still open, so the way on and the way out are both there.
         case (.question, .notStored): return SignInCard.says(.notStored, names).with([.init("Try Again", .tryAgain), .init("Refuse", .refuse(.short))])
@@ -57,6 +60,10 @@ extension SignInModel {
             let card = SignInCard.says(text, names, host: shown.host)
             return step != .over && card.choices.map(\.action) == [.done] ? card.with(stop) : card   // it goes on, such as `busy`
         }
+    }
+
+    private func endFailed(_ problem: Problem, _ names: SignInNames) -> SignInCard {
+        SignInCard.says(problem, names).with([.init("Try Again", .end), .init("Done", .done)])
     }
 
     private func names(_ mac: UUID?) -> SignInNames { SignInNames(mac: macs.first { $0.id == mac }?.name ?? "") }
@@ -86,6 +93,10 @@ struct SignInCardSheet: View {
     @State private var face: SignInModel.Face?
     @State private var form: Form?
     @State private var scans = false
+    /// #3683: when this card came in place of another, or the sheet with it.
+    @State private var changed: ContinuousClock.Instant
+    /// A finger on its way to the button that stood there before, such as Stop, opens nothing. The button looks as always.
+    static let settles: Duration = .milliseconds(500)
     /// Settable for tests.
     static var tellVoiceOver: () -> Void = { AccessibilityNotification.ScreenChanged().post() }
 
@@ -98,6 +109,7 @@ struct SignInCardSheet: View {
     init(model: SignInModel) {
         self.model = model
         _face = State(initialValue: model.face)
+        _changed = State(initialValue: model.now)
     }
 
     var body: some View {
@@ -121,7 +133,10 @@ struct SignInCardSheet: View {
             let isOther = new.of != face?.of && new.card != face?.card   // the same words again are no news
             face = new
             if let asked = form?.asked, asked.request.id != request(new.of)?.request.id { form = nil }   // another push was tapped
-            if isOther { Self.tellVoiceOver() }
+            if isOther {
+                changed = model.now
+                Self.tellVoiceOver()
+            }
         }
     }
 
@@ -134,7 +149,9 @@ struct SignInCardSheet: View {
     private func act(_ action: SignInCard.Action, _ source: SignInModel.Face.Source) {
         let asked = request(source)
         if case .shown(let shown) = source, model.shown != shown { return }   // a tap on what is not there any more
+        let isSettled = model.now - changed >= Self.settles
         switch action {
+        case .open where !isSettled, .signIn where !isSettled: break
         case .open: if let asked { model.open(asked.request, of: asked.mac) }
         case .refuse(let quiet): if let asked { model.refuse(asked.request, of: asked.mac, quiet) } else { model.refuse(quiet) }
         case .stop: model.refuse()

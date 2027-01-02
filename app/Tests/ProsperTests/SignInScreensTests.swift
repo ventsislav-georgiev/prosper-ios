@@ -84,6 +84,8 @@ import XCTest
     /// On the card, and only when it has come to rest: a tap while it moves is lost.
     private func press(_ label: String, times: Int = 1, line: UInt = #line) async throws {
         try await until("the card stands still", line: line) { sheet.map { !$0.isBeingPresented && !$0.isBeingDismissed } ?? false }
+        try await until("button \(label)", line: line) { button(label, card) != nil }
+        world.now += SignInCardSheet.settles   // #3683: a person who has read it
         try await tap(label, card, times: times, line: line)
     }
     private func noCard(line: UInt = #line) async throws { try await until("no card", line: line) { card == nil } }
@@ -388,9 +390,107 @@ import XCTest
         try world.open("wait").state("question", n: 4, ["question": S.question(["q": next, "rpId": "other.test"], host: "other.test")])
         for _ in 0..<80 where world.model.question?.q != next { await Task.yield() }
         XCTAssertEqual(world.model.question?.q, next)
+        world.now += SignInCardSheet.settles
         _ = old.accessibilityActivate()
         XCTAssertEqual(world.opened, [])
         try await until("the new one") { says("other.test") }
+    }
+
+    /// #3683: a finger that went for Stop comes down when the question is there. VoiceOver's press goes the same way, and counts after the time.
+    func testNoTapCountsRightAfterTheButtonsChanged() async throws {
+        try await home(nil, [request()])
+        func standing(_ label: String) async throws {
+            try await until("\(label) stands") { button(label, card) != nil && sheet?.isBeingPresented == false }
+        }
+        let row = try XCTUnwrap(world.row(world.studio)?.requests.first)
+        world.model.choose(row, of: world.studio)
+        try await standing(open)
+        world.now += .milliseconds(499)
+        try await tap(open, card)
+        XCTAssertEqual(world.count("open"), 0, "the sheet has just come")
+        world.now += .milliseconds(1)
+        try await tap(open, card)
+        XCTAssertEqual(world.count("open"), 1)
+        world.now += .seconds(5)
+        try await question()
+        try await standing(signIn)
+        XCTAssertEqual(button(signIn, card)?.accessibilityTraits.contains(.notEnabled), false, "it looks as always")
+        world.now += .milliseconds(499)
+        try await tap(signIn, card)
+        XCTAssertEqual(world.opened, [], "meant for Stop")
+        world.now += .milliseconds(1)
+        try await tap(signIn, card)
+        XCTAssertEqual(world.opened.count, 1)
+    }
+
+    /// #3683: Stop and Refuse wait for nothing.
+    func testStopCountsAtOnce() async throws {
+        try await home()
+        try await card1()
+        try await press(open)
+        try await until("waiting") { says("The agent is on its way") }
+        try await tap("Stop", card)
+        XCTAssertEqual(world.count("refuse"), 1)
+    }
+
+    /// #3683: signed in while nobody looked: a row in Home, and its card.
+    func testSignedInWhileClosedHasARowInHome() async throws {
+        try await home()
+        try await card1()
+        try await press(open)
+        try await press("Close")
+        try await noCard()
+        try world.open("open").state("signed_in", n: 2)
+        try await lists([request(Self.two, target: "billing")], logins: [login()])
+        let row = "Signed In: work-vault on Studio"
+        try await until("the row") { button(row, window) != nil }
+        try await until("beside the next") { button("A Sign-in Waits: billing on Studio", window) != nil }
+        XCTAssertNil(card, "it waits for a tap")
+        try await tap(row, window)
+        try await until("its card") { says("Signed in") && button("End Sign-in", card) != nil }
+        try await press("Done")
+        try await noCard()
+        try await until("seen") { button(row, window) == nil }
+    }
+
+    /// #3683: the clock of the row runs while Home is there, and its Mac is asked.
+    func testTheRowInHomeGoesByItself() async throws {
+        try await home()
+        try await card1()
+        try await press(open)
+        try await press("Close")
+        try await noCard()
+        try world.open("open").state("signed_in", n: 2)
+        try await lists([], logins: [login()])
+        let row = "Signed In: work-vault on Studio"
+        try await until("the row") { button(row, window) != nil }
+        world.store.machines[0].keys?.key?.state = .seen
+        try await until("no row of a Mac that is not trusted now") { !has("Signed In", window) }
+        world.store.update(world.studio) { $0.confirmed(SignInWorld.keys[0]) }
+        try await until("the row again") { button(row, window) != nil }
+        let asked = world.count("list")
+        try await rest()
+        await world.wake()
+        try await until("asked again") { world.count("list") == asked + 1 }
+        try world.open("list", world.studio).list()
+        try await until("no row") { button(row, window) == nil }
+    }
+
+    /// #3683: who saw it in Settings needs no row in Home.
+    func testTheRowInSettingsIsSeenToo() async throws {
+        try await home()
+        try await card1()
+        try await press(open)
+        try await press("Close")
+        try await noCard()
+        try world.open("open").state("signed_in", n: 2)
+        try await lists([], logins: [login()])
+        try await until("the login is known") { world.model.unseen.first?.login == "lo-7" }
+        window.isHidden = true
+        show(NavigationStack { SignInsPage(model: world.model) })
+        window.frame.size.height = 3000
+        try await until("seen") { world.model.unseen.isEmpty }
+        XCTAssertTrue(has("End the sign-in to work-vault", window))
     }
 
     /// VoiceOver starts anew on each card, and not because another list came.
@@ -755,9 +855,13 @@ import XCTest
         try world.open("list", world.attic).fail(SignInUnready.macTooOld)
         await world.turns()
         let asked = try XCTUnwrap(world.row(world.studio)?.requests.first), model = world.model!
+        world.defaults.set(try JSONEncoder().encode([SignInModel.Unseen(mac: world.studio, target: "billing", session: "api", asked: 1, login: "lo-7", until: .distantFuture)]), forKey: SignInModel.unseenKey)
+        let done = SignInModel(store: world.store, parts: .init(macs: world, marks: world.defaults))
+        done.start(LiveStatus(defaults: world.defaults, client: { nil }))
         var screens: [(String, () -> Void, () -> AnyView)] = [
             ("home", {}, { AnyView(HomeView(store: self.world.store, signIn: SignInModel(store: self.world.store, parts: .init(macs: self.world)))) }),
             ("home-row", {}, { AnyView(NavigationStack { List { SignInHomeRow(model: model); Label("Remote Terminal", systemImage: "terminal"); Label("Settings", systemImage: "gearshape") }.navigationTitle("Prosper") }) }),
+            ("home-signed-in", {}, { AnyView(NavigationStack { List { SignInHomeRow(model: done); Label("Remote Terminal", systemImage: "terminal"); Label("Settings", systemImage: "gearshape") }.navigationTitle("Prosper") }) }),
             ("sign-ins", {}, { AnyView(NavigationStack { SignInsPage(model: model) }) }),
             ("settings-row", {}, { AnyView(NavigationStack { List { Section { NavigationLink("Sign-ins") { EmptyView() } } footer: { Text(verbatim: model.settingsNote) } }.navigationTitle("Settings") }) }),
             ("card-1", { model.choose(asked, of: self.world.studio) }, { AnyView(SignInCardSheet(model: model)) }),

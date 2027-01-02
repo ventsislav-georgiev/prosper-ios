@@ -51,6 +51,8 @@ struct SignInsScreen: View {
     /// #3636: requests nobody has opened yet, of every Mac.
     var waiting: [SignInModel.Waiting] = []
     var choose: (SignInModel.Waiting) -> Void = { _ in }
+    /// #3683: the row of a login is on the screen.
+    var seen: (SignInMac.ID, String) -> Void = { _, _ in }
     var time = Date.FormatStyle.dateTime.hour().minute()
     let act: (Action) -> Void
     /// Only `end`, `endAll` and `switchOff`.
@@ -82,7 +84,7 @@ struct SignInsScreen: View {
                         Text(verbatim: note.text)
                     } else if let logins = mac.logins {
                         if logins.isEmpty { Text("Nothing is signed in.").foregroundStyle(.secondary) }
-                        ForEach(logins) { row($0, mac) }
+                        ForEach(logins) { login in row(login, mac).onAppear { seen(mac.id, login.id) } }
                         if !logins.isEmpty { endAll(mac) }
                     } else {
                         Text(verbatim: "Prosper could not read what is signed in on \(mac.name).")

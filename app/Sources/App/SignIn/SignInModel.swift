@@ -100,6 +100,8 @@ enum SignInNote {
             /// No saved Mac with a confirmed key goes with the push.
             case unknownMac
             case problem(Problem)
+            /// #3683: the row "Signed In" of Home was tapped. The problem: why "End Sign-in" did not end it.
+            case signedIn(Unseen, Problem?)
         }
         /// nil for `unknownMac` alone.
         let mac: UUID?, what: What
@@ -107,6 +109,19 @@ enum SignInNote {
     }
     struct Login: Equatable, PasskeyPrivate {
         let mac: UUID, id: String
+        var sizes: KeyValuePairs<String, Int> { [:] }
+    }
+
+    /// #3683: it ended as signed in while its card was closed.
+    struct Unseen: Identifiable, Equatable, Codable, PasskeyPrivate {
+        let mac: UUID, target: String
+        /// Of the request, to find the login. nil: iOS ended the app in between, and nobody knows them any more.
+        let session: String?, asked: Int?
+        /// As the Mac's list had it, once that is sure.
+        var login: String?
+        /// The login's own end, as far as it is known.
+        var until: Date
+        var id: String { "\(mac) \(target) \(session ?? "") \(asked ?? 0)" }
         var sizes: KeyValuePairs<String, Int> { [:] }
     }
 
@@ -124,6 +139,13 @@ enum SignInNote {
     private var comesBack = false
     /// #3636: the page of Check said that the extension runs there.
     @Published private(set) var isChecked: Bool
+
+    /// #3683: for the rows of Home, until they were seen. They outlive a restart, as the requests do that the Mac lists again.
+    @Published private(set) var unseen: [Unseen] {
+        didSet { if unseen != oldValue { parts.marks.set(try? JSONEncoder().encode(unseen), forKey: Self.unseenKey) } }
+    }
+    /// How long one stays whose end the Mac has not said: as long as a Mac keeps a login that nobody uses.
+    static let unseenLimit: TimeInterval = 8 * 3600
 
     /// Between two lists of one Mac that only the coming to the front asks for.
     static let floor: Duration = .seconds(30)
@@ -151,6 +173,7 @@ enum SignInNote {
         let parts = parts ?? SignInParts(macs: SavedSignInMacs(store: store))
         (self.store, self.parts) = (store, parts)
         isChecked = parts.marks.bool(forKey: Self.checkedKey)
+        unseen = parts.marks.data(forKey: Self.unseenKey).flatMap { try? JSONDecoder().decode([Unseen].self, from: $0) } ?? []
         flow = SignInFlow(macs: parts.macs, handover: parts.handover, records: parts.records, openSafari: parts.openSafari,
                           now: parts.now, date: parts.date, nap: parts.nap, known: parts.known)
     }
@@ -192,6 +215,7 @@ enum SignInNote {
         flowReturned()
         hold()
         sort()
+        sweep()
         if isUnread {
             isUnread = false
             Task { await ended() }
@@ -232,12 +256,45 @@ enum SignInNote {
         if let way = flow.underWay { key = way.mac }
         guard let new, new.step != old, new.step == .signedIn || new.step == .over else { return }
         if let (mac, request) = current { change(mac) { $0.requests.removeAll { $0.id == request.id } } }   // #3636: it waits no more, also until the list is read
+        if isAway, new.step == .signedIn { keep(new) }
         if isAway { Task { leftAway() } }   // not inside the publish
         isUnread = parts.isBehind()
         if !isUnread { Task { await ended() } }
     }
 
-    /// #3636: nobody looks at its card, so nothing of it stays. What is signed in stands in Settings.
+    /// #3683: a row in Home says so.
+    private func keep(_ new: SignInShown) {
+        guard let mac = current?.mac ?? paired().first(where: { $0.key?.hash == key })?.id else { return }
+        changes[mac, default: 0] += 1   // a list from before it does not have it, and would take the row away
+        unseen.append(Unseen(mac: mac, target: new.target, session: current?.request.session, asked: current?.request.asked, until: parts.date() + Self.unseenLimit))
+    }
+
+    /// #3683: what the Mac lists now: the login of a row, or that it is not there any more.
+    private func learn(_ id: UUID, _ logins: [SignInList.Login]) {
+        unseen = unseen.compactMap { one in
+            guard one.mac == id else { return one }
+            let rows = logins.filter { Self.isOf($0, one.target, one.session, one.asked) && (one.login == nil || $0.id == one.login) }
+            guard !rows.isEmpty else { return nil }
+            var one = one
+            if rows.count == 1, one.session != nil {
+                one.login = rows[0].id
+                if let until = rows[0].until { one.until = Date(timeIntervalSince1970: Double(until)) }
+            }
+            return one
+        }
+    }
+
+    /// #3683: a login whose time is over, also when its Mac cannot be asked.
+    private func sweep() {
+        let date = parts.date()
+        unseen.removeAll { $0.until <= date }
+    }
+
+    private static func isOf(_ login: SignInList.Login, _ target: String, _ session: String?, _ asked: Int?) -> Bool {
+        login.target == target && (session == nil || login.session == session) && login.since >= asked ?? 0 && login.state == .signedIn
+    }
+
+    /// #3636: nobody looks at its card, so nothing of it stays. What is signed in stands in Settings, and until it was seen in Home.
     private func leftAway() {
         guard isAway, !isUnderWay else { return }
         flow.done()
@@ -307,6 +364,7 @@ enum SignInNote {
         if let id = card?.mac, !isHere(id) { card = nil }
         if let id = signedIn?.mac, !isHere(id) { signedIn = nil }
         askedAt = askedAt.filter { isHere($0.key) }
+        unseen.removeAll { one in !store.machines.contains { $0.id == one.mac } }
     }
 
     private func change(_ id: UUID, _ body: (inout Mac) -> Void) {
@@ -346,7 +404,9 @@ enum SignInNote {
                     mac.signedIn = SignInMac(id: id, name: mac.name, logins: nil)
                 }
             }
-            if case .success = found { return .list } else { return .failed }
+            guard case .success(let list) = found else { return .failed }
+            learn(id, list.logins)
+            return .list
         }
         return .brokenOff
     }
@@ -499,7 +559,19 @@ enum SignInNote {
     /// #3636: the row in Home.
     func comeBack() { isAway = false }
 
-    static let checkHost = SignInTargetDraft.google.signin, checkedKey = "signIn.checked"
+    /// #3683: the row "Signed In" in Home. Its card is there, so it was seen.
+    func look(_ one: Unseen) {
+        unseen.removeAll { $0.id == one.id }
+        card = Card(mac: one.mac, what: .signedIn(one, nil))
+    }
+
+    /// #3683: its row in Settings is on the screen.
+    func saw(_ login: String, of mac: UUID) { unseen.removeAll { $0.mac == mac && $0.login == login } }
+
+    /// #3683: the time of the taps on the card.
+    var now: ContinuousClock.Instant { parts.now() }
+
+    static let checkHost = SignInTargetDraft.google.signin, checkedKey = "signIn.checked", unseenKey = "signIn.unseen"
 
     /// #3636: "Check": the page of the extension without a question. A sign-in under way has its question for that page, so it comes first.
     func check() {
@@ -513,9 +585,10 @@ enum SignInNote {
     /// The person wants to see the rows now.
     func refresh(_ mac: UUID) { Task { await ask(mac) } }
 
-    /// #3636: as long as a request stands in Home: one that is over, or that was answered elsewhere, goes away by itself.
+    /// #3636: as long as a request or a "Signed In" stands in Home: one that is over, or that was answered elsewhere, goes away by itself.
     func watch(_ mac: UUID) async {
         while !Task.isCancelled {
+            sweep()
             await parts.nap(Self.floor)
             if !Task.isCancelled, !parts.isBehind() { refresh(mac) }
         }
@@ -526,6 +599,13 @@ enum SignInNote {
         let isOfCard = signedIn == Login(mac: mac, id: login)
         send(.end(login: login), to: mac, as: "end \(mac) \(login)", { try SignInWire.ended($0, $1) }) { [self] result in
             take(result, login, mac)
+            if case .signedIn(let one, _)? = card?.what, Login(mac: one.mac, id: one.login ?? "") == Login(mac: mac, id: login) {   // #3683
+                switch result {
+                case .success(let ended) where ended.left == 0: done()
+                case .success: card = Card(mac: mac, what: .signedIn(one, .text(.endFailed)))
+                case .failure(let error): card = Card(mac: mac, what: .signedIn(one, problem(error, macs.first { $0.id == mac }?.name ?? "")))
+                }
+            }
             guard isOfCard, signedIn == Login(mac: mac, id: login) else { return }
             switch result {
             case .success(let ended): if ended.left == 0 { done() } else { endProblem = .text(.endFailed) }
@@ -536,14 +616,23 @@ enum SignInNote {
 
     /// "End Sign-in" on the card "Signed in".
     func endSignedIn() {
-        if let signedIn { end(signedIn.id, of: signedIn.mac) }
+        if case .signedIn(let one, _)? = card?.what {
+            if let login = one.login { end(login, of: one.mac) }
+        } else if let signedIn {
+            end(signedIn.id, of: signedIn.mac)
+        }
     }
 
     func endAll(_ mac: UUID) {
         send(.endAll, to: mac, as: "end all \(mac)", { try SignInWire.ended($0, $1) }) { [self] result in
             take(result, nil, mac)
             if case .success(let ended) = result {
-                if ended.left > 0 { Task { await askAnew(mac) } } else if signedIn?.mac == mac { done() }   // `left` does not say which
+                guard ended.left == 0 else {   // `left` does not say which
+                    Task { await askAnew(mac) }
+                    return
+                }
+                unseen.removeAll { $0.mac == mac }
+                if signedIn?.mac == mac { done() }
             }
         }
     }
@@ -557,7 +646,9 @@ enum SignInNote {
                 case .failure(let error): $0.problem = problem(error, $0.name)
                 }
             }
-            if case .success = result, signedIn?.mac == mac { done() }
+            guard case .success = result else { return }
+            unseen.removeAll { $0.mac == mac }
+            if signedIn?.mac == mac { done() }
         }
     }
 
@@ -589,9 +680,7 @@ enum SignInNote {
         guard let mac = paired().first(where: { $0.key?.hash == key })?.id else { return }
         await askAnew(mac)
         guard shown?.step == .signedIn, let (own, request) = current, own == mac else { return }
-        let rows = (macs.first { $0.id == mac }?.signedIn.logins ?? []).filter {
-            $0.target == request.target && $0.session == request.session && $0.since >= request.asked && $0.state == .signedIn
-        }
+        let rows = (macs.first { $0.id == mac }?.signedIn.logins ?? []).filter { Self.isOf($0, request.target, request.session, request.asked) }
         signedIn = rows.count == 1 ? Login(mac: mac, id: rows[0].id) : nil
     }
 }

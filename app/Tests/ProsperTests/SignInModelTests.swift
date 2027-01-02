@@ -974,6 +974,201 @@ private typealias World = SignInWorld
         XCTAssertFalse(world.model.isAway)
     }
 
+    // MARK: #3683, signed in while the card was closed
+
+    /// The card was closed on the way, and then it is signed in. Studio has not been asked yet what it lists.
+    private func signedInAway(_ world: World, _ request: SignInList.Request) async throws {
+        world.model.open(request, of: world.studio)
+        await world.turns()
+        world.model.closed()
+        try world.open("open").state("signed_in", n: 5)
+        await world.turns()
+        XCTAssertNil(world.model.shown)
+        XCTAssertNil(world.model.card, "no card comes by itself")
+        XCTAssertEqual(world.model.unseen.map(\.target), ["work-vault"])
+    }
+    private func login(until: Int) -> [String: Any] { login().merging(["until": until]) { $1 } }
+
+    func testSignedInWhileItsCardWasClosedStaysUntilItWasSeen() async throws {
+        let (world, request) = try await listed()
+        try await signedInAway(world, request)
+        await world.lists(logins: [login()])
+        XCTAssertEqual(world.model.unseen.first?.login, "lo-1")
+        world.make()
+        XCTAssertEqual(world.model.unseen.map(\.login), ["lo-1"], "after a restart")
+        await world.start()
+        await world.lists(logins: [login()])
+        let one = try XCTUnwrap(world.model.unseen.first)
+        world.model.look(one)
+        XCTAssertEqual(world.model.card, .init(mac: world.studio, what: .signedIn(one, nil)))
+        XCTAssertEqual(world.model.face?.card, .signedIn(SignInNames(mac: "Studio", target: "work-vault")))
+        XCTAssertEqual(world.model.unseen, [])
+
+        world.model.end("lo-2", of: world.studio)
+        await world.turns()
+        try world.open("end").say(["ended": 1, "left": 0])
+        await world.turns()
+        XCTAssertEqual(world.model.card?.what, .signedIn(one, nil), "the end of another")
+        world.model.endSignedIn()
+        await world.turns()
+        XCTAssertEqual(try world.open("end").fields["login"] as? String, "lo-1")
+        try world.open("end").say(["ended": 0, "left": 1])
+        await world.turns()
+        XCTAssertEqual(world.model.card?.what, .signedIn(one, .text(.endFailed)))
+        XCTAssertEqual(world.model.face?.card.choices.map(\.action), [.end, .done])
+        world.model.endSignedIn()
+        await world.turns()
+        try world.open("end").fail()
+        await world.turns()
+        guard case .signedIn(one, .way)? = world.model.card?.what else { return XCTFail("\(String(describing: world.model.face?.card))") }
+        world.model.endSignedIn()
+        await world.turns()
+        try world.open("end").say(["ended": 1, "left": 0])
+        await world.turns()
+        XCTAssertNil(world.model.card)
+        world.make()
+        XCTAssertEqual(world.model.unseen, [], "seen is seen, also after a restart")
+    }
+
+    /// Only that one: not what the person saw end, and not what was refused.
+    func testNoRowForWhatWasSeenOrCameToNothing() async throws {
+        let (world, request) = try await listed()
+        try await signedIn(world, request)
+        XCTAssertEqual(world.model.unseen, [], "its card is there")
+        world.model.done()
+        world.model.open(request, of: world.studio)
+        await world.turns()
+        world.model.closed()
+        world.model.refuse()
+        await world.turns()
+        XCTAssertNil(world.model.shown)
+        XCTAssertEqual(world.model.unseen, [])
+    }
+
+    /// Its time, by the clock of the test: as the Mac said it, and without a word of the Mac too.
+    func testTheRowGoesWhenTheSignInIsOver() async throws {
+        for (isListed, life) in [(true, 100.0), (false, SignInModel.unseenLimit)] {
+            for isBack in [false, true] {
+                let (world, request) = try await listed(), ends = world.date + life
+                try await signedInAway(world, request)
+                if isListed { await world.lists(logins: [login(until: Int(ends.timeIntervalSince1970))]) } else { try world.open("list", world.studio).fail() }
+                let watch = Task { await world.model.watch(world.studio) }
+                await world.turns()
+                for (date, want) in [(ends - 1, 1), (ends, 0)] {
+                    world.date = date
+                    if isBack { await world.front() } else { await world.wake() }
+                    XCTAssertEqual(world.model.unseen.count, want, "listed \(isListed), back \(isBack)")
+                }
+                watch.cancel()
+                await world.wake()
+            }
+        }
+    }
+
+    func testTheRowGoesWithTheLoginAndTheMac() async throws {
+        typealias Way = (String, @MainActor (World) async throws -> Void)
+        let ways: [Way] = [
+            ("not listed any more", { world in
+                world.model.refresh(world.studio)
+                await world.turns()
+                await world.lists(logins: [self.login("lo-2")])   // of the same target and session, and not that one
+            }),
+            ("seen in Settings", { world in world.model.saw("lo-1", of: world.studio) }),
+            ("End All", { world in
+                world.model.endAll(world.studio)
+                await world.turns()
+                try world.open("end").say(["ended": 1, "left": 0])
+            }),
+            ("turned off", { world in
+                world.model.switchOff(world.studio)
+                await world.turns()
+                try world.open("switch").say(["on": false])
+            }),
+            ("the Mac was removed", { world in world.store.machines.removeAll { $0.id == world.studio } }),
+        ]
+        for (name, way) in ways {
+            let (world, request) = try await listed()
+            try await signedInAway(world, request)
+            await world.lists(logins: [login()])
+            world.model.refresh(world.studio)
+            await world.turns()
+            try world.open("list", world.studio).fail()
+            await world.turns()
+            world.model.saw("lo-1", of: world.attic)
+            world.model.saw("lo-2", of: world.studio)
+            XCTAssertEqual(world.model.unseen.map(\.login), ["lo-1"], "\(name): a Mac that does not answer says nothing")
+            try await way(world)
+            await world.turns()
+            XCTAssertEqual(world.model.unseen, [], name)
+        }
+    }
+
+    /// A list from before the end does not have the login yet.
+    func testAnOldListDoesNotTakeTheRow() async throws {
+        let (world, request) = try await listed()
+        world.model.open(request, of: world.studio)
+        await world.turns()
+        world.model.closed()
+        world.model.refresh(world.studio)
+        await world.turns()
+        let old = try world.open("list", world.studio)
+        world.isBehind = true   // so the end itself asks for no list
+        try world.open("open").state("signed_in", n: 5)
+        await world.turns()
+        old.list()
+        await world.turns()
+        XCTAssertEqual(world.model.unseen.count, 1)
+        await world.lists(logins: [login()])
+        XCTAssertEqual(world.model.unseen.map(\.login), ["lo-1"])
+    }
+
+    /// Two logins could be it: the row stays, and its card has no End.
+    func testARowOfWhichNobodyKnowsTheLogin() async throws {
+        let (world, request) = try await listed()
+        try await signedInAway(world, request)
+        await world.lists(logins: [login(), login("lo-2"), login("lo-3", session: "web")])
+        let one = try XCTUnwrap(world.model.unseen.first)
+        XCTAssertNil(one.login)
+        world.model.look(one)
+        XCTAssertEqual(world.model.face?.card.choices.map(\.action), [.done])
+    }
+
+    /// iOS ended the app while the person was in Safari: the session is not known any more, and the row comes all the same.
+    func testARowAfterARestartInTheMiddle() async throws {
+        let (world, request) = try await listed()
+        try await asked(world, request)
+        world.model.signIn()
+        await world.behind()
+        world.make()
+        await world.start()
+        XCTAssertTrue(world.model.isUnderWay, "as its record says")
+        world.model.closed()
+        try world.open("wait").state("signed_in", n: 5)
+        await world.turns()
+        XCTAssertEqual(world.model.unseen.map(\.mac), [world.studio])
+        await world.front()
+        await world.lists(logins: [login()])
+        XCTAssertEqual(world.model.unseen.map(\.login), [nil], "the card must not end the wrong one")
+    }
+
+    /// Another sign-in is under way and closed: the row's card lies over it and ends nothing of it.
+    func testTheRowBesideAnotherSignIn() async throws {
+        let (world, request) = try await listed()
+        try await signedInAway(world, request)
+        await world.lists([self.request(Self.two, target: "billing")], logins: [login()])
+        world.model.open(try XCTUnwrap(world.row(world.studio)?.requests.first), of: world.studio)
+        await world.turns()
+        world.model.closed()
+        let one = try XCTUnwrap(world.model.unseen.first, "the new one does not take the row away")
+        world.model.look(one)
+        XCTAssertEqual(world.model.card?.what, .signedIn(one, nil))
+        world.model.done()
+        XCTAssertNil(world.model.card)
+        XCTAssertTrue(world.model.isUnderWay)
+        XCTAssertTrue(world.model.isAway)
+        XCTAssertEqual(world.count("refuse"), 0)
+    }
+
     func testABrokenOffListThatEndsLate() async throws {
         let world = world()
         await world.start()

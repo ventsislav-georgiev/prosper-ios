@@ -53,7 +53,8 @@ struct SignInRow: View {
     }
 }
 
-/// #3636: the one row of Home, only while something waits: the sign-in under way, else the first request.
+/// #3636: the one row of Home, only while something waits: the sign-in under way, else the first request. #3683: under it what was signed in
+/// while nobody looked.
 struct SignInHomeRow: View {
     @ObservedObject var model: SignInModel
     var body: some View {
@@ -67,6 +68,15 @@ struct SignInHomeRow: View {
                     .task(id: first.mac) { await model.watch(first.mac) }
             }
         }
+        let unseen = model.unseen.filter { one in model.macs.contains { $0.id == one.mac } }
+        if !unseen.isEmpty {
+            Section {
+                ForEach(unseen) { one in
+                    SignInRow(title: "Signed In", names: SignInNames(mac: model.macs.first { $0.id == one.mac }?.name ?? "", target: one.target)) { model.look(one) }
+                        .task(id: one.mac) { await model.watch(one.mac) }
+                }
+            }
+        }
     }
 }
 
@@ -78,7 +88,7 @@ struct SignInsPage: View {
     var body: some View {
         SignInsScreen(setup: model.setup, store: model.targets, macs: model.macs.map(\.signedIn),
                       notes: Dictionary(uniqueKeysWithValues: model.macs.compactMap { mac in model.note(mac).map { (mac.id, $0) } }),
-                      waiting: model.waiting, choose: { model.choose($0.request, of: $0.mac) }, act: act, send: send)
+                      waiting: model.waiting, choose: { model.choose($0.request, of: $0.mac) }, seen: { model.saw($1, of: $0) }, act: act, send: send)
             .onAppear { model.macs.forEach { model.refresh($0.id) } }
             .onChange(of: model.macs.map(\.id)) { old, new in new.filter { !old.contains($0) }.forEach { model.refresh($0) } }
             .modifier(ScanCode(store: model.store, isOn: $scans))
