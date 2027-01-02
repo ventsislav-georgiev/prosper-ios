@@ -28,6 +28,8 @@ enum PageTrouble: Error {
     case mac(PageRefusal)
     /// Its `ops` lack the words.
     case macTooOld
+    /// #3720: a picture is asked only from a Mac whose key a person confirmed.
+    case notConfirmed
     /// The Mac was not reached, or the link went: what TransportError.message takes.
     case link(any Error)
     /// What `open` gave is not a page that may be loaded here.
@@ -50,10 +52,12 @@ struct PageBlock: Equatable, Identifiable, Sendable {
     let id, title: String
     /// Scheme, host and port alone.
     let address: String
-    /// Only `page` can be opened here.
+    /// `page` can be opened here, and `picture` with `hasPictures`.
     let way: Way
     let state: State
     var isStrict = false, isMine = false, isTaken = false
+    /// #3720: the Mac that listed it gives pictures to this phone. From its `ops`, never from the row.
+    var hasPictures = false
 
     var spot: PageSpot? { PageSpot(URL(string: address)) }
 
@@ -141,20 +145,24 @@ enum PageWire {
 extension ProsperTransport {
     /// #3517: the browser blocks of a session.
     func pages(of session: String) async throws -> [PageBlock] {
-        let reply = try await askPage(PageWire.request("list", session), needs: [.blocks])
+        let (reply, words) = try await askPage(PageWire.request("list", session), needs: [.blocks])
         guard let rows = reply["blocks"] as? [[String: Any]] else { throw PageTrouble.mac(.unreadable) }
-        return rows.compactMap(PageBlock.init)
+        return rows.compactMap(PageBlock.init).map { row in
+            var block = row
+            block.hasPictures = words.contains(.look)
+            return block
+        }
     }
 
     /// #3517: the whole address of one. Only from a Mac that carries too: without that it is of no use here.
     func page(_ block: String, of session: String) async throws -> PageAddress {
-        let reply = try await askPage(PageWire.request("open", session, ["block": block]), needs: [.blocks, .carry])
+        let reply = try await askPage(PageWire.request("open", session, ["block": block]), needs: [.blocks, .carry]).reply
         guard let address = PageAddress(reply) else { throw PageTrouble.badAddress }
         return address
     }
 
     /// On a connection of its own, after the 0x18 that came on it: a Mac without the words would not answer at all.
-    private func askPage(_ request: Data, needs: Set<MachineInfo.PageWord>) async throws -> [String: Any] {
+    private func askPage(_ request: Data, needs: Set<MachineInfo.PageWord>) async throws -> (reply: [String: Any], words: Set<MachineInfo.PageWord>) {
         let link = try await link(), conn = link.conn
         defer { conn.cancel() }
         guard let info = await hello(link) else { throw TransportError.hostUnreachable("no handshake") }
@@ -162,9 +170,9 @@ extension ProsperTransport {
         conn.send(content: request, completion: .contentProcessed { _ in })
         return try await withDeadline(seconds: replyDeadline ?? PageWire.limit) {
             var buf = Data()
-            return try PageWire.reply(try await withTaskCancellationHandler {
+            return (try PageWire.reply(try await withTaskCancellationHandler {
                 try await FrameCodec.read(from: conn, &buf, max: PageWire.piece)
-            } onCancel: { conn.cancel() })
+            } onCancel: { conn.cancel() }), info.pages)
         }
     }
 }

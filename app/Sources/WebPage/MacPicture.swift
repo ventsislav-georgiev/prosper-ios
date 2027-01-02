@@ -10,6 +10,8 @@ import Network
         let image: CGImage
         /// What `tap` takes.
         let number: UInt32
+        /// Another number: another page, or the same one loaded anew.
+        let page: UInt32
         /// Dots for each point of the page.
         let scale: Double
         /// Of the part that is seen, and how far it is scrolled, in points of the page.
@@ -32,6 +34,8 @@ import Network
     @Published private(set) var isActing = false
     /// How the last act of the person ended, when it was not done.
     @Published private(set) var word: PageAnswer.Word?
+    /// #3720: with `stale`: the same answer said that the person has the page now.
+    private(set) var isStaleTaken = false
 
     private let block: PageBlock, session: String, transport: ProsperTransport
     private let time: PageTime, waits = BackoffPolicy(), rand: () -> Double
@@ -197,7 +201,7 @@ import Network
             if new.page != page { (page, field, rest) = (new.page, nil, nil) }   // before the picture is there: no text goes to another page
             guard let image = await Task.detached(priority: .userInitiated, operation: { new.image() }).value else { throw PageTrouble.mac(.unreadable) }
             try Task.checkCancellation()
-            picture = Shown(image: image, number: new.number, scale: new.scale,
+            picture = Shown(image: image, number: new.number, page: new.page, scale: new.scale,
                             size: CGSize(width: Double(new.width) / new.scale, height: Double(new.height) / new.scale), scroll: new.scroll)
             (state, trouble) = (.shown, nil)
             look(after: new.number)
@@ -256,6 +260,7 @@ import Network
         acting?.cancel()
         (acting, isActing) = (nil, false)
         if let taken = answer.taken { isTaken = taken }
+        isStaleTaken = answer.word == .stale && answer.taken == true
         if movesFocus || answer.word == .stale || answer.word == .unanswered { field = answer.field }
         if answer.word != .done { word = answer.word }
         _ = scrollOn()

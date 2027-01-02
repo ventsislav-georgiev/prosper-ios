@@ -147,11 +147,12 @@ enum PictureWire {
 }
 
 extension ProsperTransport {
-    /// #3521: a connection for `look` and `act`: to port 8772 under the Mac's key, and with the word in the 0x18 that came on it.
+    /// #3521: a connection for `look` and `act`: to port 8772 under a key that a person confirmed, and with the word in the 0x18 that came on it.
     func pictures() async throws -> NWConnection {
         let link = try await link(), conn = link.conn
         do {
-            guard link.key != nil else { throw PageTrouble.macTooOld }   // port 8771 never has the word
+            guard let key = link.key else { throw PageTrouble.macTooOld }   // port 8771 never has the word
+            guard SavedMacs.isConfirmed(key.hash) else { throw PageTrouble.notConfirmed }
             guard let info = await hello(link) else { throw TransportError.hostUnreachable("no handshake") }
             guard MachineInfo.supports(info.proto), info.pages.contains(.look) else { throw PageTrouble.macTooOld }
             return conn

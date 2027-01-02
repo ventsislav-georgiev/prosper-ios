@@ -240,6 +240,11 @@ enum SavedMacs {
     static func find(_ id: UUID) -> Machine? {
         read().flatMap { try? JSONDecoder().decode([Machine].self, from: $0) }?.first { $0.id == id }
     }
+
+    /// #3720: whether a person compared this key at the Mac, in whichever entry: two can be the same Mac.
+    static func isConfirmed(_ hash: String) -> Bool {
+        read().flatMap { try? JSONDecoder().decode([Machine].self, from: $0) }?.contains { $0.key == MacKey(hash: hash, state: .confirmed) } == true
+    }
 }
 
 /// #2945: whose key a transport asks for at each connect. No default: a caller that forgot its Mac would stay plain.

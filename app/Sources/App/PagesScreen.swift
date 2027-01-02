@@ -20,6 +20,7 @@ enum PageText {
         case .mac(.moved): "The page on \(mac) went to another address."
         case .mac(.noAnswer): "Nothing answers at \(at) on \(mac). Is the server still running?"
         case .mac(.full): "Too many connections to this page. Close it on your other device, or try again."
+        case .notConfirmed: "\(PairText.scans ? "Scan" : "Type") the code of \(mac) first, so that this iPhone knows it is your Mac. \(PairText.place)"
         case .mac(.version), .macTooOld: "This needs a newer Prosper on \(mac)."
         case .portTaken: "\(at.prefix(1).uppercased() + at.dropFirst()) is in use on this iPhone, so the page cannot open. Close the other app, then try again."
         case .link(let error): link(error, mac, isShown)
@@ -39,6 +40,7 @@ enum PageText {
     static func why(_ block: PageBlock, mac: String) -> String? {
         switch (block.way, block.state) {
         case (.page, _): nil
+        case (.picture, _) where block.hasPictures: nil
         case (.picture, _), (.none, .page): onlyThere(mac)
         case (.none, .loading): "The page is still loading on \(mac)."
         case (.none, _): line(.mac(.noPage), mac: mac, port: nil)
@@ -67,7 +69,9 @@ enum PageText {
     @Published private(set) var blocks: [PageBlock] = []
     @Published private(set) var isAsking = false
     @Published var isListShown = false
-    @Published private(set) var open: OpenPage?
+    /// The one over the terminal, of either kind.
+    @Published private(set) var shown: PageOnScreen?
+    var open: OpenPage? { shown as? OpenPage }
 
     let mac: String
     /// A line over the terminal.
@@ -76,18 +80,21 @@ enum PageText {
     var onCover: (Bool) -> Void = { _ in }
     /// Whether nothing else is over the terminal by now.
     var isFree: () -> Bool = { true }
-    private let list: (() async throws -> [PageBlock])?, make: (PageBlock) -> OpenPage
+    private let list: (() async throws -> [PageBlock])?, make: (PageBlock) -> PageOnScreen
     private var turn = 0, picked: PageBlock?, isCovering = false
 
     /// `list` nil: not a Mac (the demo), so there are none and no link is one.
-    init(mac: String, list: (() async throws -> [PageBlock])?, make: @escaping (PageBlock) -> OpenPage) {
+    init(mac: String, list: (() async throws -> [PageBlock])?, make: @escaping (PageBlock) -> PageOnScreen) {
         (self.mac, self.list, self.make) = (mac, list, make)
     }
 
     convenience init(mac: String, session: String, transport: SessionTransport) {
         let t = transport as? ProsperTransport
         self.init(mac: mac, list: t.map { t in { try await t.pages(of: session) } }) { block in
-            OpenPage(block, mac: mac, page: MacPage(block, session: session, transport: t!))   // a block comes from `list` alone
+            let t = t!   // a block comes from `list` alone
+            return block.way == .picture
+                ? OpenPicture(block, mac: mac, page: MacPicture(block, session: session, transport: t)) { try await t.pages(of: session) }
+                : OpenPage(block, mac: mac, page: MacPage(block, session: session, transport: t))
         }
     }
 
@@ -173,8 +180,8 @@ enum PageText {
     private func start(_ block: PageBlock) {
         cover()
         let page = make(block)
-        page.onClosed = { [weak self] in self?.open = nil }
-        open = page
+        page.onClosed = { [weak self] in self?.shown = nil }
+        shown = page
         page.start()
     }
 
@@ -184,66 +191,96 @@ enum PageText {
     func end() {
         turn += 1
         (isAsking, picked, isListShown) = (false, nil, false)
-        open?.close()
+        shown?.close()
+    }
+}
+
+/// #3720: what the screen around a page (OpenPage) and that around its pictures (OpenPicture) share: one at a time, and the app that comes and goes.
+@MainActor class PageOnScreen: ObservableObject, Identifiable {
+    let block: PageBlock, mac: String
+    var onClosed: () -> Void = {}
+    fileprivate(set) var isClosed = false
+    let isActive: @MainActor () -> Bool
+    private let center: NotificationCenter
+    private var watches: Set<AnyCancellable> = []
+    /// MacPage.kept: no two pages at once.
+    private static weak var current: PageOnScreen?
+
+    init(_ block: PageBlock, mac: String, center: NotificationCenter, isActive: @escaping @MainActor () -> Bool) {
+        (self.block, self.mac, self.center, self.isActive) = (block, mac, center, isActive)
+        on(UIApplication.willResignActiveNotification) { $0.covers() }
+        on(UIApplication.didEnterBackgroundNotification) { $0.leaves() }
+        on(UIApplication.didBecomeActiveNotification) { if !$0.isClosed { $0.front() } }
+    }
+
+    final func on(_ name: Notification.Name, _ act: @escaping @MainActor (PageOnScreen) -> Void) {
+        center.publisher(for: name).sink { [weak self] _ in MainActor.assumeIsolated { self.map(act) } }.store(in: &watches)
+    }
+
+    /// A Mac answers when it likes: with the app not in front by then, the page waits for it.
+    final func start() {
+        if Self.current !== self { Self.current?.close() }
+        Self.current = self
+        if isActive() { front() } else { covers() }
+    }
+
+    func covers() { PageCover.show(until: center) }
+    /// The app is in front: opens it, or goes on.
+    func front() {}
+    func leaves() {}
+    func ends() {}
+
+    final var canAsk: Bool { !isClosed && isActive() && !PageCover.isShown }
+
+    final func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        ends()
+        onClosed()
     }
 }
 
 /// #3660: one page on the screen: its MacPage as the app comes and goes, what may be lost with it, and one question at a time.
-@MainActor final class OpenPage: ObservableObject, Identifiable {
+@MainActor final class OpenPage: PageOnScreen {
     enum Question: Equatable { case close, again, link(URL, host: String) }
 
-    let block: PageBlock, mac: String, page: MacPage
+    let page: MacPage
     @Published private(set) var question: Question?
     /// That it was loaded anew; until the person has put it away.
     @Published private(set) var notice: String?
-    var onClosed: () -> Void = {}
-    private let center: NotificationCenter, isActive: @MainActor () -> Bool, hasKeys: () -> Bool, openURL: @MainActor (URL) -> Void
+    private let hasKeys: () -> Bool, openURL: @MainActor (URL) -> Void
     /// The page cannot tell: a script that could call the app is not to be in it. And WebKit has no public word for a key that went into a
     /// page. So the keyboard is asked: it came up for this page, or there is a real one and the page has the keys. Never less than what was
     /// typed; a field that was only tapped counts too.
     private(set) var isTyped = false
-    private var wasShown = false, isClosed = false
-    private var watches: Set<AnyCancellable> = [], looks: [AnyCancellable] = []
+    private var wasShown = false
+    private var told: AnyCancellable?, looks: [AnyCancellable] = []
     private weak var looked: WKWebView?
-    /// MacPage.kept: no two pages at once.
-    private static weak var current: OpenPage?
 
     init(_ block: PageBlock, mac: String, page: MacPage, center: NotificationCenter = .default,
          isActive: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active },
          hasKeys: @escaping () -> Bool = { GCKeyboard.coalesced != nil }, openURL: @escaping @MainActor (URL) -> Void = { UIApplication.shared.open($0) }) {
-        (self.block, self.mac, self.page, self.center) = (block, mac, page, center)
-        (self.isActive, self.hasKeys, self.openURL) = (isActive, hasKeys, openURL)
+        (self.page, self.hasKeys, self.openURL) = (page, hasKeys, openURL)
+        super.init(block, mac: mac, center: center, isActive: isActive)
         page.onLink = { [weak self] in self?.ask(.link($0, host: $1)) }
-        page.objectWillChange.sink { [weak self] in
+        told = page.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
             DispatchQueue.main.async { self?.look() }   // it tells before it changes
-        }.store(in: &watches)
-        func on(_ name: Notification.Name, _ act: @escaping @MainActor (OpenPage) -> Void) {
-            center.publisher(for: name).sink { [weak self] _ in MainActor.assumeIsolated { self.map(act) } }.store(in: &watches)
         }
-        on(UIApplication.willResignActiveNotification) { $0.covers() }
-        on(UIApplication.didEnterBackgroundNotification) { $0.page.leave() }
-        on(UIApplication.didBecomeActiveNotification) { $0.front() }
-        on(UIResponder.keyboardWillShowNotification) { if $0.hasFocus { $0.isTyped = true } }
-    }
-
-    /// A Mac answers when it likes: with the app not in front by then, the page waits for it.
-    func start() {
-        if Self.current !== self { Self.current?.close() }
-        Self.current = self
-        if isActive() { page.open() } else { covers() }
+        on(UIResponder.keyboardWillShowNotification) { if let one = $0 as? OpenPage, one.hasFocus { one.isTyped = true } }
     }
 
     // MARK: The app comes and goes
 
-    private func covers() {
+    override func covers() {
         question = nil
         noteKeys()
-        PageCover.show(until: center)
+        super.covers()
     }
 
-    private func front() {
-        guard !isClosed else { return }
+    override func leaves() { page.leave() }
+
+    override func front() {
         if page.state == .closed { return page.open() }
         page.comeBack()
         guard page.state == .opening, wasShown else { return }
@@ -312,7 +349,7 @@ enum PageText {
     }
 
     private func ask(_ one: Question) {
-        guard question == nil, !isClosed, isActive(), !PageCover.isShown else { return }
+        guard question == nil, canAsk else { return }
         question = one
     }
 
@@ -339,12 +376,9 @@ enum PageText {
 
     func read() { notice = nil }
 
-    func close() {
-        guard !isClosed else { return }
-        isClosed = true
+    override func ends() {
         question = nil
         page.close()
-        onClosed()
     }
 }
 
@@ -412,6 +446,70 @@ struct PagesList: View {
     }
 }
 
+extension PageOnScreen {
+    @ViewBuilder static func view(_ one: PageOnScreen) -> some View {
+        if let page = one as? OpenPage { PageScreen(open: page) } else if let picture = one as? OpenPicture { PictureScreen(open: picture) }
+    }
+}
+
+extension View {
+    /// VoiceOver says each new text.
+    func tells(_ text: String?) -> some View {
+        onChange(of: text, initial: true) { _, text in if let text { AccessibilityNotification.Announcement(text).post() } }
+    }
+}
+
+struct PageTop: ToolbarContent {
+    let title, site: String, done: () -> Void
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) { Button("Done", action: done) }
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 0) {
+                Text(verbatim: title).font(.subheadline.weight(.semibold))
+                Text(verbatim: site).font(.caption2).foregroundStyle(.secondary).minimumScaleFactor(0.8)
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+/// A line above the page.
+struct PageLine<Side: View>: View {
+    let text, icon: String, side: Side
+
+    init(_ text: String, _ icon: String, @ViewBuilder _ side: () -> Side) { (self.text, self.icon, self.side) = (text, icon, side()) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label { Text(verbatim: text) } icon: { Image(systemName: icon).foregroundStyle(.secondary) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                side
+            }
+            .font(.footnote).padding(.horizontal, 16).padding(.vertical, 8)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)   // the page needs some of the screen too
+            Divider()
+        }
+        .background(.bar)
+    }
+}
+
+struct PageFailed: View {
+    let text, remedy: String?, act: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Text(verbatim: text ?? "").multilineTextAlignment(.center)
+                if let remedy { Button(remedy, action: act).buttonStyle(.borderedProminent) }
+            }
+            .padding(24).frame(maxWidth: .infinity)
+        }
+    }
+}
+
 struct PageScreen: View {
     @ObservedObject var open: OpenPage
     private var page: MacPage { open.page }
@@ -427,15 +525,12 @@ struct PageScreen: View {
                 .toolbar { bars }
                 .toolbarBackground(.visible, for: .navigationBar, .bottomBar)
         }
-        .onChange(of: open.trouble, initial: true) { _, text in tell(text) }
-        .onChange(of: open.notice) { _, text in tell(text) }
+        .tells(open.trouble).tells(open.notice)
         .alert(asked.title, isPresented: Binding(get: { open.question != nil }, set: { _ in }), presenting: open.question) { one in
             Button(asked.yes, role: asked.isLoss ? .destructive : nil) { open.answered(one, true) }
             Button("Cancel", role: .cancel) { open.answered(one, false) }
         } message: { _ in Text(verbatim: asked.text) }
     }
-
-    private func tell(_ text: String?) { if let text { AccessibilityNotification.Announcement(text).post() } }
 
     private var asked: (title: String, text: String, yes: String, isLoss: Bool) {
         switch open.question {
@@ -447,13 +542,7 @@ struct PageScreen: View {
 
     @ViewBuilder private var content: some View {
         if page.state == .failed {
-            ScrollView {
-                VStack(spacing: 16) {
-                    Text(verbatim: open.trouble ?? "").multilineTextAlignment(.center)
-                    if let remedy = open.remedy { Button(remedy) { open.remedied() }.buttonStyle(.borderedProminent) }
-                }
-                .padding(24).frame(maxWidth: .infinity)
-            }
+            PageFailed(text: open.trouble, remedy: open.remedy) { open.remedied() }
         } else if let web {
             PageHolder(view: web)
         } else {
@@ -465,39 +554,17 @@ struct PageScreen: View {
         if page.state == .shown {
             VStack(spacing: 0) {
                 if let trouble = open.trouble {
-                    line(trouble, "exclamationmark.triangle") { if let remedy = open.remedy { Button(remedy) { open.remedied() } } }
+                    PageLine(trouble, "exclamationmark.triangle") { if let remedy = open.remedy { Button(remedy) { open.remedied() } } }
                 }
                 if let notice = open.notice {
-                    line(notice, "arrow.clockwise") { Button("OK") { open.read() } }
+                    PageLine(notice, "arrow.clockwise") { Button("OK") { open.read() } }
                 }
             }
         }
-    }
-
-    private func line(_ text: String, _ icon: String, @ViewBuilder _ button: () -> some View) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label { Text(verbatim: text) } icon: { Image(systemName: icon).foregroundStyle(.secondary) }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                button()
-            }
-            .font(.footnote).padding(.horizontal, 16).padding(.vertical, 8)
-            .dynamicTypeSize(...DynamicTypeSize.accessibility2)   // the page needs some of the screen too
-            Divider()
-        }
-        .background(.bar)
     }
 
     @ToolbarContentBuilder private var bars: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) { Button("Done") { open.done() } }
-        ToolbarItem(placement: .principal) {
-            VStack(spacing: 0) {
-                Text(verbatim: open.title).font(.subheadline.weight(.semibold))
-                Text(verbatim: open.site).font(.caption2).foregroundStyle(.secondary).minimumScaleFactor(0.8)
-            }
-            .lineLimit(1)
-            .accessibilityElement(children: .combine)
-        }
+        PageTop(title: open.title, site: open.site) { open.done() }
         ToolbarItemGroup(placement: .bottomBar) {
             Button { web?.goBack() } label: { Image(systemName: "chevron.backward") }
                 .disabled(web?.canGoBack != true).accessibilityLabel("Back")

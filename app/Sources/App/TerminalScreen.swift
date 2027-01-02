@@ -95,10 +95,10 @@ struct TerminalScreen: View {
             ShortcutEditor()
         }
         .sheet(isPresented: $pages.isListShown, onDismiss: { pages.listGone() }) { PagesList(model: pages) }
-        .fullScreenCover(item: Binding(get: { pages.open }, set: { if $0 == nil { pages.open?.close() } }), onDismiss: {
+        .fullScreenCover(item: Binding(get: { pages.shown }, set: { if $0 == nil { pages.shown?.close() } }), onDismiss: {
             pages.pageGone()
             if conn.state == .ended { dismiss() }
-        }) { PageScreen(open: $0) }
+        }) { PageOnScreen.view($0) }
         .task { [handle, pages] in
             pages.say = { [weak handle] in handle?.vc?.showToast($0, for: 4) }
             pages.onCover = { [weak handle] in $0 ? handle?.lowerKeyboard() : handle?.drawerClosed() }
@@ -119,7 +119,7 @@ struct TerminalScreen: View {
         .onReceive(conn.$state) { state in
             // Remote process finished (`exit`) — pop back to the session list
             // instead of reattaching (which would recreate the session).
-            if state == .ended, pages.open == nil { dismiss() }   // #3660: not from under a page; then when it is closed
+            if state == .ended, pages.shown == nil { dismiss() }   // #3660: not from under a page; then when it is closed
             if state == .connected { ClipboardSync.kick() }   // #621
         }
         // #2086: the row over the device's watch stream while it's wanted, else the #2081 list

@@ -30,7 +30,7 @@ import zlib
     private func know(_ key: FakeKey?) {
         var row = Machine(name: "Mac", addresses: ["127.0.0.1"])
         row.id = id
-        if let key { row.learned(key.hash) }
+        if let key { row.confirmed(key.hash) }
         let data = try! JSONEncoder().encode([row])
         SavedMacs.read = { data }
     }
@@ -231,6 +231,31 @@ import zlib
         try await until("the end, or a question") { self.page.state == .failed || !(self.mac.asked.v + self.plain.asked.v).isEmpty }
         guard case .macTooOld? = page.trouble else { return XCTFail("\(String(describing: page.trouble))") }
         XCTAssertEqual([plain.accepted.v, plain.asked.v.count, mac.accepted.v], [1, 0, 0])
+    }
+
+    /// #3720. By the key: another entry of the same Mac counts, and another key that is confirmed does not.
+    func testOnlyAMacWhoseKeyAPersonConfirmedIsAsked() async throws {
+        let key = try XCTUnwrap(SavedMacs.find(id)?.key?.hash)
+        func save(_ others: [Machine]) {
+            var mine = Machine(name: "Mac", addresses: ["127.0.0.1"])
+            mine.id = id
+            mine.learned(key)
+            let data = try! JSONEncoder().encode([mine] + others)
+            SavedMacs.read = { data }
+        }
+        var other = Machine(name: "Other", addresses: ["127.0.0.2"])
+        other.confirmed(try FakeKey().hash)
+        save([other])
+        page.open()
+        try await until("the end, or a question") { self.page.state == .failed || !self.mac.asked.v.isEmpty }
+        if case .notConfirmed? = page.trouble {} else { XCTFail("\(String(describing: page.trouble))") }
+        XCTAssertEqual(mac.asked.v, [])
+        other.confirmed(key)
+        save([other])
+        mac.picture.v = payload(1)
+        page.open()
+        try await wait { self.page.picture != nil }
+        XCTAssertNotNil(page.picture, "the same Mac, confirmed in its other entry")
     }
 
     func testAWrongKeyGetsNothing() async throws {
@@ -516,6 +541,7 @@ import zlib
             try await until(reply) { !self.page.isActing }
             XCTAssertEqual(page.word, word, reply)
             XCTAssertEqual(page.isTaken, taken, reply)
+            XCTAssertEqual(page.isStaleTaken, taken, reply)
             XCTAssertEqual(acts.count, before + 1)
         }
         mac.answers.v = [#"{"v":1,"act":"done","taken":false}"#]
