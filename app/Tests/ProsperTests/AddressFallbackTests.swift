@@ -707,7 +707,7 @@ final class TailnetRuleTests: XCTestCase {
     /// One place opens connections to a Mac, private to the transport, and the rule's `open` alone calls it.
     func testNothingGoesRoundTheRule() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        var opens: [String] = [], dials: [String] = [], hidden: [String] = []
+        var opens: [String] = [], dials: [String] = [], hidden: [String] = [], checks: Set<String> = []
         for dir in ["Sources", "Keyboard", "KeyboardBulgarian", "Share", "Widgets", "SafariExtension"] {
             for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(at: app.appendingPathComponent(dir), includingPropertiesForKeys: nil))
             where url.pathExtension == "swift" {
@@ -716,11 +716,13 @@ final class TailnetRuleTests: XCTestCase {
                 opens += count("NWConnection(") + count("NWConnectionGroup(") + count("NWConnection.init")
                 dials += count("dialBeforeRule(")
                 hidden += count("private func dialBeforeRule(")
+                checks.formUnion(count("keyCheck"))
             }
         }
         XCTAssertEqual(opens, ["ProsperTransport.swift"])
         XCTAssertEqual(dials, ["ProsperTransport.swift", "ProsperTransport.swift"], "its own line and the rule's `open`")
         XCTAssertEqual(hidden, ["ProsperTransport.swift"], "nobody outside can call it")
+        XCTAssertEqual(checks, ["ProsperTransport.swift"], "it decides which key is taken: set by tests alone")
     }
 }
 
