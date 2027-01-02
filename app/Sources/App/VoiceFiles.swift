@@ -43,13 +43,15 @@ final class VoiceFiles: ObservableObject {
         URL(string: "https://huggingface.co/monydochev/bgmtts3-fast/resolve/\(revision)/\(file.path)")!
     }
 
-    /// Files already checked stay, so the next tap goes on from the first one missing.
-    func download() {
+    /// Files already checked stay, so the next tap goes on from the first one missing. `done` comes once all are there,
+    /// and never after a Cancel (#3699).
+    func download(then done: (() -> Void)? = nil) {
         guard task == nil, phase != .ready else { return }
         phase = .downloading(0)
         task = Task {
             do {
                 try await fetch()
+                if !Task.isCancelled { done?() }
                 phase = .ready
             } catch {
                 phase = Task.isCancelled ? .absent : .failed(error.localizedDescription)
@@ -76,6 +78,13 @@ final class VoiceFiles: ObservableObject {
             done += file.size
             phase = .downloading(Double(done) / Double(totalBytes))
         }
+    }
+
+    /// #3699: as the disk has it now: the files may have come or gone without us. An error stays until they are there.
+    func look() {
+        guard task == nil else { return }
+        let isThere = SpeechModel.isDownloaded(in: directory, files: files)
+        if isThere != (phase == .ready) { phase = isThere ? .ready : .absent }
     }
 
     func cancelDownload() { task?.cancel() }

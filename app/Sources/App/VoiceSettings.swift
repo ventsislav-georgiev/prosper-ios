@@ -1,3 +1,4 @@
+#if !targetEnvironment(macCatalyst)
 @preconcurrency import AVFoundation
 import Combine
 import SwiftUI
@@ -135,8 +136,10 @@ struct VoiceModeSettings: View {
     @AppStorage private var bulgarian: String
     @AppStorage private var speed: VoiceChoice.Speed
     @StateObject private var list: VoiceList
+    @ObservedObject private var files: VoiceFiles
 
-    @MainActor init(store: UserDefaults = .standard, list: VoiceList? = nil) {
+    @MainActor init(store: UserDefaults = .standard, list: VoiceList? = nil, files: VoiceFiles = .shared) {
+        self.files = files
         _english = AppStorage(wrappedValue: "", VoiceChoice.key(.english), store: store)
         _bulgarian = AppStorage(wrappedValue: "", VoiceChoice.key(.bulgarian), store: store)
         _speed = AppStorage(wrappedValue: .normal, VoiceChoice.speedKey, store: store)
@@ -158,15 +161,30 @@ struct VoiceModeSettings: View {
     }
 
     private func row(_ title: String, _ language: VoiceText.Language, _ choice: Binding<String>) -> some View {
-        NavigationLink { VoicePicker(title: title, language: language, choice: choice, list: list) } label: {
+        NavigationLink { VoicePicker(title: title, language: language, choice: choice, list: list, files: files) } label: {
             // Blank, not "Automatic", until the voices are read.
             LabeledContent(title, value: list.picked(choice.wrappedValue, language)?.label
-                           ?? (list.found == nil && !choice.wrappedValue.isEmpty ? "" : "Automatic"))
+                           ?? (list.found == nil && !choice.wrappedValue.isEmpty ? "" : none(language)))
         }
+        .looks(at: files)
+    }
+
+    /// The voice in use when none is picked.
+    private func none(_ language: VoiceText.Language) -> String {
+        language == .bulgarian && files.phase == .ready ? "Prosper" : "Automatic"
+    }
+}
+
+private extension View {
+    /// #3699: the files may be gone when the page comes, or Prosper is back in front.
+    func looks(at files: VoiceFiles) -> some View {
+        onAppear { files.look() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in files.look() }
     }
 }
 
 /// The voices of one language (#3470), Automatic first. A tap picks one and says a sample with it.
+/// #3699: for Bulgarian Prosper's own is above them, and stands for Automatic while its files are here.
 struct VoicePicker: View {
     let title: String
     let language: VoiceText.Language
@@ -174,23 +192,36 @@ struct VoicePicker: View {
     @ObservedObject var list: VoiceList
     @StateObject private var sample: VoiceSample
     @ObservedObject private var dictation: DictationService
+    @ObservedObject private var files: VoiceFiles
+    @StateObject private var ownSample: ProsperSample
 
     @MainActor init(title: String, language: VoiceText.Language, choice: Binding<String>, list: VoiceList,
-         sample: VoiceSample? = nil, dictation: DictationService = .shared) {
+         sample: VoiceSample? = nil, dictation: DictationService = .shared, files: VoiceFiles = .shared, ownSample: ProsperSample? = nil) {
         self.title = title
         self.language = language
         _choice = choice
         self.list = list
         _sample = StateObject(wrappedValue: sample ?? VoiceSample())
         self.dictation = dictation
+        self.files = files
+        _ownSample = StateObject(wrappedValue: ownSample ?? ProsperSample())
     }
 
     var body: some View {
-        let picked = list.picked(choice, language)
+        let picked = list.picked(choice, language), noneIsPicked = picked == nil && (list.found != nil || choice.isEmpty)
+        let hasOwn = language == .bulgarian && files.phase == .ready
         List {
-            Section {
-                row("", "Automatic", automatic, isPicked: picked == nil && (list.found != nil || choice.isEmpty))
+            if language == .bulgarian {
+                ProsperVoiceSection(files: files, sample: ownSample, isPicked: noneIsPicked, pick: {
+                    sample.stop()
+                    choice = ""
+                    ownSample.say()
+                }, download: {
+                    ownSample.stop()
+                    files.download { [choice = $choice] in choice.wrappedValue = "" }
+                })
             }
+            if !hasOwn { Section { row("", "Automatic", automatic, isPicked: noneIsPicked) } }
             if let found = list.found {
                 ForEach(PhoneVoice.groups(found.voices, language), id: \.quality) { group in
                     Section(group.quality.rawValue) {
@@ -200,7 +231,9 @@ struct VoicePicker: View {
             } else {
                 ProgressView().frame(maxWidth: .infinity)
             }
+            if hasOwn { DeleteProsperVoice(files: files) { ownSample.letGo() } }
         }
+        .looks(at: files)
         .safeAreaInset(edge: .bottom) {   // #3487: seen wherever the list is scrolled to
             if dictation.micLive {
                 Text("The mic is on, so no sample is said. Stop the Mic, in Settings under Dictation, turns it off.")
@@ -211,7 +244,7 @@ struct VoicePicker: View {
                     .background(.bar)
             }
         }
-        .onDisappear { sample.stop() }
+        .onDisappear { sample.stop(); ownSample.letGo() }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -223,7 +256,7 @@ struct VoicePicker: View {
     }
 
     private func row(_ id: String, _ name: String, _ detail: String, isPicked: Bool) -> some View {
-        Button { sample.pick(id, language, in: $choice) } label: {
+        Button { ownSample.stop(); sample.pick(id, language, in: $choice) } label: {
             HStack {
                 VStack(alignment: .leading) {
                     Text(name).foregroundStyle(Color.primary)
@@ -238,3 +271,4 @@ struct VoicePicker: View {
         .accessibilityAddTraits(isPicked ? .isSelected : [])
     }
 }
+#endif

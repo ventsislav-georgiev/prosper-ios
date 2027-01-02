@@ -219,6 +219,8 @@ final class ProsperVoice: VoiceSound {
 
     var onEnded: ((Int) -> Void)?
     var onInterrupted: (() -> Void)?
+    /// #3699: a text's first sentence is made and plays.
+    var onBegun: (() -> Void)?
     /// The longest silence before Apple's voice takes over, in seconds.
     var patience: TimeInterval = 3
     /// Free memory needed to load it: it took 262 MB at the highest.
@@ -363,6 +365,7 @@ final class ProsperVoice: VoiceSound {
                 guard !piece.samples.isEmpty, piece.samples.allSatisfy(\.isFinite) else { throw Failure.nothingToSay }
                 if i < said.count - 1 { piece.pause = Int((Self.pause(after: sentence.text) / speed * Float(VoiceEngine.rate)).rounded()) }
                 try player.play(piece)
+                if i == 0 { onBegun?() }
             }
             text.isMade = true
         } catch {
