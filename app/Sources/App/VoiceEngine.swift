@@ -10,6 +10,7 @@ final class VoiceGraph: @unchecked Sendable {
     enum Input {
         case ints([Int64], shape: [Int64])
         case floats([Float], shape: [Int64])
+        case bools([Bool], shape: [Int64])
     }
 
     private static let api: UnsafePointer<OrtApi> = OrtGetApiBase()!.pointee.GetApi(UInt32(ORT_API_VERSION))!
@@ -48,6 +49,7 @@ final class VoiceGraph: @unchecked Sendable {
             switch input.value {
             case .ints(let v, let shape): values.append(try Self.tensor(v, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64))
             case .floats(let v, let shape): values.append(try Self.tensor(v, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT))
+            case .bools(let v, let shape): values.append(try Self.tensor(v, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL))
             }
         }
         let names = (inputs.map(\.name) + outputs).map { strdup($0) }
@@ -108,11 +110,12 @@ final class VoiceEngine: @unchecked Sendable {
         sound = try VoiceGraph(directory.appendingPathComponent(VoiceFiles.sound.path), threads: threads)
     }
 
-    func speak(_ ipa: String, noise: (Int) -> [Float] = VoiceEngine.noise) throws -> (durations: [Int], audio: [Float]) {
+    /// `speed`: 1 is normal; the author makes up to 1.4 this way.
+    func speak(_ ipa: String, speed: Float = 1, noise: (Int) -> [Float] = VoiceEngine.noise) throws -> (durations: [Int], audio: [Float]) {
         let ids = Self.ids(ipa), count = Int64(ids.count)
         let read = try text.run([("tokens", .ints(ids, shape: [1, count])), ("voice", .ints([Self.man2], shape: [1]))],
                                 ["h", "style", "dout"])
-        let durations = Self.durations(read[2])
+        let durations = Self.durations(read[2], speed: speed)
         let (index, position) = Self.frames(durations)
         let frames = Int64(index.count), samples = index.count * Self.hop
         var audio = try sound.run([("h", .floats(read[0], shape: [1, count, Int64(read[0].count) / count])),
@@ -138,12 +141,24 @@ final class VoiceEngine: @unchecked Sendable {
     }
 
     /// `dout` is a pair for each symbol: its length as log(1 + frames), and whether it sounds at all (> 0).
-    static func durations(_ dout: [Float]) -> [Int] {
+    static func durations(_ dout: [Float], speed: Float = 1) -> [Int] {
         var all = stride(from: 0, to: dout.count, by: 2).map { i in
-            dout[i + 1] > 0 ? max(Int(expm1(min(max(dout[i], 0), 5.5)).rounded(.toNearestOrEven)), 1) : 0
+            dout[i + 1] > 0 ? max(Int((expm1(min(max(dout[i], 0), 5.5)) / speed).rounded(.toNearestOrEven)), 1) : 0
         }
         if !all.isEmpty { all[0] = max(all[0], 1) }
         return all
+    }
+
+    /// #3698: the samples at which a word is over: where the first space or mark after it begins.
+    static func wordEnds(_ ipa: String, _ durations: [Int]) -> [Int] {
+        let ids = ids(ipa)
+        let isGap = { (id: Int64) in id <= 16 }   // the marks and the space come first among the symbols
+        var ends: [Int] = [], at = 0
+        for (i, n) in durations.enumerated() where i < ids.count {
+            if i > 0, isGap(ids[i]), !isGap(ids[i - 1]) { ends.append(at * hop) }
+            at += n
+        }
+        return ends
     }
 
     /// For each frame, its symbol, and where in it the frame is: four numbers.

@@ -95,6 +95,16 @@ final class BulgarianSoundsTests: XCTestCase {
         try await check("Виж github's.", "ɡˈitxɤps", "'s")
         try await check("Виж xyzzy.", "ksizzi", "an unknown word goes by letters")
         try await check("Виж café.", "kəfˈeɪ", "a letter with an accent")
+        try await check("Виж iOS и macOS.", "ˌajɔuˈɛs i mˌakɔuˈɛs", "#3698: as picked by ear")
+    }
+
+    /// #3698: "update" is the thing, with its stress in front; update-нах is what somebody does.
+    func testUpdateIsANounAndAVerb() async throws {
+        for end in ["на", "нах", "нахме", "наха", "нат", "ната", "не", "ва", "вам", "ваме"] {
+            let said = try await say("Сега Update-\(end) това.")
+            XCTAssertTrue(said.contains("ɤbdˈɛjt"), "\(end): \(said)")
+        }
+        for noun in ["update", "update-а", "update-ът", "update-и", "update-ите"] { try await check("Виж \(noun).", "ˈɤbdɛjt", noun) }
     }
 
     // MARK: Marks by the use of a word

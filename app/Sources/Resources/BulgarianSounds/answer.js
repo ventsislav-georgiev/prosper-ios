@@ -25,6 +25,7 @@ function createAnswer({tables: T, acronyms, numbers, vocabulary, multi, english}
   const ABOUT = re(String.raw`~[\s]*(?=\d)`);
   const SLASH = re(String.raw`(\b(?:км|м|km)/(?:ч|сек|с|h)\b)|(?<=[\p{L}\p{Nl}\p{No}_])/(?=[\p{L}\p{Nl}\p{No}_])`);   // his rules read "км/ч"
   const ENDING = re(String.raw`\b([A-Za-z]+)[\-‑]([а-я]{1,4})\b`);
+  const UPDATED = re(String.raw`\bupdate[\-‑](н[ае][а-я]{0,3}|ва[а-я]{0,3})\b`, "giu");                                                     // the verb: update-нах, update-на, update-вам
   const CAPITALS = re(String.raw`\b[A-Z]{2,5}\b`);
   const own = w => Object.hasOwn(T.own, w.toLowerCase()) ? T.own[w.toLowerCase()] : null;
 
@@ -34,6 +35,7 @@ function createAnswer({tables: T, acronyms, numbers, vocabulary, multi, english}
       .replace(FILE, "$1 точка $2")
       .replace(SIZE, (_, n, u) => n + " " + T.unit[u])
       .replace(ARROW, " към ").replace(ABOUT, "около ").replaceAll("~", "").replace(SLASH, (_, unit) => unit ?? " ")
+      .replace(UPDATED, "ъпд+ейт$1")
       .replace(ENDING, (all, w, end) => {                                    // build-ът, deploy-а: one word in Bulgarian letters
         let s = own(w);
         if (s === null) return all;
@@ -200,7 +202,20 @@ function createAnswer({tables: T, acronyms, numbers, vocabulary, multi, english}
       cur = (cur + " " + p).trim();
       if ([...cur].length >= 20) { out.push(cur); cur = ""; }
     }
-    return cur ? [...out, cur] : out;
+    return (cur ? [...out, cur] : out).flatMap(parts);
+  }
+
+  // #3698: the memory a sentence takes grows with its length: 40 seconds of speech took 700 MB. So a longer one goes in parts:
+  // after a comma or a dash, else between two words, never after a short one ("в", "на"), which is said with the next.
+  const LONGEST = 220;
+  function parts(s) {
+    const out = [];
+    while (s.length > LONGEST) {
+      const head = s.slice(0, Math.min(LONGEST, s.length - 20));
+      const at = [/^[^]{60,}[,;:—–](?= )/, /^[^]{60,}[^ ]{3}(?= )/, /^[^]+/].map(r => head.match(r)?.[0].length).find(Boolean);
+      out.push(s.slice(0, at).trim()); s = s.slice(at).trim();
+    }
+    return [...out, s];
   }
 
   return {

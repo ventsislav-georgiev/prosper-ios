@@ -254,15 +254,24 @@ private extension String {
 protocol VoiceSound: AnyObject {
     /// The sentence with this id is over: said to its end, or cut.
     var onEnded: ((Int) -> Void)? { get set }
-    /// A call or Siri took the sound.
+    /// A call or Siri took the sound, or no voice can say the rest.
     var onInterrupted: (() -> Void)? { get set }
     func hasVoice(_ language: VoiceText.Language) -> Bool
+    /// #3698: `text` in the pieces `say` gets one by one; none when it has nothing to say.
+    func pieces(_ text: String, _ language: VoiceText.Language) -> [String]
+    /// #3698: a voice card is open: what the voice needs stays loaded.
+    func keep(_ on: Bool)
     func takeSession() throws
     func giveSessionBack()
     func say(_ sentence: String, _ language: VoiceText.Language, id: Int)
     /// False when nothing was being said, so no `onEnded` comes.
     func stopAtWord() -> Bool
     func stopNow()
+}
+
+extension VoiceSound {
+    func pieces(_ text: String, _ language: VoiceText.Language) -> [String] { VoiceText.sentences(text) }
+    func keep(_ on: Bool) {}
 }
 
 /// #3330: says texts, one after the other. Speak only once a dictation has ended, and `stop()` before
@@ -303,7 +312,7 @@ final class VoiceSpeaker: ObservableObject {
     /// `onEnd` comes exactly once; before this returns when nothing can be said, and then what is
     /// being said goes on.
     func speak(_ text: String, _ language: VoiceText.Language, replacing: Bool = false, onEnd: @escaping (End) -> Void = { _ in }) {
-        let sentences = VoiceText.sentences(text)
+        let sentences = sound.pieces(text, language)
         if sentences.isEmpty { return onEnd(.empty) }
         if muted { return onEnd(.muted) }
         guard sound.hasVoice(language) else { return onEnd(.noVoice) }
@@ -322,6 +331,9 @@ final class VoiceSpeaker: ObservableObject {
 
     /// Silence at once, with every text ended.
     func stop() { halt(.stopped) }
+
+    /// #3698: from a voice card's opening to its closing.
+    func keep(_ on: Bool) { sound.keep(on) }
 
     private func next() {
         guard saying == nil, let item = queue.first else { return }
@@ -381,6 +393,15 @@ enum VoiceChoice {
             case .normal: AVSpeechUtteranceDefaultSpeechRate   // 0.5
             case .faster: 0.54
             case .fastest: 0.57
+            }
+        }
+        /// #3698: the same four for Prosper's own Bulgarian voice, whose model takes the speed itself.
+        var pace: Float {
+            switch self {
+            case .slower: 0.85
+            case .normal: 1
+            case .faster: 1.2
+            case .fastest: 1.4
             }
         }
     }

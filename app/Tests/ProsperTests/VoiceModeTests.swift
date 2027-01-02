@@ -19,6 +19,8 @@ final class VoiceModeRig {
         func say(_ sentence: String, _ language: VoiceText.Language, id: Int) { said.append(sentence); last = id; talks = true }
         func stopAtWord() -> Bool { let was = talks; talks = false; return was }
         func stopNow() { talks = false }
+        var keeps: [Bool] = []   // #3698
+        func keep(_ on: Bool) { keeps.append(on) }
         func end() { talks = false; onEnded?(last) }
     }
 
@@ -891,6 +893,21 @@ final class VoiceModeTests: XCTestCase {
         XCTAssertEqual(r.stopped, 1)
         r.voice.toggle()
         XCTAssertEqual(r.follows.count, 2)
+    }
+
+    /// #3698: from the first press to ✕, in the background too: a text being said may end there.
+    func testTheVoiceIsLoadedWhileTheCardIsOpen() async {
+        let r = VoiceModeRig()
+        XCTAssertEqual(r.sound.keeps, [], "not before the card")
+        r.voice.press()
+        XCTAssertEqual(r.sound.keeps, [true])
+        r.voice.background(); r.voice.foreground()
+        await r.say("one"); await r.told()
+        XCTAssertEqual(r.sound.keeps, [true])
+        r.voice.close(); r.voice.close()
+        XCTAssertEqual(r.sound.keeps, [true, false])
+        r.voice.press()
+        XCTAssertEqual(r.sound.keeps, [true, false, true])
     }
 
     // MARK: - The interrupt (#3333)

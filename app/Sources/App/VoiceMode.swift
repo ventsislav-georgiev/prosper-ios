@@ -323,7 +323,12 @@ final class VoiceMode: ObservableObject {
     static func live(session: DchSession, ops: Set<SessionVerb>, over transport: SessionTransport) -> VoiceMode? {
         guard offered else { return nil }
         let name = session.name
-        return VoiceMode(session: session, ops: ops, parts: Parts(ear: .live(), speaker: VoiceSpeaker(), follow: {
+        #if targetEnvironment(macCatalyst)
+        let speaker = VoiceSpeaker()
+        #else
+        let speaker = VoiceSpeaker(sound: ProsperVoice())
+        #endif
+        return VoiceMode(session: session, ops: ops, parts: Parts(ear: .live(), speaker: speaker, follow: {
             let f = VoiceFollow(name: name) { transport }
             return VoiceTail(events: f.events, expect: { f.expect($0) }, stop: { f.stop() })
         }, tell: { id, text in
@@ -410,6 +415,7 @@ final class VoiceMode: ObservableObject {
     private func show() {
         guard !open else { return }
         open = true
+        parts.speaker.keep(true)
         toldQuestions = false
         showsHint = parts.defaults?.bool(forKey: Self.hintKey) != true
         parts.defaults?.set(true, forKey: Self.hintKey)
@@ -427,6 +433,7 @@ final class VoiceMode: ObservableObject {
         open = false
         if let r = recording { recording = nil; parts.ear.cancel(r.uuid) }
         parts.speaker.stop()
+        parts.speaker.keep(false)
         ticker?.invalidate()
         ticker = nil
         reader?.cancel()
