@@ -659,6 +659,8 @@ final class ChannelModel: ObservableObject {
         guard !text.isEmpty, text.utf8.count <= Channel.maxTextBytes else { return }
         var body: [String: Any] = ["origin_ts": Int(Date().timeIntervalSince1970), "text": text]
         if let session { body["session"] = session }
+        // #3786: the Mac then takes the session by its name only, never another one that has this name as its title.
+        if picked?.isEmpty == false { body["picked"] = true }
         if setDefault { body["set_default"] = true }
         enqueue("send", body)
         await sync()

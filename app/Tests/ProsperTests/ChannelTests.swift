@@ -822,7 +822,7 @@ final class ChannelTests: XCTestCase {
     }
 
     /// Over a sent and a queued message the title, also for a name typed by hand; the Mac gets the name.
-    func testMessagesShowTheTitleAndSendTheName() async {
+    func testMessagesShowTheTitleAndSendTheName() async throws {
         let list = env("u_1", 1, "up", "sessions", ["default": "web", "sessions": [["name": "api-2", "title": "API"], ["name": "web"]]])
         stub.on("/channel/macs", 200, macs())
         stub.on("/channel/feed", 200, feed([list, env("m_1", 1, "down", "send", at: 1201, ["text": "hi", "session": "api-2"]),
@@ -846,6 +846,11 @@ final class ChannelTests: XCTestCase {
         XCTAssertEqual(bodies, [.send(text: "one", session: "api-2", setDefault: false), .send(text: "two", session: "api-2", setDefault: false),
                                 .send(text: "three", session: "API", setDefault: false), .send(text: "four", session: "typed", setDefault: false),
                                 .send(text: "Set as default", session: "api-2", setDefault: true), .send(text: "five", session: nil, setDefault: false)])
+        let marks = try stub.posts.map { post -> Any? in
+            let json = try XCTUnwrap(post["body_json"] as? String)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])["picked"]
+        }
+        XCTAssertEqual(marks.map { $0 as? Bool }, [true, nil, nil, nil, true, nil], "#3786: only a session from the list")
     }
 
     // MARK: the screen with names (#3750, #3751)
