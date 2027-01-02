@@ -575,6 +575,7 @@ import XCTest
     /// Reached, but it did not say that the word is taken back.
     func testAMacThatDoesNotSayYes() async throws {
         let rows: [(String, (UInt8, String)?, Bool)] = [("no reply", nil, true), ("off", (0x13, #"{"message":"m","code":"off"}"#), true),
+                                                        ("the word off: its record is not read yet", (0x14, #"{"confirmed":"off","v":1}"#), true),
                                                         ("another word", (0x14, #"{"confirmed":"offered","v":1}"#), true)]
         for (name, reply, want) in rows {
             save(.confirmed, listed: true)
