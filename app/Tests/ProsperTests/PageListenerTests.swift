@@ -130,7 +130,7 @@ import XCTest
 
     func testThePortIsOursAlone() async throws {
         try await start()
-        XCTAssertEqual(listener.listeners.map(\.parameters.allowLocalEndpointReuse), [false, false])
+        XCTAssertEqual(listener.listeners.map(\.parameters.allowLocalEndpointReuse), [true, true], "only a real iPhone refuses the second without it")
         for host in ["127.0.0.1", "::1"] {
             for reuse in [false, true] { XCTAssertFalse(PageSocket(port, host: host, reuse: reuse).isBound, "\(host) \(reuse)") }
         }

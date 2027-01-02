@@ -86,7 +86,10 @@ struct PageTime: Sendable {
         let all = await withCheckedContinuation { done in
             started = done
             for (i, host) in (["127.0.0.1", "::1"] as [NWEndpoint.Host]).enumerated() {
-                let p = NWParameters.tcp   // its allowLocalEndpointReuse stays off: the port is ours alone
+                let p = NWParameters.tcp
+                // Off, the second of our own two is "in use" on a real iPhone and on macOS; the simulator does not mind. On, the port is still
+                // ours alone: one that another app holds is refused, and so is another app once we have it.
+                p.allowLocalEndpointReuse = true
                 p.requiredInterfaceType = .loopback
                 p.requiredLocalEndpoint = .hostPort(host: host, port: NWEndpoint.Port(rawValue: address.port)!)
                 guard let l = try? NWListener(using: p) else { return settle(i, .unavailable) }
