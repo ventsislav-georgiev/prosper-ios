@@ -158,6 +158,16 @@ import XCTest
         try await start()
     }
 
+    func testVerdict() {
+        typealias L = PageListener
+        XCTAssertEqual(L.verdict(v4: .ready, v6: .ready, host: "localhost"), .ready)
+        XCTAssertEqual(L.verdict(v4: .ready, v6: .taken, host: "127.0.0.1"), .taken)
+        XCTAssertEqual(L.verdict(v4: .taken, v6: .unavailable, host: "localhost"), .taken)
+        XCTAssertEqual(L.verdict(v4: .ready, v6: .unavailable, host: "localhost"), .ready, "no ::1 on this phone")
+        XCTAssertEqual(L.verdict(v4: .ready, v6: .unavailable, host: "[::1]"), .unavailable)
+        XCTAssertEqual(L.verdict(v4: .unavailable, v6: .ready, host: "localhost"), .unavailable)
+    }
+
     func testAPageThatNeedsTheMissingAddressDoesNotOpen() async throws {
         for (host, opens) in [("[::1]", false), ("localhost", true)] {
             let l = try make(host)

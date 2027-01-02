@@ -731,8 +731,8 @@ final class MacKeyTests: XCTestCase {
         XCTAssertEqual(store.machines[0].key?.hash, "h")
     }
 
-    /// Every other caller names its Mac.
-    func testOnlyTheSignInTrialNamesNoMac() throws {
+    /// Every caller names its Mac.
+    func testNoCallerNamesNoMac() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         var found: [String] = []
         for dir in ["Sources", "Keyboard", "KeyboardBulgarian", "Share", "Widgets"] {
@@ -741,7 +741,7 @@ final class MacKeyTests: XCTestCase {
                 found += Array(repeating: url.lastPathComponent, count: try String(contentsOf: url, encoding: .utf8).components(separatedBy: ".unsaved").count - 1)
             }
         }
-        XCTAssertEqual(found, ["SignInTrial.swift", "SignInTrial.swift"])
+        XCTAssertEqual(found, [])
     }
 
     /// The card in the list: no wake, no Forget; Try Again only where trying helps.

@@ -444,13 +444,6 @@ struct SettingsView: View {
                 NavigationLink("Sign-ins") { SignInsPage(model: signIn) }
             } footer: { Text(verbatim: signIn.settingsNote) }
 
-            // #2936: does a sign-in's localhost redirect reach this app, and does Tailscale alone reach the Mac?
-            Section {
-                NavigationLink("Sign-in Trial") { SignInTrialView(machines: machines.machines) }
-            } footer: {
-                Text("Tests signing in on this device for a command on your Mac, and connecting through Tailscale only.")
-            }
-
             // #3696: how fast does this device make the Bulgarian voice?
             Section {
                 NavigationLink("Voice Trial") { VoiceTrialView() }

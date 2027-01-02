@@ -417,9 +417,11 @@ final class MacPairingTests: XCTestCase {
 
     func testReadyWithoutTheCheckIsRefused() async throws {
         let mac = try FakeKey(), secure = try await port(mac.options()), check = SilentCheck(hash: mac.hash)
-        let t = ProsperTransport(host: "127.0.0.1", port: secure.number, securePort: secure.number, mac: .unsaved)
+        save(MacKey(hash: mac.hash, state: .confirmed), ["127.0.0.1"])
+        let t = ProsperTransport(host: "127.0.0.1", port: secure.number, securePort: secure.number, mac: .mac(id))
+        t.keyCheck = { _ in check }
         do {
-            let conn = try await t.connectUnguardedForSignInTrial(timeout: 3, check: check)
+            let conn = try await t.link(timeout: 3).conn
             conn.cancel()
             XCTFail("went through")
         } catch { XCTAssertEqual("\(error)", #"wrongKey("127.0.0.1")"#) }

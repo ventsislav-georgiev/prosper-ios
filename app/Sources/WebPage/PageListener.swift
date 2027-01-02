@@ -19,7 +19,15 @@ struct PageTime: Sendable {
 /// #3517: the page's port on this phone, on 127.0.0.1 and ::1 alone, and every connection to it carried to the Mac over a connection of
 /// its own (`dial`, so with the same choice of the port and the same key check as all others). One is made for each opening.
 @MainActor final class PageListener {
-    typealias Bound = SignInListener.Bound
+    enum Bound: Equatable { case ready, taken, unavailable }
+
+    /// A port taken on either address is taken: "localhost" may be tried as ::1 first, and another
+    /// app would get the answer. With no ::1 at all, nobody can hold it and "localhost" falls back
+    /// to 127.0.0.1, so the wait goes on, unless the address names [::1] itself.
+    static func verdict(v4: Bound, v6: Bound, host: String) -> Bound {
+        if v4 == .taken || v6 == .taken { return .taken }
+        return v4 == .ready && (v6 == .ready || host != "[::1]") ? .ready : .unavailable
+    }
 
     /// What the Mac carries for one block.
     static let most = 16
@@ -109,7 +117,7 @@ struct PageTime: Sendable {
     private func settle(_ i: Int, _ now: Bound) {
         bound[i] = now
         guard let v4 = bound[0], let v6 = bound[1] else { return }
-        started?.resume(returning: SignInListener.verdict(v4: v4, v6: v6, host: address.host))
+        started?.resume(returning: Self.verdict(v4: v4, v6: v6, host: address.host))
         started = nil
     }
 

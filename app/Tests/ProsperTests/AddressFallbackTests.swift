@@ -704,20 +704,117 @@ final class TailnetRuleTests: XCTestCase {
         func rename(name: String, alias: String?) async throws {}
     }
 
-    /// One place opens connections to a Mac, and the way round the rule has one caller.
+    /// One place opens connections to a Mac, private to the transport, and the rule's `open` alone calls it.
     func testNothingGoesRoundTheRule() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        var opens: [String] = [], unguarded: [String] = []
+        var opens: [String] = [], dials: [String] = [], hidden: [String] = []
         for dir in ["Sources", "Keyboard", "KeyboardBulgarian", "Share", "Widgets", "SafariExtension"] {
             for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(at: app.appendingPathComponent(dir), includingPropertiesForKeys: nil))
             where url.pathExtension == "swift" {
                 let source = try String(contentsOf: url, encoding: .utf8)
                 func count(_ s: String) -> [String] { Array(repeating: url.lastPathComponent, count: source.components(separatedBy: s).count - 1) }
                 opens += count("NWConnection(") + count("NWConnectionGroup(") + count("NWConnection.init")
-                unguarded += count("connectUnguardedForSignInTrial(")
+                dials += count("dialBeforeRule(")
+                hidden += count("private func dialBeforeRule(")
             }
         }
         XCTAssertEqual(opens, ["ProsperTransport.swift"])
-        XCTAssertEqual(unguarded.sorted(), ["ProsperTransport.swift", "ProsperTransport.swift", "SignInTrial.swift"], "connect, its own line, the page")
+        XCTAssertEqual(dials, ["ProsperTransport.swift", "ProsperTransport.swift"], "its own line and the rule's `open`")
+        XCTAssertEqual(hidden, ["ProsperTransport.swift"], "nobody outside can call it")
+    }
+}
+
+/// #2944: which connections count as Tailscale's.
+@MainActor
+final class TailnetPathTests: XCTestCase {
+    private func v4(_ s: String) -> NWEndpoint { .hostPort(host: .ipv4(IPv4Address(s)!), port: 8771) }
+    private func v6(_ s: String) -> NWEndpoint { .hostPort(host: .ipv6(IPv6Address(s)!), port: 8771) }
+    private func raw(_ s: String) -> [UInt8] { [UInt8](IPv4Address(s)?.rawValue ?? IPv6Address(s)!.rawValue) }
+
+    /// The verdict with `own` held by utun4 and nothing else.
+    private func refusal(own: String, peer: String) -> TailnetPath.Refusal? {
+        let end = { (s: String) in s.contains(":") ? self.v6(s) : self.v4(s) }
+        return TailnetPath(local: end(own), remote: end(peer), interfaces: [("en0", raw("192.168.1.5")), ("utun4", raw(own))]).refusal
+    }
+
+    func testTheRangesAndTheirEdges() {
+        for (address, inside) in [
+            ("100.64.0.0", true), ("100.100.100.100", true), ("100.127.255.255", true),
+            ("100.63.255.255", false), ("100.128.0.0", false), ("100.192.0.0", false), ("101.64.0.0", false), ("99.64.0.0", false),
+            ("192.168.1.5", false), ("127.0.0.1", false), ("0.0.0.0", false),
+            ("fd7a:115c:a1e0::", true), ("fd7a:115c:a1e0::1", true), ("fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", true),
+            ("fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff", false), ("fd7a:115c:a1e1::", false), ("fe80::1", false), ("::1", false),
+            ("::ffff:100.64.0.1", true), ("::ffff:192.168.1.5", false), ("::ffff:100.128.0.0", false),
+            ("::100.64.0.1", false), ("64:ff9b::100.64.0.1", false),
+        ] {
+            XCTAssertEqual(refusal(own: address, peer: "100.64.0.9"), inside ? nil : .ownOutside, "own \(address)")
+            XCTAssertEqual(refusal(own: "100.64.0.9", peer: address), inside ? nil : .peerOutside, "peer \(address)")
+        }
+    }
+
+    func testTheOwnAddressMustBeOnATunnelAlone() {
+        let own = "100.64.0.1", other = "100.64.0.2"
+        for (list, want) in [
+            ([("utun4", own)], nil), ([("lo0", other), ("utun0", own)], nil), ([("utun4", "::ffff:\(own)")], nil),
+            ([("en0", own)], .notOnTunnel), ([("en0", own), ("utun4", other)], .notOnTunnel),
+            ([("en0", own), ("utun4", own)], .notOnTunnel), ([("utun4", other)], .notOnTunnel), ([], .notOnTunnel),
+            ([("ipsec0", own)], .notOnTunnel), ([("xutun4", own)], .notOnTunnel),
+        ] as [([(String, String)], TailnetPath.Refusal?)] {
+            let path = TailnetPath(local: v4(own), remote: v4(other), interfaces: list.map { ($0.0, raw($0.1)) })
+            XCTAssertEqual(path.refusal, want, "\(list)")
+            XCTAssertEqual(path.interfaces, list.filter { $0.1.hasSuffix(own) }.map(\.0), "\(list)")
+        }
+    }
+
+    func testWhatIsNoAddressIsRefused() {
+        let good = v4("100.64.0.1"), tunnel = [("utun4", raw("100.64.0.1"))]
+        let named = NWEndpoint.hostPort(host: .name("100.64.0.1", nil), port: 8771)
+        for end in [nil, named, .hostPort(host: .name("studio.example", nil), port: 8771), .unix(path: "/100.64.0.1"),
+                    .service(name: "100.64.0.1", type: "_x._tcp", domain: "local", interface: nil)] as [NWEndpoint?] {
+            XCTAssertEqual(TailnetPath(local: end, remote: good, interfaces: tunnel).refusal, .ownUnreadable)
+            XCTAssertEqual(TailnetPath(local: good, remote: end, interfaces: tunnel).refusal, .peerUnreadable)
+        }
+    }
+
+    /// A scope is no part of the address: neither lost bytes nor a mismatch.
+    func testAScopeChangesNothing() {
+        for (s, b) in [("fd7a:115c:a1e0::1%lo0", "fd7a:115c:a1e0::1"), ("::ffff:100.64.0.1%lo0", "100.64.0.1")] {
+            let path = TailnetPath(local: v6(s), remote: v6(s), interfaces: [("utun4", raw(b))])
+            XCTAssertNil(path.refusal, s)
+            XCTAssertEqual(path.interfaces, ["utun4"])
+        }
+        XCTAssertEqual(TailnetPath(local: v6("fe80::1%lo0"), remote: v4("100.64.0.1"), interfaces: [("utun4", raw("fe80::1"))]).refusal, .ownOutside)
+    }
+
+    func testTheDevicesOwnAddressesAreRead() {
+        let all = TailnetPath.interfaces()
+        XCTAssertTrue(all.contains { $0.name == "lo0" && $0.address == [127, 0, 0, 1] }, "\(all)")
+        XCTAssertTrue(all.contains { $0.name == "lo0" && $0.address == raw("::1") }, "\(all)")
+    }
+
+    /// In the simulator alone (`allowsLoopback`): the fake Macs of these tests and of QA.
+    func testAnOrdinaryConnectionStillReachesLoopback() async throws {
+        let got = Box(Data())
+        let reply = FrameCodec.encode(0x18, Data(#"{"device_id":"d"}"#.utf8))
+        let l = try loopbackServer { c in
+            func read() {
+                c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, err in
+                    got.v.append(d ?? Data())
+                    if d != nil { c.send(content: reply, completion: .idempotent) }
+                    if !done, err == nil { read() }
+                }
+            }
+            read()
+        }
+        defer { l.cancel() }
+        let end = Date().addingTimeInterval(5)
+        while (l.port?.rawValue ?? 0) == 0, Date() < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        let t = ProsperTransport(host: "127.0.0.1", port: l.port!.rawValue)
+        let conn = try await t.connect()
+        XCTAssertEqual(conn.parameters.prohibitedInterfaceTypes ?? [], [])
+        conn.cancel()
+        let answer = try await t.machineInfo()
+        XCTAssertEqual(answer?.deviceId, "d")
+        XCTAssertEqual(got.v, FrameCodec.encode(0x08, ProsperTransport.machineInfoRequest))
     }
 }

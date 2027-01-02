@@ -26,6 +26,8 @@ final class ProsperTransport: SessionTransport {
     var replyDeadline: TimeInterval?
     /// #3275: this device's addresses, read when a connection fails. Settable for tests.
     var interfaces: () -> TailnetPath.Interfaces = TailnetPath.interfaces
+    /// #3588: the check of the key `link` asks port 8772 for. Settable for tests.
+    var keyCheck: (String) -> KeyCheck = { KeyCheck(hash: $0) }
 
     init(host: String, port: UInt16 = 8771, securePort: UInt16 = 8772, mac: KeyOwner) {
         self.host = host
@@ -42,6 +44,7 @@ final class ProsperTransport: SessionTransport {
         t.watchSilence = watchSilence
         t.replyDeadline = replyDeadline
         t.interfaces = interfaces
+        t.keyCheck = keyCheck
         t.tellTimes = tellTimes
         return t
     }
@@ -848,7 +851,7 @@ final class ProsperTransport: SessionTransport {
         let end = Date().addingTimeInterval(timeout)
         var key = try mac.key()
         while true {
-            let conn = try await open(key.map { KeyCheck(hash: $0.hash) }, timeout: max(0.05, end.timeIntervalSinceNow))
+            let conn = try await open(key.map { keyCheck($0.hash) }, timeout: max(0.05, end.timeIntervalSinceNow))
             // Learned, forgotten or removed while it was dialed: this connection is not the right one any more.
             let now: MacKey?
             do { now = try mac.key() } catch { conn.cancel(); throw error }
@@ -861,7 +864,7 @@ final class ProsperTransport: SessionTransport {
     /// #2944: one that does not go through Tailscale is closed here, before any caller can send on it.
     private func open(_ check: KeyCheck?, timeout: TimeInterval) async throws -> NWConnection {
         let conn: NWConnection
-        do { conn = try await connectUnguardedForSignInTrial(timeout: timeout, check: check) } catch {
+        do { conn = try await dialBeforeRule(timeout: timeout, check: check) } catch {
             throw TailnetPath.unreached(error, host: host, interfaces: interfaces)
         }
         guard let refusal = Self.refusal(TailnetPath(conn)) else { return conn }
@@ -884,10 +887,9 @@ final class ProsperTransport: SessionTransport {
     static var allowsLoopback = true
     #endif
 
-    /// #2944: without the Tailscale rule. For the Sign-in Trial's check alone, which shows what the rule says
-    /// of a connection; anything else calls `connect`. `onWaiting` is told why it is not ready yet.
+    /// #2944: the dialing alone, ready but not yet judged by the Tailscale rule: `open` is its one caller.
     /// #2945: with a `check`, port 8772 under the key it takes.
-    func connectUnguardedForSignInTrial(timeout: TimeInterval, check: KeyCheck? = nil, onWaiting: ((NWError, NWPath?) -> Void)? = nil) async throws -> NWConnection {
+    private func dialBeforeRule(timeout: TimeInterval, check: KeyCheck?) async throws -> NWConnection {
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: check == nil ? port : securePort)!,
                                 using: NWParameters(tls: check?.options(), tcp: Self.tcpOptions()))
@@ -927,8 +929,7 @@ final class ProsperTransport: SessionTransport {
                 case .failed(let e): finish(.failure(TransportError.hostUnreachable("\(e)")))
                                      Self.log.error("\(self.host, privacy: .public): connect failed: \(e, privacy: .public)")
                 case .cancelled:     finish(.failure(TransportError.notConnected))
-                case .waiting(let e): onWaiting?(e, conn?.currentPath)   // no route to an unreachable host: the timeout below resolves it
-                default: break
+                default: break   // `.waiting`: no route to an unreachable host, the timeout below resolves it
                 }
             }
             // Serial: ProsperStream's receive and send completions must not race.
